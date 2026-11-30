@@ -448,7 +448,12 @@ if [ -d bin/DRIVERS ]; then
 fi
 
 # 9b. Ensure native Binutils & GCC toolchain is built and staged for bundling
-if [ ! -x toolchain/root/usr/bin/gcc ] || [ "${CYKOS_BUILD_TOOLCHAIN:-0}" = "1" ]; then
+if [ ! -x toolchain/root/usr/bin/gcc ] || [ "${CYKOS_BUILD_TOOLCHAIN:-0}" = "1" ] || \
+   [ bin/libc.a -nt toolchain/root/usr/bin/gcc ] || \
+   [ toolchain/build-binutils-gcc.sh -nt toolchain/root/usr/bin/gcc ] || \
+   [ toolchain/build-gcc-sysroot.sh -nt toolchain/root/usr/bin/gcc ] || \
+   [ toolchain/i686-cykos-gcc -nt toolchain/root/usr/bin/gcc ] || \
+   [ toolchain/cykos-high.ld -nt toolchain/root/usr/bin/gcc ]; then
     echo "Building native Binutils & GCC toolchain for CykOS..."
     bash toolchain/build-binutils-gcc.sh
 fi

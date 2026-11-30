@@ -20,6 +20,23 @@ SECTIONS
     } :text
     . = ALIGN(0x1000);
     .data : {
+        __preinit_array_start = .;
+        KEEP(*(.preinit_array))
+        __preinit_array_end = .;
+        __init_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*)))
+        KEEP(*(.init_array))
+        __init_array_end = .;
+        __fini_array_start = .;
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*)))
+        KEEP(*(.fini_array))
+        __fini_array_end = .;
+        __ctors_start = .;
+        KEEP(*(.ctors))
+        __ctors_end = .;
+        __dtors_start = .;
+        KEEP(*(.dtors))
+        __dtors_end = .;
         *(.data*)
         *(.data.rel.ro*)
         *(.data.rel.ro.local*)

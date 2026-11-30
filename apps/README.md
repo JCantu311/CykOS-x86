@@ -1,12 +1,14 @@
 # CykOS Rust Userland Application Tooling
 
-This directory provides the standalone tooling to compile, link, and package Rust applications into CykOS without touching the operating system kernel.
+This directory contains CykOS user applications and their build inputs. The
+repository Makefile builds the applications and packages them into the OS
+image.
 
 ## Architecture
 
 - **Freestanding Rust**: All applications are written with `#![no_std]` and `#![no_main]`.
-- **Memory Layout**: Executables are loaded into the reserved application region at `0x68000` in 32-bit protected mode.
-- **Dynamic Linking**: Rust applications are emitted as position-independent ELF32 shared objects. The kernel maps their load segments and resolves imports against its public export table at launch. Existing flat binaries remain supported.
+- **Memory Layout**: Ordinary static ELF applications are linked at `0x180000` and run in 32-bit protected mode. High-address toolchain binaries use a separate layout starting at `0x04000000`.
+- **Dynamic Linking**: Applications may use position-independent ELF32 shared objects. The kernel maps their load segments and resolves supported imports against its public export table at launch. Existing flat binaries remain supported.
 - **Packaging**: The image builder places the shell in `/bin`, applications in `/usr/bin`, drivers and their manifest in `/boot`, aliases in `/etc`, and documentation in `/usr/share/doc`.
 
 CYKIS is the bundled falling-block game, maintained at `apps/cykis.rs` and run from CykShell with `cykis`.
@@ -36,16 +38,17 @@ if let Some(filename) = args.get(1) {
 
 ## Building Applications
 
-To build all apps and update the QEMU hard disk image:
+To build all applications and update the disk image:
 
 ```bash
-./apps/build.sh
+make
 ```
 
-To build a specific app (e.g. `apps/cykis.rs`):
+The Makefile exposes individual binary targets under `bin/` when only one
+application needs rebuilding. For example:
 
 ```bash
-./apps/build.sh apps/cykis.rs
+make bin/CYKIS.BIN
 ```
 
 ## Running in QEMU
@@ -53,7 +56,7 @@ To build a specific app (e.g. `apps/cykis.rs`):
 Start QEMU:
 
 ```bash
-qemu-system-i386 -drive format=raw,file=bin/os_image.bin
+qemu-system-i386 -drive format=raw,file=bin/images/cykos.img
 ```
 
 In CykShell:

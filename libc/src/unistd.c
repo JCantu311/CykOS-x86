@@ -111,11 +111,15 @@ int chdir(const char* path) {
 
 char* getcwd(char* buf, size_t size) {
     int ret = __syscall2(SYS_GETCWD, (int)buf, (int)size);
-    if (ret < 0) {
+    /* SYS_GETCWD follows Linux i386 and returns the buffer address on
+       success. User pointers can have bit 31 set, so do not interpret every
+       negative signed int as an error. The kernel uses -1 as its error
+       sentinel. */
+    if ((unsigned int)ret == 0xFFFFFFFFu) {
         errno = ERANGE;
         return NULL;
     }
-    return (char*)ret;
+    return buf;
 }
 
 int mkdir(const char* pathname, mode_t mode) {

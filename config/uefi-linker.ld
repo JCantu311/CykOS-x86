@@ -43,7 +43,8 @@ SECTIONS
     __bss_end = .;
     _kernel_end = .;
 
-    ASSERT(_kernel_end < 0x00180000,
+    /* _kernel_end is exclusive; equality leaves the fixed app region intact. */
+    ASSERT(_kernel_end <= 0x00180000,
         "UEFI kernel overlaps the fixed user application image region")
 
     /DISCARD/ : {

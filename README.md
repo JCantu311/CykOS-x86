@@ -6,12 +6,38 @@ The Beginning of my Operating System Development
 Build the bootable raw disk and, when conversion tools are installed, virtual disk images:
 
 ```sh
-./make.sh
+make
 ```
+
+The Makefile is the primary build entry point. `make.sh` is kept aligned as a
+compatibility wrapper while it is being deprecated. Use `make rebuild` for a
+clean rebuild; use `make toolchain` to build and stage the bundled native GCC
+and Binutils tools explicitly. Ordinary `make` builds the toolchain only when
+its inputs are newer than the staged compiler or the compiler is missing.
 
 The build places images under `bin/images`: `os_image.bin` and `cykos.img` are raw images; VDI, VMDK, and VHD are generated when `VBoxManage` or `qemu-img` is installed. BIOS boots `KERNEL.BIN` through the FAT16 loader. UEFI boots `EFI/BOOT/BOOTX64.EFI`, which starts the Multiboot2 ELF kernel. The kernel probes native AHCI SATA, NVMe namespace 1, then legacy IDE PIO for its root disk.
 
-When `xorriso` is installed, `./make.sh` also creates
+The bundled native GCC/Binutils toolchain is reused for normal builds. Rebuild
+it explicitly with `make toolchain` or `CYKOS_BUILD_TOOLCHAIN=1 make rebuild`.
+When libc changes, image builds refresh the toolchain runtime binaries so that
+the bundled `gcc`, `cc1`, assembler, and linker use the current CykOS runtime.
+The first toolchain build takes substantially longer because it builds GCC and
+Binutils from source; a libc-only refresh reuses the configured build tree.
+
+The bundled `gcc` targets 32-bit i386 CykOS ELF executables. For example, on a
+booted image:
+
+```sh
+gcc -fsyntax-only hello.c
+gcc hello.c -o hello
+```
+
+`-E` preprocesses only, `-S` emits assembly, and `-c` compiles to an object
+without linking. The bundled compiler has a 32-bit address space and its memory
+use is limited by the memory available to the running CykOS VM. See
+[`toolchain/README.md`](toolchain/README.md) for host-side build details.
+
+When `xorriso` is installed, `make` also creates
 `bin/images/cykos-installer.iso` with BIOS and UEFI El Torito entries. In
 BIOS/Legacy mode the menu offers a CykOS live session or disk installation. In
 UEFI mode GRUB starts the live kernel and passes the bundled disk image as a
@@ -77,13 +103,13 @@ CykShell reads the optional `/ETC/AUTOEXEC.SHE` file after its startup banner an
 
 CykShell supports up to eight commands in a pipeline (`cat file | grep text`), conditional command lists (`cmd && next` and `cmd || fallback`), and output redirection (`echo hello > file`, `cat file >> log`). `&&` and `||` use whether the command was found as their current success signal; built-in command failure statuses and application exit codes are not yet propagated. Added text tools include `echo`, `grep`, `head`, and `tail`; `grep` performs a literal, case-sensitive substring match, and `head`/`tail` show ten lines.
 
-The VFS probes registered filesystem drivers and mounts the first supported volume. The ext2 backend is registered before FAT16/FAT32 and probes MBR Linux partitions (type `0x83`); it supports 1 KiB blocks, ordinary ext2 directory entries, sparse-file reads, and direct, single-indirect, and double-indirect file blocks. It supports file creation, whole-file replacement, deletion, directory creation, and removal of empty directories. Whole-file replacement writes a new inode and switches the directory entry after the new contents are ready; failed cleanup places the mount into a write-protected state. This reduces exposure to interrupted rewrites and reports later writes as failures. It does not provide power-loss atomicity: ext2 metadata updates have no journal or recovery pass. The driver uses compatibility case-insensitive path lookup and rejects unsupported feature flags. The image builder creates an 80 MiB disk with a FAT16 BIOS boot partition containing only `KERNEL.BIN` and a separate ext2 root partition containing the complete OS tree. The bootloader still loads the kernel from FAT16; after startup, ext2 provides `/`. FAT16 root mounting remains as a legacy fallback for older disk images. Triple-indirect files are unsupported. Building the image requires `mke2fs` and `debugfs` from e2fsprogs.
+The VFS probes registered filesystem drivers and mounts the first supported volume. The ext2 backend is registered before FAT16/FAT32 and probes MBR Linux partitions (type `0x83`); it supports 1 KiB blocks, ordinary ext2 directory entries, sparse-file reads, and direct, single-indirect, and double-indirect file blocks. It supports file creation, whole-file replacement, deletion, directory creation, and removal of empty directories. Whole-file replacement writes a new inode and switches the directory entry after the new contents are ready; failed cleanup places the mount into a write-protected state. This reduces exposure to interrupted rewrites and reports later writes as failures. It does not provide power-loss atomicity: ext2 metadata updates have no journal or recovery pass. The driver uses compatibility case-insensitive path lookup and rejects unsupported feature flags. The image builder creates an 80 MiB disk when no bundled toolchain is present, and a 256 MiB disk when it is bundled. The FAT16 BIOS boot partition contains the boot files, and the ext2 root partition contains the complete OS tree. The bootloader still loads the kernel from FAT16; after startup, ext2 provides `/`. FAT16 root mounting remains as a legacy fallback for older disk images. Triple-indirect files are unsupported. Building the image requires `mke2fs` and `debugfs` from e2fsprogs.
 
 Filesystem code should implement the `vfs_driver_t` operations in `vfs.h` and register its driver in `vfs_mount_root()` in `vfs.c`. Existing FAT16 entry points remain available for compatibility, but kernel, shell, and bundled app I/O use the VFS.
 
 ## Syscalls
 
-The `int 0x80` table uses Linux i386 numbers for the implemented POSIX-style subset: `exit` (1), `read` (3), `write` (4), `open` (5), `close` (6), `wait` (7), `unlink` (10), `chmod` (15), `getpid` (20), `setuid` (23), `getuid` (24), `access` (33), `chdir` (12), `lseek` (19), `mkdir` (39), `rmdir` (40), `setgid` (46), `getgid` (47), `umask` (60), `brk` (45), `chown` (182), and `getcwd` (183). Static ELF applications run at ring 3 with a private 256 KiB stack and an app heap capped at 16 MiB, further limited by contiguous usable RAM reported by BIOS E820. Kernel heap allocations, app `brk`/`sbrk` storage, and open file descriptors are tracked to the active process and reclaimed when it returns, calls `exit`, is interrupted with Ctrl+C, or faults. A small process record tracks its PID and exit status; the shell's `wait` command collects the most recent completed app's PID and status. CykOS currently runs one foreground application at a time and has no scheduler or concurrent processes. User memory is selectively enabled for the active ring 3 app and revoked during cleanup; this remains a shared identity-mapped address space rather than per-process virtual memory. UID/GID/umask state is inherited by the foreground app and restored to the shell when it exits. There is no login or multiuser session manager, and file permission records do not provide a security boundary against ring 0 compatibility applications. Legacy flat binaries and dynamic applications with kernel imports retain the ring 0 compatibility path. File descriptors are limited, file opens support a subset of access/create/truncate/append flags, and errors return `-1` without a full `errno` implementation. `brk` takes an absolute address; the old increment-based behavior remains as CykOS `sbrk` syscall 112. Legacy CykOS filesystem syscalls 105-111 remain for existing programs. This is not a complete POSIX environment. MS-DOS does not define a universal protected-mode syscall-number ABI, so DOS-specific compatibility is provided only through filesystem/path semantics where they naturally overlap.
+The `int 0x80` table uses Linux i386 numbers for the implemented POSIX-style subset: `exit` (1), `read` (3), `write` (4), `open` (5), `close` (6), `wait` (7), `unlink` (10), `chmod` (15), `getpid` (20), `setuid` (23), `getuid` (24), `access` (33), `chdir` (12), `lseek` (19), `mkdir` (39), `rmdir` (40), `setgid` (46), `getgid` (47), `umask` (60), `brk` (45), `chown` (182), and `getcwd` (183). Ordinary static ELF applications run at ring 3 with a private 256 KiB stack and an app heap capped at 16 MiB, further limited by contiguous usable RAM reported by BIOS E820. High-address ELF tools such as the bundled GCC use a separate layout with a 1 MiB stack and heap space below their reserved mmap region. Kernel heap allocations, app `brk`/`sbrk` storage, and open file descriptors are tracked to the active process and reclaimed when it returns, calls `exit`, is interrupted with Ctrl+C, or faults. A small process record tracks its PID and exit status; the shell's `wait` command collects the most recent completed app's PID and status. CykOS currently runs one foreground application at a time and has no scheduler or concurrent processes. User memory is selectively enabled for the active ring 3 app and revoked during cleanup; this remains a shared identity-mapped address space rather than per-process virtual memory. UID/GID/umask state is inherited by the foreground app and restored to the shell when it exits. There is no login or multiuser session manager, and file permission records do not provide a security boundary against ring 0 compatibility applications. Legacy flat binaries and dynamic applications with kernel imports retain the ring 0 compatibility path. File descriptors are limited, file opens support a subset of access/create/truncate/append flags, and errors return `-1` without a full `errno` implementation. `brk` takes an absolute address; the old increment-based behavior remains as CykOS `sbrk` syscall 112. Legacy CykOS filesystem syscalls 105-111 remain for existing programs. This is not a complete POSIX environment. MS-DOS does not define a universal protected-mode syscall-number ABI, so DOS-specific compatibility is provided only through filesystem/path semantics where they naturally overlap.
 
 ## File permissions
 
@@ -118,7 +144,7 @@ requires at least one execute bit.
 
 ## Driver Builds
 
-Add one source/output/load-address row to `DRIVERS.LST`, then run `./drivers/build.sh` after `./make.sh` has generated `bin/kernel_syms.ld`. The main build invokes the same manifest-driven tool. Driver load slots must be 16 KiB aligned within the reserved module region and must not overlap another driver.
+Add one source/output/load-address row to `DRIVERS.LST`, then run `./drivers/build.sh` after `make` has generated `bin/kernel_syms.ld`. The main build invokes the same manifest-driven tool. Driver load slots must be 16 KiB aligned within the reserved module region and must not overlap another driver.
 
 ## Application Linking
 
@@ -218,4 +244,4 @@ Bitmap drawing accepts pitched `INDEX8`, `RGB332`, `RGB24`, and `RGBA32` data. `
 
 ## DoomGeneric
 
-The `doom` command builds the stock DoomGeneric sources with its upstream Makefile, using a separate CykOS platform shim, the CykOS libc, and a static i386 link. Doom runs in ring 3 with its own stack and a bounded heap backed by contiguous RAM reported by BIOS E820. Its framebuffer output uses the bitmap syscall rather than a direct VGA pointer. The shareware `DOOM1.WAD` is bundled under `/USR/SHARE/GAMES/DOOM`; the CykOS platform shim supplies that path by default. Run `doom -iwad /path/to/game.wad` to select another compatible IWAD. The build is driven by `apps/doom/build.sh` and is also part of `make.sh`.
+The `doom` command builds the stock DoomGeneric sources with its upstream Makefile, using a separate CykOS platform shim, the CykOS libc, and a static i386 link. Doom runs in ring 3 with its own stack and a bounded heap backed by contiguous RAM reported by BIOS E820. Its framebuffer output uses the bitmap syscall rather than a direct VGA pointer. The shareware `DOOM1.WAD` is bundled under `/USR/SHARE/GAMES/DOOM`; the CykOS platform shim supplies that path by default. Run `doom -iwad /path/to/game.wad` to select another compatible IWAD. The build is driven by `apps/doom/build.sh` and is also part of the Makefile.

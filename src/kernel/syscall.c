@@ -305,9 +305,16 @@ static int syscall_validate_user_arguments(const registers_t* regs,
         case SYS_VFS_WRITE_FILE:
             return a3 <= SYS_FILE_IO_LIMIT &&
                    (!a3 || syscall_user_range_valid(regs, a2, a3));
-        case SYS_GETCWD:
         case SYS_CYK_GETCWD:
             return a2 <= 128u && (!a2 || syscall_user_range_valid(regs, a1, a2));
+        case SYS_GETCWD:
+            /* Linux getcwd callers may pass PATH_MAX-sized buffers even
+               though CykOS paths are currently limited to 128 bytes. GCC's
+               libiberty retries with larger buffers when this syscall
+               rejects the initial request, so validate a bounded range
+               rather than requiring the buffer to be exactly path-sized. */
+            return a2 <= SYS_FILE_IO_LIMIT &&
+                   (!a2 || syscall_user_range_valid(regs, a1, a2));
         case SYS_STAT:
         case SYS_FSTAT:
             return syscall_user_range_valid(regs, a2, 13u * sizeof(unsigned int));
@@ -493,6 +500,7 @@ static void syscall_handler(registers_t* regs) {
                 break;
             }
             syscall_clone_process_fds(parent_pid, (unsigned int)child_pid);
+            usercmd_clone_task_context((unsigned int)child_pid, child_space);
             regs->eax = (unsigned int)child_pid;
             break;
         }
@@ -506,10 +514,26 @@ static void syscall_handler(registers_t* regs) {
         }
 
         case SYS_WAITPID: {
-            int* status = (int*)arg2;
+            int status_value = 0;
+            int* status_out = (int*)0;
+            if (arg2) {
+                if (!syscall_user_range_valid(regs, arg2, sizeof(status_value))) {
+                    regs->eax = (unsigned int)-1;
+                    break;
+                }
+                status_out = &status_value;
+            }
             asm volatile("sti" ::: "memory");
-            int res = sched_waitpid(usercmd_current_pid(), (int)arg1, status, (int)arg3);
+            int res = sched_waitpid(usercmd_current_pid(), (int)arg1, status_out, (int)arg3);
             asm volatile("cli" ::: "memory");
+            if (res > 0) usercmd_forget_task_context((unsigned int)res);
+            if (res > 0 && arg2) {
+                if (!paging_user_range_valid(arg2, sizeof(status_value))) {
+                    regs->eax = (unsigned int)-1;
+                    break;
+                }
+                *(int*)arg2 = status_value;
+            }
             regs->eax = (unsigned int)res;
             break;
         }
@@ -1083,9 +1107,9 @@ static void syscall_handler(registers_t* regs) {
                 break;
             }
             statbuf[1] = file.first_cluster;
-            statbuf[2] = mode;
-            statbuf[3] = 1;
-            statbuf[4] = uid;
+            statbuf[2] = uid;
+            statbuf[3] = mode;
+            statbuf[4] = 1;
             statbuf[5] = gid;
             statbuf[7] = file.size;
             statbuf[8] = 512;

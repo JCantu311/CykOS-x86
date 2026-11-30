@@ -95,14 +95,26 @@ static int find_entry(const char* canonical_path) {
     return -1;
 }
 
-static int path_is_executable(const char* path) {
+static int path_is_executable(const char* path, const vfs_file_t* file) {
     const char* leaf = path;
     for (const char* p = path; *p; p++) if (*p == '/') leaf = p + 1;
     unsigned int length = (unsigned int)strlen(leaf);
-    if (length < 4) return 0;
-    const char* suffix = leaf + length - 4;
-    return path_equal(suffix, ".BIN") || path_equal(suffix, ".COM") ||
-           path_equal(suffix, ".SHE");
+    if (length >= 4) {
+        const char* suffix = leaf + length - 4;
+        if (path_equal(suffix, ".BIN") || path_equal(suffix, ".COM") ||
+            path_equal(suffix, ".SHE")) return 1;
+    }
+
+    /* Toolchain programs such as gcc, cc1, as, and ld have no extension.
+     * FAT does not store Unix mode bits, so recognize native i386 ELF
+     * executables from their header when assigning the default mode. */
+    if (!file || file->size < 20u) return 0;
+    unsigned char header[20];
+    if (vfs_read_at(file, 0, header, sizeof(header)) != (int)sizeof(header)) return 0;
+    return header[0] == 0x7Fu && header[1] == 'E' && header[2] == 'L' &&
+           header[3] == 'F' && header[4] == 1 && header[5] == 1 &&
+           header[18] == 3 && header[19] == 0 &&
+           header[16] == 2 && header[17] == 0;
 }
 
 static int ensure_entry(const char* canonical_path, int is_dir) {
@@ -118,7 +130,7 @@ static int ensure_entry(const char* canonical_path, int is_dir) {
     permission_entry_t* entry = &g_entries[index];
     memset(entry, 0, sizeof(*entry));
     memcpy(entry->path, canonical_path, strlen(canonical_path) + 1);
-    entry->mode = is_dir ? 0040755u : (path_is_executable(canonical_path) ? 0100755u : 0100644u);
+    entry->mode = is_dir ? 0040755u : (path_is_executable(canonical_path, &file) ? 0100755u : 0100644u);
     entry->uid = 0;
     entry->gid = 0;
     return index;
@@ -226,7 +238,7 @@ int permissions_get(const char* path, unsigned int* mode, unsigned int* uid, uns
         return 0;
     }
     int is_dir = (file.attributes & 0x10u) != 0;
-    if (mode) *mode = is_dir ? 0040755u : (path_is_executable(canonical) ? 0100755u : 0100644u);
+    if (mode) *mode = is_dir ? 0040755u : (path_is_executable(canonical, &file) ? 0100755u : 0100644u);
     if (uid) *uid = 0;
     if (gid) *gid = 0;
     return 0;

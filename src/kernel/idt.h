@@ -18,7 +18,7 @@ typedef struct __attribute__((packed)) {
 
 // Register state captured on stack during interrupt / exception
 typedef struct __attribute__((packed)) {
-    unsigned int ds;                                     // Data segment selector
+    unsigned int gs, fs, ds;                             // Saved segment selectors
     unsigned int edi, esi, ebp, esp_dummy, ebx, edx, ecx, eax; // Pushed by pusha
     unsigned int int_no, err_code;                      // Interrupt number and error code
     unsigned int eip, cs, eflags, useresp, ss;          // Pushed automatically by CPU

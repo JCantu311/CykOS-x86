@@ -6,7 +6,7 @@ supported BIOS/IDE configuration.
 
 ## Build and inspect artifacts
 
-1. Run `./make.sh` from the repository root.
+1. Run `make` from the repository root.
 2. Confirm the build completes and produces `bin/images/cykos.img`.
 3. If `xorriso` is installed, confirm `bin/images/cykos-installer.iso` is
    produced too.
@@ -47,6 +47,22 @@ supported BIOS/IDE configuration.
    `userdel alice`.
 9. If available, repeat once with `CYKOS_QEMU_USB_KBD=1 ./run.sh qemu` and
    type shell commands from the USB keyboard.
+
+## Bundled GCC
+
+Run this after booting an image that includes the bundled toolchain. It checks
+the compiler frontend, assembler, linker, and execution of the generated ELF:
+
+1. Create `/TMP/tiny.c` containing `int main(void) { return 0; }`.
+2. Run `gcc -fsyntax-only /TMP/tiny.c`; it should return to CykShell without
+   an error.
+3. Run `gcc /TMP/tiny.c -o /USR/BIN/TINY.BIN`, then run
+   `/USR/BIN/TINY.BIN`; it should exit successfully.
+4. If GCC reports that it cannot find `cc1`, `as`, or `ld`, rebuild the image
+   with `make` and confirm the toolchain is included under `/USR/BIN`. If even
+   the tiny syntax-only check reports `cc1: out of memory`, rebuild the image
+   after the libc allocator update. GCC garbage-collector threshold flags do not
+   increase the process heap or address-space limits.
 
 ## UEFI, AHCI, and NVMe
 

@@ -21,10 +21,13 @@ static block_t* free_list = NULL;
 
 void* malloc(size_t size) {
     if (size == 0) return NULL;
-    size = (size + 7) & ~7; // 8-byte align
+    if (size > 0x7FFFFFFFu - 7u) return NULL;
+    size = (size + 7u) & ~7u; // 8-byte align
 
     block_t* curr = free_list;
+    block_t* tail = NULL;
     while (curr) {
+        tail = curr;
         if (curr->is_free && curr->size >= size) {
             curr->is_free = 0;
             return (void*)(curr + 1);
@@ -32,7 +35,20 @@ void* malloc(size_t size) {
         curr = curr->next;
     }
 
+    /* A final free block already owns the heap tail. Grow it in place when
+       it is almost large enough instead of requesting another whole block. */
+    if (tail && tail->is_free &&
+        (unsigned int)tail + BLOCK_SIZE + tail->size == (unsigned int)sbrk(0)) {
+        size_t growth = size - tail->size;
+        if (growth <= 0x7FFFFFFFu && sbrk((int)growth) != (void*)-1) {
+            tail->size = size;
+            tail->is_free = 0;
+            return (void*)(tail + 1);
+        }
+    }
+
     // Need more memory from kernel
+    if (size > 0x7FFFFFFFu - BLOCK_SIZE) return NULL;
     size_t total_needed = size + BLOCK_SIZE;
     block_t* new_block = (block_t*)sbrk(total_needed);
     if (new_block == (void*)-1) {
@@ -44,11 +60,9 @@ void* malloc(size_t size) {
     new_block->next = NULL;
     new_block->prev = NULL;
 
-    if (!free_list) {
+    if (!tail) {
         free_list = new_block;
     } else {
-        block_t* tail = free_list;
-        while (tail->next) tail = tail->next;
         tail->next = new_block;
         new_block->prev = tail;
     }
@@ -88,10 +102,48 @@ void* realloc(void* ptr, size_t size) {
         free(ptr);
         return NULL;
     }
+    if (size > 0xFFFFFFFFu - 7u) return NULL;
+    size = (size + 7u) & ~7u;
+
     block_t* b = ((block_t*)ptr) - 1;
     if (b->size >= size) {
         return ptr;
     }
+
+    /* Reuse a following free block before moving a growing allocation. */
+    block_t* next = b->next;
+    size_t available = b->size;
+    if (next && next->is_free && next->size <= 0xFFFFFFFFu - BLOCK_SIZE &&
+        available <= 0xFFFFFFFFu - BLOCK_SIZE - next->size) {
+        available += BLOCK_SIZE + next->size;
+        if (available >= size) {
+            b->size = available;
+            b->next = next->next;
+            if (b->next) b->next->prev = b;
+            b->is_free = 0;
+            return ptr;
+        }
+    }
+
+    /* If this allocation (possibly with its free successor) reaches the
+       current break, extend it in place instead of doubling heap usage. */
+    int reaches_break = next
+        ? (next->is_free && next->next == NULL)
+        : 1;
+    if (reaches_break &&
+        (unsigned int)b + BLOCK_SIZE + available == (unsigned int)sbrk(0)) {
+        size_t growth = size - available;
+        if (growth <= 0x7FFFFFFFu && sbrk((int)growth) != (void*)-1) {
+            if (next && next->is_free) {
+                b->next = next->next;
+                if (b->next) b->next->prev = b;
+            }
+            b->size = size;
+            b->is_free = 0;
+            return ptr;
+        }
+    }
+
     void* new_ptr = malloc(size);
     if (new_ptr) {
         memcpy(new_ptr, ptr, b->size);

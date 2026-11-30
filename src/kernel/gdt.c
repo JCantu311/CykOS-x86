@@ -35,10 +35,11 @@ typedef struct __attribute__((packed)) {
     unsigned short iomap_base;
 } tss32_t;
 
-static gdt_entry_t g_gdt[6];
+static gdt_entry_t g_gdt[7];
 static gdt_pointer_t g_gdt_pointer;
 static tss32_t g_tss;
 static unsigned char g_kernel_interrupt_stack[16384] __attribute__((aligned(16)));
+static unsigned int g_user_tls_base;
 
 static void gdt_set_entry(unsigned int index, unsigned int base,
                           unsigned int limit, unsigned char access,
@@ -60,12 +61,31 @@ unsigned int gdt_get_kernel_stack(void) {
     return g_tss.esp0;
 }
 
+void gdt_set_user_tls_base(unsigned int base) {
+    /* One static i386 TLS block per process; current toolchain binaries use
+     * GS-relative TLS, and CykOS currently runs one user thread at a time. */
+    gdt_set_entry(6, base, 0xFFFFFFFFu, 0xF2, 0xCF);
+    g_user_tls_base = base;
+}
+
+unsigned int gdt_get_user_tls_base(void) {
+    return g_user_tls_base;
+}
+
+void gdt_reset_user_tls(void) {
+    gdt_set_user_tls_base(0);
+    __asm__ volatile("movw %0, %%ax; movw %%ax, %%gs; movw %1, %%ax; movw %%ax, %%fs"
+                     : : "i"(GDT_KERNEL_DATA), "i"(GDT_KERNEL_DATA)
+                     : "eax", "memory");
+}
+
 void gdt_init(void) {
     gdt_set_entry(0, 0, 0, 0, 0);
     gdt_set_entry(1, 0, 0xFFFFFFFFu, 0x9A, 0xCF); /* Ring 0 code */
     gdt_set_entry(2, 0, 0xFFFFFFFFu, 0x92, 0xCF); /* Ring 0 data */
     gdt_set_entry(3, 0, 0xFFFFFFFFu, 0xFA, 0xCF); /* Ring 3 code */
     gdt_set_entry(4, 0, 0xFFFFFFFFu, 0xF2, 0xCF); /* Ring 3 data */
+    gdt_set_user_tls_base(0);
 
     g_tss.ss0 = GDT_KERNEL_DATA;
     g_tss.esp0 = (unsigned int)(g_kernel_interrupt_stack + sizeof(g_kernel_interrupt_stack));

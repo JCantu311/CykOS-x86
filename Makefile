@@ -148,7 +148,8 @@ all: bin/images/cykos.img $(VDI_TARGET) $(VMDK_TARGET) $(VHD_TARGET) $(ISO_TARGE
 	@echo "----------------------------------------"
 	@echo "Build successful! Disk images and, when available, cykos-installer.iso are in bin/images."
 
-toolchain: bin/libc.a bin/libc_objs/crt0.o
+toolchain: bin/libc.a bin/libc_objs/crt0.o toolchain/build-binutils-gcc.sh \
+	toolchain/build-gcc-sysroot.sh toolchain/i686-cykos-gcc toolchain/cykos-high.ld
 	bash toolchain/build-binutils-gcc.sh
 
 clean:
@@ -276,7 +277,7 @@ bin/MODULES.CFG: DRIVERS.LST | bin/.dirs-ready
 
 # Level 4 Rust Userland Applications (compiled in parallel)
 define RUST_APP_RULE
-$(1): $(2) bin/.rust-target-ready
+$(1): $(2) bin/.rust-target-ready src/user/static_elf.ld
 	@mode="$$$${CYKOS_LINK_MODE:-}"; \
 	if [ -z "$$$$mode" ] && [ -f APP_LINKING.LST ]; then \
 		mode=$$$$(awk -v app="$(3)" 'toupper($$$$1) == app { print tolower($$$$2); exit }' APP_LINKING.LST); \
@@ -331,7 +332,7 @@ $(foreach s,$(SO_SRCS),$(eval $(call SO_RULE,bin/LIB$(shell basename $(s) .c | t
 
 # C Userland Applications (compiled in parallel after libc.a)
 define C_APP_RULE
-$(1): $(2) bin/libc.a $(SO_BINS)
+$(1): $(2) bin/libc.a $(SO_BINS) src/user/static_elf.ld toolchain/cykos-high.ld
 	@mode="$$$${CYKOS_LINK_MODE:-}"; \
 	if [ -z "$$$$mode" ] && [ -f APP_LINKING.LST ]; then \
 		mode=$$$$(awk -v app="$(3)" 'toupper($$$$1) == app { print tolower($$$$2); exit }' APP_LINKING.LST); \
@@ -360,12 +361,12 @@ bin/lua_objs/cykos_compat.o: ports/lua/cykos_compat.c | bin/.dirs-ready
 bin/lua_objs/main.o: ports/lua/main.c | bin/.dirs-ready
 	"$(CC)" $(LUA_CFLAGS) -c $< -o $@
 
-bin/LUA.BIN: $(LUA_OBJS) bin/libc.a
+bin/LUA.BIN: $(LUA_OBJS) bin/libc.a src/user/static_elf.ld
 	"$(LD)" -m elf_i386 -T src/user/static_elf.ld -e _start --gc-sections -u _start $(LUA_OBJS) bin/libc.a -o $@
 	@echo "  -> Created: $@ ($$(wc -c < $@) bytes)"
 
 # DoomGeneric (parallelized via jobserver $(MAKE))
-bin/DOOM.BIN: bin/libc.a apps/doom/doomgeneric_cykos.c
+bin/DOOM.BIN: bin/libc.a apps/doom/doomgeneric_cykos.c src/user/static_elf.ld
 	@echo "Compiling DoomGeneric for CykOS..."
 	@DOOM_OBJS="$$(sed -n 's/^SRC_DOOM = //p' "$(DOOM_DIR)/Makefile" | head -n 1 | tr -d '\r')"; \
 	DOOM_OBJS="$${DOOM_OBJS/doomgeneric_xlib.o/doomgeneric_cykos.o}"; \
@@ -381,8 +382,15 @@ bin/DOOM1.WAD: third_party/universal-doom/DOOM1.WAD | bin/.dirs-ready
 	cp $< $@
 
 # Disk image packaging
-bin/images/os_image.bin: $(ALL_IMAGE_DEPS) makeext2.py install_bios.py
-	@if [ ! -x toolchain/root/usr/bin/gcc ] || [ "$${CYKOS_BUILD_TOOLCHAIN:-0}" = "1" ]; then \
+bin/images/os_image.bin: $(ALL_IMAGE_DEPS) makeext2.py install_bios.py \
+	toolchain/build-binutils-gcc.sh toolchain/build-gcc-sysroot.sh \
+	toolchain/i686-cykos-gcc toolchain/cykos-high.ld bin/libc.a
+	@if [ ! -x toolchain/root/usr/bin/gcc ] || [ "$${CYKOS_BUILD_TOOLCHAIN:-0}" = "1" ] || \
+		[ bin/libc.a -nt toolchain/root/usr/bin/gcc ] || \
+		[ toolchain/build-binutils-gcc.sh -nt toolchain/root/usr/bin/gcc ] || \
+		[ toolchain/build-gcc-sysroot.sh -nt toolchain/root/usr/bin/gcc ] || \
+		[ toolchain/i686-cykos-gcc -nt toolchain/root/usr/bin/gcc ] || \
+		[ toolchain/cykos-high.ld -nt toolchain/root/usr/bin/gcc ]; then \
 		echo "Building native Binutils & GCC toolchain for CykOS..."; \
 		bash toolchain/build-binutils-gcc.sh; \
 	fi

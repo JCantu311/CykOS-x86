@@ -34,10 +34,13 @@
 #define USER_MMAP_LIMIT    0x2000000u
 #define USER_HIGH_ELF_MIN  0x04000000u
 #define USER_HIGH_ELF_LIMIT 0x30000000u
-#define USER_HIGH_MMAP_BASE 0x30000000u
-#define USER_HIGH_MMAP_LIMIT 0x3E000000u
-#define USER_HIGH_STACK_BASE 0x3F000000u
+#define USER_HIGH_MMAP_BASE 0x5C000000u
+#define USER_HIGH_MMAP_LIMIT 0x5EFF0000u
+#define USER_HIGH_STACK_BASE 0x5F000000u
 #define USER_HIGH_STACK_SIZE 0x00100000u /* 1 MiB stack for large toolchains (GCC) */
+#define USER_HIGH_TLS_BASE 0x5EFF0000u
+#define USER_HIGH_TLS_SIZE 0x00010000u
+#define USER_TLS_TCB_SIZE 16u
 #define USER_APP_FILE_MAX  0x2000000  // Lift binary file limit to 32 MiB
 #define USER_PATH_MAX     64
 static volatile int g_usercmd_cancel_requested;
@@ -53,6 +56,7 @@ extern unsigned char __shell_image_limit[];
 #define ELF_EM_386        3
 #define ELF_PT_LOAD       1
 #define ELF_PT_DYNAMIC    2
+#define ELF_PT_TLS        7
 #define ELF_PF_X          1
 #define ELF_DT_NULL       0
 #define ELF_DT_NEEDED     1
@@ -601,7 +605,7 @@ static int load_static_elf32(const unsigned char* file, unsigned int file_size,
 }
 
 static int probe_high_elf32(const vfs_file_t* app_file, unsigned int* min_vaddr_out,
-                            unsigned int* max_vaddr_out) {
+                            unsigned int* max_vaddr_out, elf32_phdr_t* tls_out) {
     if (!app_file || app_file->size < sizeof(elf32_ehdr_t)) return 0;
     elf32_ehdr_t eh;
     if (vfs_read_at(app_file, 0, &eh, sizeof(eh)) != (int)sizeof(eh)) return 0;
@@ -621,8 +625,23 @@ static int probe_high_elf32(const vfs_file_t* app_file, unsigned int* min_vaddr_
     int has_load = 0;
     int has_dyn = 0;
     int entry_ok = 0;
+    int has_tls = 0;
+    elf32_phdr_t tls = {0};
     for (unsigned int i = 0; i < eh.phnum; i++) {
         if (ph[i].type == ELF_PT_DYNAMIC) has_dyn = 1;
+        if (ph[i].type == ELF_PT_TLS) {
+            unsigned int alignment = ph[i].align > 1u ? ph[i].align : 1u;
+            if (has_tls || ph[i].filesz > ph[i].memsz ||
+                ph[i].offset > app_file->size ||
+                ph[i].filesz > app_file->size - ph[i].offset ||
+                ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz ||
+                (alignment & (alignment - 1u)) != 0 ||
+                alignment > USER_HIGH_TLS_SIZE - USER_TLS_TCB_SIZE ||
+                ph[i].memsz > USER_HIGH_TLS_SIZE - USER_TLS_TCB_SIZE - (alignment - 1u))
+                return 0;
+            tls = ph[i];
+            has_tls = 1;
+        }
         if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0) continue;
         if (ph[i].filesz > ph[i].memsz || ph[i].offset > app_file->size ||
             ph[i].filesz > app_file->size - ph[i].offset ||
@@ -635,16 +654,30 @@ static int probe_high_elf32(const vfs_file_t* app_file, unsigned int* min_vaddr_
     }
     if (!has_load || has_dyn || !entry_ok) return 0;
     if (min_v < USER_HIGH_ELF_MIN || max_v <= min_v || max_v > USER_HIGH_ELF_LIMIT) return 0;
+    if (has_tls) {
+        int tls_is_loaded = 0;
+        for (unsigned int i = 0; i < eh.phnum; i++) {
+            if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0 ||
+                tls.vaddr < ph[i].vaddr || tls.vaddr > ph[i].vaddr + ph[i].memsz ||
+                tls.memsz > ph[i].vaddr + ph[i].memsz - tls.vaddr) continue;
+            tls_is_loaded = 1;
+            break;
+        }
+        if (!tls_is_loaded) return 0;
+    }
     if (min_vaddr_out) *min_vaddr_out = min_v;
     if (max_vaddr_out) *max_vaddr_out = max_v;
+    if (tls_out) *tls_out = tls;
     return 1;
 }
 
 static int load_high_elf32_streaming(const vfs_file_t* app_file, paging_space_t* space,
                                      unsigned int* min_vaddr_out, unsigned int* max_vaddr_out,
-                                     unsigned int* entry_out) {
+                                     unsigned int* entry_out, unsigned int* tls_base_out) {
     unsigned int min_v = 0, max_v = 0;
-    if (!probe_high_elf32(app_file, &min_v, &max_v)) return -1;
+    elf32_phdr_t tls;
+    memset(&tls, 0, sizeof(tls));
+    if (!probe_high_elf32(app_file, &min_v, &max_v, &tls)) return -1;
 
     elf32_ehdr_t eh;
     if (vfs_read_at(app_file, 0, &eh, sizeof(eh)) != (int)sizeof(eh)) return -1;
@@ -666,9 +699,25 @@ static int load_high_elf32_streaming(const vfs_file_t* app_file, paging_space_t*
             }
         }
     }
+    unsigned int tls_base = USER_HIGH_TLS_BASE;
+    if (paging_alloc_user_range(space, USER_HIGH_TLS_BASE, USER_HIGH_TLS_SIZE) != 0)
+        return -1;
+    memset((void*)USER_HIGH_TLS_BASE, 0, USER_HIGH_TLS_SIZE);
+    if (tls.memsz) {
+        unsigned int alignment = tls.align > 1u ? tls.align : 1u;
+        unsigned int tls_data_size = (tls.memsz + alignment - 1u) & ~(alignment - 1u);
+        if (tls.filesz && vfs_read_at(app_file, tls.offset,
+                (void*)USER_HIGH_TLS_BASE, tls.filesz) != (int)tls.filesz) return -1;
+        tls_base += tls_data_size;
+    }
+    unsigned int* tcb = (unsigned int*)tls_base;
+    tcb[0] = tls_base;
+    tcb[1] = 0; /* CykOS currently supports static TLS for one user thread. */
+    tcb[2] = tls_base;
     if (min_vaddr_out) *min_vaddr_out = alloc_start;
     if (max_vaddr_out) *max_vaddr_out = alloc_end;
     if (entry_out) *entry_out = eh.entry;
+    if (tls_base_out) *tls_base_out = tls_base;
     return 0;
 }
 
@@ -703,6 +752,27 @@ typedef struct {
 static volatile int g_usercmd_active = 0;
 static volatile int g_usercmd_app_started = 0;
 static user_process_t g_user_process;
+typedef struct {
+    unsigned int pid;
+    int used;
+    user_process_t* process;
+} usercmd_task_context_t;
+static usercmd_task_context_t g_usercmd_task_contexts[SCHED_MAX_TASKS];
+
+static user_process_t* usercmd_active_process(void) {
+    unsigned int pid = sched_current_pid();
+    if (pid <= 1u) return &g_user_process;
+
+    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
+        if (context->used && context->pid == pid && context->process)
+            return context->process;
+    }
+    return &g_user_process;
+}
+
+#define g_user_process (*usercmd_active_process())
+
 /* PID 1 is reserved for the kernel/shell; user applications start at 2. */
 static unsigned int g_next_user_pid = 2;
 static unsigned int g_usercmd_saved_esp = 0;
@@ -753,6 +823,8 @@ void usercmd_apply_pending_app_abort(registers_t* regs) {
 }
 
 static void usercmd_cleanup_vm_space(void) {
+    sched_set_current_tls_base(0);
+    gdt_reset_user_tls();
     memset(g_user_process.dyn_modules, 0, sizeof(g_user_process.dyn_modules));
     g_user_process.dyn_module_count = 0;
     g_user_process.dyn_next_addr = USER_DYNAMIC_APP_BASE;
@@ -965,6 +1037,7 @@ static __attribute__((naked, noreturn)) void usercmd_enter_user_mode(void) {
         "movw $0x23, %ax\n\t"
         "movw %ax, %ds\n\t"
         "movw %ax, %es\n\t"
+        "movw $0x33, %ax\n\t"
         "movw %ax, %fs\n\t"
         "movw %ax, %gs\n\t"
         "pushl $0x23\n\t"
@@ -1263,7 +1336,8 @@ int exec_user_command(const char* cmd_name, const char* args) {
     }
 
     unsigned int high_min = 0, high_max = 0;
-    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max);
+    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max, (elf32_phdr_t*)0);
+    unsigned int user_tls_base = 0;
     paging_space_t* app_space = (paging_space_t*)0;
     unsigned int active_stack_base = USER_APP_STACK_BASE;
     unsigned int active_stack_size = USER_APP_STACK_SIZE;
@@ -1289,7 +1363,8 @@ int exec_user_command(const char* cmd_name, const char* args) {
         sched_set_current_vm_space(app_space);
 
         unsigned int loaded_min = 0, loaded_max = 0;
-        if (load_high_elf32_streaming(&app_entry, app_space, &loaded_min, &loaded_max, &entry_address) != 0) {
+        if (load_high_elf32_streaming(&app_entry, app_space, &loaded_min, &loaded_max,
+                                      &entry_address, &user_tls_base) != 0) {
             usercmd_cleanup_vm_space();
             g_usercmd_active = 0;
             print_color_string("CykShell: failed to load high ELF: ", VGA_RED);
@@ -1505,6 +1580,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
     usercmd_prepare_stack_guard();
     if (g_usercmd_cancel_requested && usercmd_cancel_loading(&staged_image)) return 1;
     if (use_user_mode) {
+        sched_set_current_tls_base(user_tls_base);
         g_usercmd_user_entry = entry_address;
         g_usercmd_user_esp = usercmd_build_user_return_frame(
             app_argc, app_argv, app_stack_top);
@@ -1673,6 +1749,11 @@ static __attribute__((noreturn, used)) void usercmd_abort_from_exception_impl(vo
     usercmd_print_hex(eip);
     print_string(", error ");
     usercmd_print_hex(error_code);
+    if (g_usercmd_abort_regs) {
+        print_string(", FS "); usercmd_print_hex(g_usercmd_abort_regs->fs);
+        print_string(", GS "); usercmd_print_hex(g_usercmd_abort_regs->gs);
+        print_string(", TLS base "); usercmd_print_hex(gdt_get_user_tls_base());
+    }
     if (vector == 14) {
         print_string(", CR2 ");
         usercmd_print_hex(g_usercmd_abort_cr2);
@@ -1754,6 +1835,44 @@ unsigned int usercmd_current_pid(void) {
     return g_usercmd_app_started ? g_user_process.pid : 0;
 }
 
+void usercmd_clone_task_context(unsigned int child_pid, paging_space_t* child_space) {
+    if (child_pid <= 1u || !child_space) return;
+    usercmd_task_context_t* available = (usercmd_task_context_t*)0;
+    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
+        if (context->used && context->pid == child_pid) {
+            available = context;
+            break;
+        }
+        if (!context->used && !available) available = context;
+    }
+    if (!available) return;
+    unsigned int owner = usercmd_current_pid();
+    heap_set_allocation_owner(0);
+    user_process_t* child_process = (user_process_t*)malloc(sizeof(user_process_t));
+    heap_set_allocation_owner(owner);
+    if (!child_process) return;
+    *child_process = g_user_process;
+    child_process->pid = child_pid;
+    child_process->vm_space = child_space;
+    available->pid = child_pid;
+    available->used = 1;
+    available->process = child_process;
+}
+
+void usercmd_forget_task_context(unsigned int pid) {
+    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
+        if (context->used && context->pid == pid) {
+            heap_set_allocation_owner(0);
+            free(context->process);
+            memset(context, 0, sizeof(*context));
+            heap_set_allocation_owner(usercmd_current_pid());
+            return;
+        }
+    }
+}
+
 #define EXECVE_MAX_ARGS 128
 #define EXECVE_ARG_BUF  16384
 #define EXECVE_MAX_ENVS 64
@@ -1829,7 +1948,7 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     }
 
     unsigned int high_min = 0, high_max = 0;
-    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max);
+    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max, (elf32_phdr_t*)0);
     paging_space_t* old_space = sched_get_current_vm_space();
     paging_space_t* new_space = paging_create_address_space();
     if (!new_space) {
@@ -1841,6 +1960,7 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     unsigned int stack_size = is_high_elf ? USER_HIGH_STACK_SIZE : USER_APP_STACK_SIZE;
     unsigned int entry_address = 0;
     unsigned int loaded_max = 0;
+    unsigned int new_tls_base = 0;
     unsigned short elf_type = ELF_ET_EXEC;
     dyn_module_t local_mods[USER_MAX_DYN_MODULES];
     memset(local_mods, 0, sizeof(local_mods));
@@ -1855,7 +1975,8 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
         }
         sched_set_current_vm_space(new_space);
         unsigned int loaded_min = 0;
-        if (load_high_elf32_streaming(&app_entry, new_space, &loaded_min, &loaded_max, &entry_address) != 0) {
+        if (load_high_elf32_streaming(&app_entry, new_space, &loaded_min, &loaded_max,
+                                      &entry_address, &new_tls_base) != 0) {
             sched_set_current_vm_space(old_space);
             paging_switch_address_space(old_space);
             paging_destroy_address_space(new_space);
@@ -1971,6 +2092,9 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
         paging_destroy_address_space(old_space);
     }
 
+    sched_set_current_tls_base(new_tls_base);
+    regs->gs = GDT_USER_TLS;
+    regs->fs = GDT_USER_TLS;
     regs->eip = entry_address;
     regs->useresp = sp;
     regs->eax = 0;

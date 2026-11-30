@@ -33,6 +33,7 @@ void sched_preempt_disable(void);
 void sched_preempt_enable(void);
 void sched_set_current_vm_space(paging_space_t* space);
 paging_space_t* sched_get_current_vm_space(void);
+void sched_set_current_tls_base(unsigned int tls_base);
 int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
                           const registers_t* child_regs, unsigned int parent_pid);
 int sched_waitpid(unsigned int parent_pid, int target_pid, int* status_out, int options);

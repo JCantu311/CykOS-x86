@@ -17,6 +17,7 @@ typedef struct {
     unsigned int total_ticks;
     int exit_code;
     int is_idle;
+    unsigned int tls_base;
     paging_space_t* vm_space;
 } task_t;
 
@@ -50,10 +51,12 @@ __asm__(
     ".global fork_child_iret_trampoline\n"
     "fork_child_iret_trampoline:\n"
     "    popl %eax\n"
+    "    movw %ax, %gs\n"
+    "    popl %eax\n"
+    "    movw %ax, %fs\n"
+    "    popl %eax\n"
     "    movw %ax, %ds\n"
     "    movw %ax, %es\n"
-    "    movw %ax, %fs\n"
-    "    movw %ax, %gs\n"
     "    popa\n"
     "    addl $8, %esp\n"
     "    iret\n"
@@ -144,6 +147,7 @@ static void sched_schedule_locked(void) {
     if (next->kernel_stack_top) {
         gdt_set_kernel_stack(next->kernel_stack_top);
     }
+    gdt_set_user_tls_base(next->tls_base);
     paging_switch_address_space(next->vm_space);
     sched_context_switch(&prev->kernel_esp, next->kernel_esp);
 }
@@ -300,6 +304,13 @@ void sched_set_current_vm_space(paging_space_t* space) {
     }
 }
 
+void sched_set_current_tls_base(unsigned int tls_base) {
+    if (g_current_task) {
+        g_current_task->tls_base = tls_base;
+        gdt_set_user_tls_base(tls_base);
+    }
+}
+
 paging_space_t* sched_get_current_vm_space(void) {
     return g_current_task ? g_current_task->vm_space : (void*)0;
 }
@@ -355,6 +366,7 @@ int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
     t->kernel_stack_top = stack_top;
     t->kernel_esp = (unsigned int)sp;
     t->quantum = SCHED_TIME_SLICE_MS;
+    t->tls_base = g_current_task ? g_current_task->tls_base : 0;
     t->vm_space = vm_space;
 
     int pid = (int)t->pid;

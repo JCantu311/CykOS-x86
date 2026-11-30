@@ -301,21 +301,27 @@ __asm__(
     "    pusha\n"
     "    movw %ds, %ax\n"
     "    pushl %eax\n"
+    "    movw %fs, %ax\n"
+    "    pushl %eax\n"
+    "    movw %gs, %ax\n"
+    "    pushl %eax\n"
     "    movw $0x10, %ax\n"   // Load Kernel Data Segment (0x10)
     "    movw %ax, %ds\n"
     "    movw %ax, %es\n"
     "    movw %ax, %fs\n"
     "    movw %ax, %gs\n"
-    "    pushl %esp\n"        // Pass pointer to registers_t as argument
+    "    pushl %esp\n"        // Pass segment selectors and CPU state to C.
     "    call fault_handler\n"
     "    addl $4, %esp\n"
-    "    movl 32(%esp), %eax\n" // Load updated eax from registers_t.eax.
-    "    movl %eax, 32(%esp)\n" // Update the saved PUSHA EAX slot; offset 28 is saved ECX.
+    "    movl 40(%esp), %eax\n" // Load updated eax from registers_t.eax.
+    "    movl %eax, 40(%esp)\n" // EAX is at byte offset 40 in this saved frame.
+    "    popl %eax\n"
+    "    movw %ax, %gs\n"
+    "    popl %eax\n"
+    "    movw %ax, %fs\n"
     "    popl %eax\n"
     "    movw %ax, %ds\n"
     "    movw %ax, %es\n"
-    "    movw %ax, %fs\n"
-    "    movw %ax, %gs\n"
     "    popa\n"
     "    addl $8, %esp\n"     // Clean up pushed error code and interrupt number
     "    iret\n"

@@ -31,12 +31,44 @@ cp -a "${TC_DIR}/sysroot" "${SYSROOT}"
 cp "${TC_DIR}/i686-cykos-gcc" "${WORK_DIR}/bin/i686-cykos-gcc"
 chmod +x "${WORK_DIR}/bin/i686-cykos-gcc"
 
+# Rebuild installed programs whenever their C runtime, headers, or high-ELF
+# layout changes. The compiler driver's implicit CRT/linker-script inputs are
+# not tracked by the upstream makefiles as ordinary prerequisites.
+SYSROOT_STAMP="$(find "${SYSROOT}" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+if [[ ! -f "${WORK_DIR}/.sysroot-stamp" ]] ||
+   [[ "$(cat "${WORK_DIR}/.sysroot-stamp")" != "${SYSROOT_STAMP}" ]]; then
+    RELINK_GCC_RUNTIME=0
+    if [[ -x "${OUT_ROOT}/usr/bin/gcc" && -f "${WORK_DIR}/.sysroot-stamp" &&
+          "${ROOT_DIR}/bin/libc.a" -nt "${OUT_ROOT}/usr/bin/gcc" &&
+          -z "$(find "${ROOT_DIR}/libc/include" -type f -newer "${OUT_ROOT}/usr/bin/gcc" -print -quit)" &&
+          ! "${TC_DIR}/cykos-high.ld" -nt "${OUT_ROOT}/usr/bin/gcc" &&
+          ! "${TC_DIR}/i686-cykos-gcc" -nt "${OUT_ROOT}/usr/bin/gcc" ]]; then
+        RELINK_GCC_RUNTIME=1
+    fi
+
+    if [[ "${RELINK_GCC_RUNTIME}" -eq 1 ]]; then
+        echo "[toolchain] CykOS libc changed; relinking GCC runtime binaries..."
+        rm -f "${BUILD_DIR}/gcc/gcc/cc1" "${BUILD_DIR}/gcc/gcc/xgcc"
+    else
+        echo "[toolchain] CykOS sysroot headers or layout changed; rebuilding GCC..."
+        rm -rf "${BUILD_DIR}/gcc"
+    fi
+    printf '%s' "${SYSROOT_STAMP}" > "${WORK_DIR}/.sysroot-stamp"
+fi
+
 export CYKOS_SYSROOT="${SYSROOT}"
 export CC="${WORK_DIR}/bin/i686-cykos-gcc"
 BUILD_CC_RAW="${CC_FOR_BUILD:-gcc}"
 cat > "${WORK_DIR}/bin/build-cc" <<EOF
 #!/usr/bin/env bash
-exec ${BUILD_CC_RAW} -std=gnu89 -Wno-implicit-function-declaration -Wno-implicit-int -Wno-return-mismatch "\$@"
+BUILD_C_STD=gnu89
+for arg in "\$@"; do
+    case "\$arg" in
+        */bfd/doc/chew.c|bfd/doc/chew.c|*/doc/chew.c|doc/chew.c|chew.c) BUILD_C_STD=gnu99 ;;
+    esac
+done
+exec ${BUILD_CC_RAW} "\$@" -std="\$BUILD_C_STD" \\
+    -Wno-implicit-function-declaration -Wno-implicit-int -Wno-return-mismatch
 EOF
 chmod +x "${WORK_DIR}/bin/build-cc"
 export CC_FOR_BUILD="${WORK_DIR}/bin/build-cc"
@@ -78,7 +110,7 @@ elif command -v x86_64-linux-gnu-ar &>/dev/null; then
 else
     export AR="${AR:-ar}" RANLIB="${RANLIB:-ranlib}" STRIP="${STRIP:-strip}"
 fi
-export CFLAGS="-O2 -std=gnu89 -Wno-implicit-function-declaration"
+export CFLAGS="-O2 -std=gnu99 -Wno-implicit-function-declaration"
 export LDFLAGS=""
 
 mkdir -p "${CACHE_SRC}"
@@ -101,6 +133,13 @@ download_and_extract() {
 download_and_extract "binutils-${BINUTILS_VER}" \
     "https://ftp.gnu.org/gnu/binutils/binutils-${BINUTILS_VER}.tar.xz"
 
+BINUTILS_FLAGS_STAMP="${CC}|${CFLAGS}|${LDFLAGS}"
+if [[ ! -f "${WORK_DIR}/.binutils-flags-stamp" ]] ||
+   [[ "$(cat "${WORK_DIR}/.binutils-flags-stamp")" != "${BINUTILS_FLAGS_STAMP}" ]]; then
+    echo "[toolchain] Binutils build flags changed; refreshing build directory..."
+    rm -rf "${BUILD_DIR}/binutils"
+    printf '%s' "${BINUTILS_FLAGS_STAMP}" > "${WORK_DIR}/.binutils-flags-stamp"
+fi
 mkdir -p "${BUILD_DIR}/binutils"
 cd "${BUILD_DIR}/binutils"
 if [[ -f binutils/config.h ]] && ! grep -q '^#define HAVE_UTIME_H 1' binutils/config.h; then
@@ -124,12 +163,60 @@ make -j"${JOBS}" MAKEINFO=true all-binutils all-gas all-ld
 make DESTDIR="${STAGE_ROOT}" MAKEINFO=true install-binutils install-gas install-ld
 
 # 3. Build GCC (C compiler: gcc, cc1, collect2, libgcc)
+# Keep GCC 4.6's garbage-collector page groups small for the constrained CykOS
+# runtime. This controls pool granularity; large standalone allocations are
+# handled by the CykOS libc allocator.
+export CFLAGS="-O2 -std=gnu89 -Wno-implicit-function-declaration -DGGC_QUIRE_SIZE=1"
 GCC_EXT="tar.xz"
 case "${GCC_VER}" in
     4.[0-7].*) GCC_EXT="tar.bz2" ;;
 esac
 download_and_extract "gcc-${GCC_VER}" \
     "https://ftp.gnu.org/gnu/gcc/gcc-${GCC_VER}/gcc-${GCC_VER}.${GCC_EXT}"
+
+# GCC 4.6's GGC page allocator uses getpagesize() to compute its allocation
+# orders. The observed 1 GiB and 2 GiB allocation requests grow in 4 MiB
+# increments, while CykOS user mappings use 4 KiB pages. Pin the allocator to
+# the actual CykOS user page size.
+GGC_PAGE_SOURCE="${SRC_DIR}/gcc-${GCC_VER}/gcc/ggc-page.c"
+if grep -q 'G.pagesize = getpagesize();' "${GGC_PAGE_SOURCE}"; then
+    sed -i 's/G.pagesize = getpagesize();/G.pagesize = 4096;/' "${GGC_PAGE_SOURCE}"
+fi
+if ! grep -q 'G.pagesize = 4096;' "${GGC_PAGE_SOURCE}"; then
+    echo "[toolchain] Could not set GCC GGC page size to 4096 bytes" >&2
+    exit 1
+fi
+if ! grep -q 'CykOS GGC runtime page size=' "${GGC_PAGE_SOURCE}"; then
+    sed -i '/G.pagesize = 4096;/a\  fprintf (stderr, "CykOS GGC runtime page size=%lu\\n", (unsigned long) G.pagesize);' \
+        "${GGC_PAGE_SOURCE}"
+fi
+if ! grep -q 'CykOS GGC allocation=' "${GGC_PAGE_SOURCE}"; then
+    sed -i '/allocation = XNEWVEC (char, alloc_size);/i\      if (alloc_size > 0x04000000) fprintf (stderr, "CykOS GGC allocation=%lu page=%lu entry=%lu\\n", (unsigned long) alloc_size, (unsigned long) G.pagesize, (unsigned long) entry_size);' \
+        "${GGC_PAGE_SOURCE}"
+fi
+XMALLOC_SOURCE="${SRC_DIR}/gcc-${GCC_VER}/libiberty/xmalloc.c"
+python3 - "${XMALLOC_SOURCE}" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+source = path.read_text()
+marker = "CykOS xmalloc caller="
+needle = "  if (!newmem)\n    xmalloc_failed (size);"
+replacement = (
+    "  if (!newmem)\n"
+    "    {\n"
+    "      fprintf (stderr, \"CykOS xmalloc caller=0x%08lx\\n\", "
+    "(unsigned long) __builtin_return_address (0));\n"
+    "      xmalloc_failed (size);\n"
+    "    }"
+)
+if marker not in source:
+    if needle not in source:
+        raise SystemExit("[toolchain] Could not instrument GCC xmalloc failure")
+    source = source.replace(needle, replacement, 1)
+    path.write_text(source)
+PY
 
 if [[ ! -d "${SRC_DIR}/gcc-${GCC_VER}/gmp" ]]; then
     echo "[toolchain] Downloading GCC prerequisites (GMP, MPFR, MPC) over HTTPS..."
@@ -190,6 +277,15 @@ make DESTDIR="${STAGE_ROOT}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-c
 for tool in gcc gcov cpp as ld ar ranlib nm objdump objcopy readelf size strings strip; do
     if [[ ! -e "${STAGE_ROOT}/usr/bin/${tool}" && -e "${STAGE_ROOT}/usr/bin/i686-elf-${tool}" ]]; then
         cp -a "${STAGE_ROOT}/usr/bin/i686-elf-${tool}" "${STAGE_ROOT}/usr/bin/${tool}"
+    fi
+done
+
+# GCC launches cc1 via PATH in the CykOS libc. Keep the installed libexec
+# copy for GCC's normal layout, and also provide PATH-visible helper copies.
+for helper in cc1 collect2 lto-wrapper; do
+    if [[ -x "${STAGE_ROOT}/usr/libexec/gcc/i686-elf/${GCC_VER}/${helper}" ]]; then
+        cp -a "${STAGE_ROOT}/usr/libexec/gcc/i686-elf/${GCC_VER}/${helper}" \
+            "${STAGE_ROOT}/usr/bin/${helper}"
     fi
 done
 

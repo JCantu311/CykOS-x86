@@ -2,6 +2,7 @@
 #define USERCMD_H
 
 #include "idt.h"
+#include "paging.h"
 
 /**
  * Searches /ETC/USERCMDS.LST for a command alias mapping.
@@ -45,6 +46,8 @@ void usercmd_request_app_abort(void);
 void usercmd_apply_pending_app_abort(registers_t* regs);
 int usercmd_redirect_user_irq(registers_t* regs);
 unsigned int usercmd_current_pid(void);
+void usercmd_clone_task_context(unsigned int child_pid, paging_space_t* child_space);
+void usercmd_forget_task_context(unsigned int pid);
 void* usercmd_app_sbrk(int increment);
 unsigned int usercmd_app_brk(unsigned int requested);
 /** Reap the most recently exited foreground app; returns its pid or -1. */

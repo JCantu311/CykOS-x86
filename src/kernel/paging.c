@@ -12,11 +12,11 @@
 #define PAGE_PCD     0x010u
 #define LARGE_PAGE_SIZE 0x400000u
 #define MANAGED_LIMIT 0x02000000u
-#define USER_VIRT_LIMIT 0x40000000u /* 1 GiB per-process user virtual address limit */
+#define USER_VIRT_LIMIT 0x60000000u /* 1.5 GiB per-process user virtual address limit */
 #define EXT_DIR_START 8u
-#define EXT_DIR_COUNT 248u /* PDEs 8..255 cover 32 MiB..1 GiB */
+#define EXT_DIR_COUNT 376u /* PDEs 8..383 cover 32 MiB..1.5 GiB */
 
-#define PMM_MAX_PAGES 65536u /* Up to 256 MiB of physical page frames */
+#define PMM_MAX_PAGES 393216u /* Cap managed physical memory at 1.5 GiB. */
 
 struct paging_space {
     unsigned int* page_directory;
@@ -40,7 +40,7 @@ static unsigned char* g_pmm_bitmap;
 static unsigned int g_pmm_hint;
 static int g_has_pse_window;
 
-#define KPHYS_WINDOW_BASE 0x80000000u /* Maps physical 0..512 MiB supervisor-only */
+#define KPHYS_WINDOW_BASE USER_VIRT_LIMIT /* Maps physical memory above user space. */
 
 static inline void* phys_to_kvirt(unsigned int phys) {
     return (void*)(g_has_pse_window ? (KPHYS_WINDOW_BASE + phys) : phys);
@@ -159,10 +159,12 @@ int paging_init(void) {
         }
     }
     if (has_pse) {
-        /* Map physical 0..512 MiB at 0x80000000..0xA0000000 (supervisor-only)
+        /* Map physical 0..1.5 GiB at 0x60000000..0xC0000000 (supervisor-only)
          * so PMM zeroing/cloning never collides with user virtual mappings. */
-        for (unsigned int d = 0; d < 128u; d++) {
-            g_page_directory[512u + d] = (d * LARGE_PAGE_SIZE) | PAGE_PRESENT | PAGE_WRITE | PAGE_LARGE;
+        for (unsigned int d = 0; d < 384u; d++) {
+            unsigned int directory = KPHYS_WINDOW_BASE / LARGE_PAGE_SIZE + d;
+            g_page_directory[directory] = (d * LARGE_PAGE_SIZE) |
+                                          PAGE_PRESENT | PAGE_WRITE | PAGE_LARGE;
         }
     }
 
@@ -377,7 +379,11 @@ void paging_destroy_address_space(paging_space_t* space) {
                 }
             }
         }
-        free(space->ext_allocs[d]);
+        if (g_has_pse_window) {
+            pmm_free_page((unsigned int)space->ext_allocs[d]);
+        } else {
+            free(space->ext_allocs[d]);
+        }
     }
 
     free(space->allocation);
@@ -390,14 +396,24 @@ static unsigned int* paging_get_or_alloc_ext_table(paging_space_t* space, unsign
     if (space->ext_tables[idx]) return space->ext_tables[idx];
     if (!create) return (void*)0;
 
-    void* alloc = malloc(PAGE_SIZE * 2u - 1u);
-    if (!alloc) return (void*)0;
-    unsigned int aligned = ((unsigned int)alloc + PAGE_SIZE - 1u) & PAGE_MASK;
-    unsigned int* table = (unsigned int*)aligned;
+    void* alloc;
+    unsigned int* table;
+    unsigned int table_address;
+    if (g_has_pse_window) {
+        table_address = pmm_alloc_page();
+        if (!table_address) return (void*)0;
+        alloc = (void*)table_address;
+        table = (unsigned int*)phys_to_kvirt(table_address);
+    } else {
+        alloc = malloc(PAGE_SIZE * 2u - 1u);
+        if (!alloc) return (void*)0;
+        table_address = ((unsigned int)alloc + PAGE_SIZE - 1u) & PAGE_MASK;
+        table = (unsigned int*)table_address;
+    }
     memset(table, 0, PAGE_SIZE);
     space->ext_allocs[idx] = alloc;
     space->ext_tables[idx] = table;
-    space->page_directory[directory] = aligned | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
+    space->page_directory[directory] = table_address | PAGE_PRESENT | PAGE_WRITE | PAGE_USER;
     return table;
 }
 
