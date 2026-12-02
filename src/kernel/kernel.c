@@ -1,3 +1,5 @@
+#include "rtc.h"
+#include "random.h"
 #include "cykastd.h"
 #include "ata.h"
 #include "fat16.h"
@@ -95,6 +97,8 @@ void kernel_main(void) {
     // 1. Initialize CPU Interrupt Descriptor Table (Catches exceptions, prevents Triple Faults)
     idt_init();
     sched_init();
+    rtc_init();      /* wall clock from the CMOS RTC (needs the PIT tick) */
+    random_init();   /* getrandom() generator */
 
     char msg_init[] = "CykOS Kernel Init (GDT + Paging + IDT + Syscalls [OK])\n";
     char msg_pass[] = "PASS\n";

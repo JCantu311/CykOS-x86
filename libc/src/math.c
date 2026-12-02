@@ -161,3 +161,77 @@ double fmod(double numerator, double denominator)
     }
     return numerator < 0.0 ? -remainder : remainder;
 }
+
+/* modf, ceil, sqrt (added for ported libraries such as libpng). */
+double modf(double value, double* integer_part)
+{
+    double whole = value < 0.0 ? -floor(-value) : floor(value);
+    if (integer_part) *integer_part = whole;
+    return value - whole;
+}
+
+double ceil(double value)
+{
+    double f = floor(value);
+    return f == value ? f : f + 1.0;
+}
+
+double sqrt(double value)
+{
+    double result;
+    __asm__("fsqrt" : "=t"(result) : "0"(value));
+    return result;
+}
+
+/* floor, frexp, ldexp: declared in math.h but previously not implemented.
+ * IEEE 754 double: 1 sign bit, 11 exponent bits, 52 fraction bits. */
+typedef union { double d; unsigned long long u; } math_bits_t;
+
+double floor(double value)
+{
+    math_bits_t v = { value };
+    int exponent = (int)((v.u >> 52) & 0x7FF) - 1023;
+    if (exponent >= 52) return value;                      /* integral, inf or NaN */
+    if (exponent < 0) {
+        if (value >= 0.0) return (v.u << 1) ? 0.0 : value;   /* keeps +0.0 */
+        return -1.0;
+    }
+    unsigned long long fraction_mask = 0x000FFFFFFFFFFFFFull >> exponent;
+    if ((v.u & fraction_mask) == 0) return value;          /* already integral */
+    if (value < 0.0) v.u += 0x0010000000000000ull >> exponent;
+    v.u &= ~fraction_mask;
+    return v.d;
+}
+
+double frexp(double value, int* exponent)
+{
+    math_bits_t v = { value };
+    int e = (int)((v.u >> 52) & 0x7FF);
+    if (e == 0) {
+        if ((v.u << 1) == 0) { if (exponent) *exponent = 0; return value; }   /* zero */
+        v.d = value * 18014398509481984.0;                  /* subnormal: scale by 2^54 */
+        e = (int)((v.u >> 52) & 0x7FF) - 54;
+    } else if (e == 0x7FF) {
+        if (exponent) *exponent = 0;
+        return value;                                         /* inf or NaN */
+    }
+    if (exponent) *exponent = e - 1022;
+    v.u = (v.u & ~(0x7FFull << 52)) | (1022ull << 52);       /* mantissa in [0.5, 1) */
+    return v.d;
+}
+
+double ldexp(double value, int exponent)
+{
+    /* Scale in steps that stay within the double range. */
+    while (exponent > 1000) { value *= 1.0715086071862673e301; exponent -= 1000; }   /* 2^1000 */
+    while (exponent < -1000) { value *= 9.332636185032189e-302; exponent += 1000; } /* 2^-1000 */
+    if (exponent == 0) return value;
+    math_bits_t scale;
+    int biased = exponent + 1023;
+    if (biased <= 0) {                                        /* would be subnormal: two steps */
+        scale.u = (unsigned long long)(biased + 600) << 52;
+        return value * scale.d * 2.409919865102884e-181;      /* 2^-600 */
+    }
+    scale.u = (unsigned long long)biased << 52;
+    return value * scale.d;
+}

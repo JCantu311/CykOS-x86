@@ -38,7 +38,6 @@ SECTIONS
     .bss (NOLOAD) : {
         *(.bss*)
         *(COMMON)
-        . = ALIGN(4096);
     } :data
     __bss_end = .;
     _kernel_end = .;

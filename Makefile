@@ -58,15 +58,25 @@ HAS_VBOXMANAGE := $(shell command -v VBoxManage >/dev/null 2>&1 && echo 1)
 HAS_QEMU_IMG := $(shell command -v qemu-img >/dev/null 2>&1 && echo 1)
 HAS_XORRISO := $(shell command -v xorriso >/dev/null 2>&1 && echo 1)
 
-COMMON_CFLAGS := -m32 -ffreestanding -O2 -nostdlib -fno-pic -fno-pie \
+# Kernel and driver code must not use SSE/MMX: the kernel never saves or
+# restores that state, and auto-vectorised loops fault on unaligned stacks.
+KERNEL_NOSIMD := -mno-sse -mno-sse2 -mno-mmx -mno-3dnow -mno-avx
+
+COMMON_CFLAGS := -m32 -ffreestanding -O2 -nostdlib -fno-pic -fno-pie $(KERNEL_NOSIMD) \
 	-fno-delete-null-pointer-checks --param=min-pagesize=0 \
 	-ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables \
 	-fno-builtin -fno-stack-protector -Wall -Wextra \
 	-Isrc/kernel -Isrc/storage -Isrc/drivers
 
-DRIVER_CFLAGS := -m32 -DMODULE_LOAD_ADDRESS=0 -ffreestanding -O2 -nostdlib -fPIC \
+DRIVER_CFLAGS := -m32 -DMODULE_LOAD_ADDRESS=0 -ffreestanding -O2 -nostdlib -fPIC $(KERNEL_NOSIMD) \
 	-fno-asynchronous-unwind-tables -fno-builtin -fno-stack-protector \
 	-Wall -Wextra -Isrc/kernel -Isrc/storage -Isrc/drivers
+
+# The shell is linked into the kernel, so like other kernel code it must not
+# use SSE (the kernel does not save SSE state). The i586 target has no SSE in
+# either the shell or Rust's prebuilt core library. User programs keep the
+# i686/SSE2 baseline, which boot.s enforces with a CPUID check.
+SHELL_RUST_TARGET := i586-unknown-linux-gnu
 
 RUST_FLAGS := --target i686-unknown-linux-gnu -O -C debuginfo=0 \
 	-C overflow-checks=no -C relocation-model=pic -C panic=abort
@@ -88,14 +98,15 @@ KERNEL_OBJS := $(patsubst %.c,bin/%.o,$(notdir $(KERNEL_SRCS)))
 KERNEL_LINK_OBJS := bin/boot.o bin/cykastd.o bin/ata.o bin/ahci.o bin/nvme.o \
 	bin/fat16.o bin/fat32.o bin/ext2.o bin/vfs.o bin/modload.o bin/usercmd.o \
 	bin/idt.o bin/syscall.o bin/permissions.o bin/accounts.o bin/heap.o \
-	bin/paging.o bin/gdt.o bin/exports.o bin/pci.o bin/sched.o bin/net.o bin/kernel.o
+	bin/paging.o bin/gdt.o bin/exports.o bin/pci.o bin/sched.o bin/net.o bin/netsock.o \
+	bin/rtc.o bin/random.o bin/kernel.o
 
 # Drivers from DRIVERS.LST (or defaults)
 ifneq ($(wildcard DRIVERS.LST),)
 DRIVER_PAIRS := $(shell awk '!/^[[:space:]]*(#|$$)/ { print $$1 ":" $$2 }' DRIVERS.LST)
 DRIVER_BINS := $(foreach p,$(DRIVER_PAIRS),$(word 2,$(subst :, ,$(p))))
 else
-DRIVER_BINS := bin/cykeybrd.drv bin/cysound.drv bin/cykdisk.drv bin/cydisplay.drv bin/cykusb.drv
+DRIVER_BINS := bin/cykeybrd.drv bin/cysound.drv bin/cypcspk.drv bin/cyhda.drv bin/cykdisk.drv bin/cydisplay.drv bin/cykusb.drv
 endif
 
 # Rust userland apps
@@ -140,7 +151,8 @@ ISO_TARGET := $(if $(HAS_XORRISO),bin/images/cykos-installer.iso,)
 ALL_IMAGE_DEPS := \
 	bin/mbr.bin bin/stage2.bin bin/KERNEL.BIN bin/KERNEL.ELF $(BOOTX64_TARGET) \
 	bin/SHELL.BIN $(DRIVER_BINS) $(SO_BINS) bin/MODULES.CFG \
-	$(RUST_APP_BINS) $(C_APP_BINS) bin/LUA.BIN bin/DOOM.BIN bin/DOOM1.WAD
+	$(RUST_APP_BINS) $(C_APP_BINS) bin/LUA.BIN bin/DOOM.BIN bin/DOOM1.WAD bin/GENERALUSER-GS.SF2 \
+	bin/LINKS.BIN bin/TLSTEST.BIN
 
 .PHONY: all clean rebuild toolchain
 
@@ -167,7 +179,7 @@ bin/.dirs-ready:
 
 bin/.rust-target-ready: | bin/.dirs-ready
 	@if command -v rustup >/dev/null 2>&1; then \
-		rustup target add i686-unknown-linux-gnu 2>/dev/null || true; \
+		rustup target add i686-unknown-linux-gnu i586-unknown-linux-gnu 2>/dev/null || true; \
 	fi
 	@touch $@
 
@@ -192,9 +204,9 @@ bin/%.o: src/storage/%.c | bin/.dirs-ready
 	"$(CC)" $(COMMON_CFLAGS) -c $< -o $@
 
 # Level 3 CykShell (Rust)
-bin/libshell.a: src/user/shell.rs bin/.rust-target-ready
+bin/libshell.a: src/user/shell.rs src/user/terminal.rs bin/.rust-target-ready
 	@echo "Compiling Level 3 CykShell (Rust)..."
-	@rustc --target i686-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib $< -o $@
+	@rustc --target $(SHELL_RUST_TARGET) -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib $< -o $@
 
 # Link Level 1 Kernel (BIOS flat binary) and UEFI ELF32 Multiboot2 kernel
 bin/KERNEL.BIN: $(KERNEL_LINK_OBJS) bin/libshell.a config/linker.ld
@@ -250,7 +262,7 @@ bin/SHELL.BIN: bin/kernel_syms.ld bin/libshell.a src/user/shell.ld
 
 # Level 2 Standalone Drivers (compiled in parallel)
 define DRIVER_RULE
-$(word 2,$(subst :, ,$(1))): $(word 1,$(subst :, ,$(1))) Makefile DRIVERS.LST src/kernel/module.h | bin/.dirs-ready
+$(word 2,$(subst :, ,$(1))): $(word 1,$(subst :, ,$(1))) Makefile DRIVERS.LST src/kernel/module.h src/kernel/modload.h | bin/.dirs-ready
 	@mkdir -p "$$(dir $$@)"
 	@echo "Building relocatable driver: $$< -> $$@"
 	@"$(CC)" $(DRIVER_CFLAGS) -c "$$<" -o "$$@.o"
@@ -268,6 +280,7 @@ bin/MODULES.CFG: DRIVERS.LST | bin/.dirs-ready
 		echo "$$line" | grep -q '^#' && continue; \
 		driver_file=$$(echo "$$line" | awk '{print $$2}'); \
 		[ -z "$$driver_file" ] && continue; \
+		[ "$$(echo "$$line" | awk '{print $$3}')" = "ondemand" ] && continue; \
 		driver_filename="$${driver_file##*/}"; \
 		driver_stem_upper=$$(echo "$${driver_filename%.*}" | tr '[:lower:]' '[:upper:]'); \
 		driver_ext_upper=$$(echo "$${driver_filename##*.}" | tr '[:lower:]' '[:upper:]'); \
@@ -366,23 +379,161 @@ bin/LUA.BIN: $(LUA_OBJS) bin/libc.a src/user/static_elf.ld
 	@echo "  -> Created: $@ ($$(wc -c < $@) bytes)"
 
 # DoomGeneric (parallelized via jobserver $(MAKE))
-bin/DOOM.BIN: bin/libc.a apps/doom/doomgeneric_cykos.c src/user/static_elf.ld
+bin/DOOM.BIN: bin/libc.a apps/doom/doomgeneric_cykos.c apps/doom/cykos_sound.c apps/doom/cykos_opl.c apps/doom/cykos_gm.c \
+		third_party/nuked-opl3/opl3.c $(DOOM_DIR)/i_sound.c toolchain/cykos-high.ld
 	@echo "Compiling DoomGeneric for CykOS..."
 	@DOOM_OBJS="$$(sed -n 's/^SRC_DOOM = //p' "$(DOOM_DIR)/Makefile" | head -n 1 | tr -d '\r')"; \
-	DOOM_OBJS="$${DOOM_OBJS/doomgeneric_xlib.o/doomgeneric_cykos.o}"; \
+	DOOM_OBJS="$${DOOM_OBJS/doomgeneric_xlib.o/doomgeneric_cykos.o cykos_sound.o cykos_opl.o cykos_gm.o}"; \
 	$(MAKE) -C "$(DOOM_DIR)" -f Makefile \
 		CC="$(CC)" OBJDIR=build OUTPUT="$(DOOM_OUTPUT)" \
-		SRC_DOOM="$$DOOM_OBJS" VPATH=../../../apps/doom \
-		CFLAGS="-m32 -ffreestanding -Os -fno-builtin -fno-stack-protector -fno-pic -fno-pie -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -DNORMALUNIX -D_DEFAULT_SOURCE -DCMAP256 -DCYKOS -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 -I../../../libc/include -I." \
-		LDFLAGS="-nostdlib -static -static-libgcc -no-pie -Wl,-m,elf_i386 -Wl,-T,../../../src/user/static_elf.ld -Wl,--gc-sections -Wl,--no-dynamic-linker -Wl,-u,main -Wl,-s" \
+		SRC_DOOM="$$DOOM_OBJS" VPATH=../../../apps/doom:../../../third_party/nuked-opl3 \
+		CFLAGS="-m32 -ffreestanding -Os -fno-builtin -fno-stack-protector -fno-pic -fno-pie -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -DNORMALUNIX -D_DEFAULT_SOURCE -DCMAP256 -DCYKOS -DFEATURE_SOUND -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200 -I../../../libc/include -I../../../third_party/nuked-opl3 -I../../../third_party/tinysoundfont -I." \
+		LDFLAGS="-nostdlib -static -static-libgcc -no-pie -Wl,-m,elf_i386 -Wl,-T,../../../toolchain/cykos-high.ld -Wl,--gc-sections -Wl,--no-dynamic-linker -Wl,-u,main -Wl,-s" \
 		LIBS="../../../bin/libc.a -lgcc"
+	@echo "  -> Created $@ ($$(wc -c < $@) bytes)"
+
+# Static libraries for ported software (decompression for Links). Each is
+# built from its vendored source with the CykOS libc headers.
+PORT_CFLAGS := -m32 -ffreestanding -O2 -fno-pic -fno-pie -fno-stack-protector \
+	-fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
+	-nostdinc -isystem libc/include -D__cykos__
+
+# $(1) library name, $(2) source root, $(3) sources, $(4) extra CFLAGS
+define PORT_LIB_RULE
+$(1)_OBJS := $$(patsubst $(2)/%.c,bin/port_objs/$(1)/%.o,$(3))
+bin/port_objs/$(1)/%.o: $(2)/%.c | bin/.dirs-ready
+	@mkdir -p $$(dir $$@)
+	@"$$(CC)" $$(PORT_CFLAGS) $(4) -c $$< -o $$@
+bin/lib$(1).a: $$($(1)_OBJS)
+	@echo "Archiving lib$(1).a"
+	@rm -f $$@
+	@ar rcs $$@ $$($(1)_OBJS)
+endef
+
+ZLIB_DIR := third_party/zlib-1.4
+BROTLI_DIR := third_party/brotli-1.2.1/c
+ZSTD_DIR := third_party/zstd-1.6.0/lib
+BZIP2_DIR := third_party/bzip2-1.0.8
+LZMA_DIR := third_party/xz-5.8.4/liblzma
+
+ZLIB_SRCS := $(wildcard $(ZLIB_DIR)/*.c)
+BROTLI_SRCS := $(wildcard $(BROTLI_DIR)/common/*.c $(BROTLI_DIR)/dec/*.c)
+ZSTD_SRCS := $(wildcard $(ZSTD_DIR)/common/*.c $(ZSTD_DIR)/decompress/*.c)
+BZIP2_SRCS := $(addprefix $(BZIP2_DIR)/,blocksort.c huffman.c crctable.c randtable.c compress.c decompress.c bzlib.c)
+# liblzma: decoders and integrity checks only (see ports/xz/config.h)
+LZMA_SRCS := $(filter-out %encoder.c %_enc.c %_mt.c %/outqueue.c %_small.c %_tablegen.c %_gen.c \
+	%/hardware_cputhreads.c %/hardware_physmem.c %/price_table.c %/fastpos_table.c \
+	%/block_buffer_encoder.c %/string_conversion.c %/file_info.c %/easy_preset.c \
+	%/easy_buffer_encoder.c %/easy_encoder_memusage.c %/easy_decoder_memusage.c \
+	%/lzma_encoder_presets.c %/lzma_encoder_optimum_fast.c %/lzma_encoder_optimum_normal.c, \
+	$(wildcard $(LZMA_DIR)/*/*.c))
+LZMA_CFLAGS := -DHAVE_CONFIG_H -Iports/xz $(addprefix -I$(LZMA_DIR)/,api common check lz rangecoder lzma delta simple) \
+	-Ithird_party/xz-5.8.4/common
+
+$(eval $(call PORT_LIB_RULE,z,$(ZLIB_DIR),$(ZLIB_SRCS),-DZ_HAVE_UNISTD_H))
+$(eval $(call PORT_LIB_RULE,brotlidec,$(BROTLI_DIR),$(BROTLI_SRCS),-I$(BROTLI_DIR)/include))
+$(eval $(call PORT_LIB_RULE,zstd,$(ZSTD_DIR),$(ZSTD_SRCS),-DZSTD_DISABLE_ASM -DZSTD_NO_INTRINSICS -I$(ZSTD_DIR) -I$(ZSTD_DIR)/common))
+$(eval $(call PORT_LIB_RULE,bz2,$(BZIP2_DIR),$(BZIP2_SRCS),))
+$(eval $(call PORT_LIB_RULE,lzma,$(LZMA_DIR),$(LZMA_SRCS),$(LZMA_CFLAGS)))
+
+# Image decoders for Links' graphics mode.
+PNG_DIR := third_party/libpng-1.6.59
+JPEG_DIR := third_party/libjpeg-turbo-3.2.1/src
+WEBP_DIR := third_party/libwebp-1.6.0/src
+PNG_SRCS := $(wildcard $(PNG_DIR)/*.c)
+# libjpeg-turbo: the library sources of its CMake build (8/12/16-bit
+# variants come from the wrapper/ files), without SIMD.
+JPEG_SRCS := $(filter-out $(JPEG_DIR)/jcstest.c $(JPEG_DIR)/jdatadst-tj.c $(JPEG_DIR)/jdatasrc-tj.c \
+	$(JPEG_DIR)/jccolext.c $(JPEG_DIR)/jdcolext.c $(JPEG_DIR)/jdcol565.c $(JPEG_DIR)/jdmrgext.c \
+	$(JPEG_DIR)/jdmrg565.c $(JPEG_DIR)/jstdhuff.c $(JPEG_DIR)/jpegtran.c \
+	$(addprefix $(JPEG_DIR)/,jcapistd.c jccoefct.c jccolor.c jcdctmgr.c jcdiffct.c jclossls.c \
+	jcmainct.c jcprepct.c jcsample.c jdapistd.c jdcoefct.c jdcolor.c jddctmgr.c jddiffct.c \
+	jdlossls.c jdmainct.c jdmerge.c jdpostct.c jdsample.c jfdctfst.c jfdctint.c jidctflt.c \
+	jidctfst.c jidctint.c jidctred.c jquant1.c jquant2.c jutils.c), \
+	$(wildcard $(JPEG_DIR)/j*.c)) $(wildcard $(JPEG_DIR)/wrapper/j*.c)
+# libwebp: decoder (encoder-only DSP files excluded); built without SSE2
+# intrinsics, which need compiler headers outside the CykOS sysroot.
+WEBP_SRCS := $(filter-out $(WEBP_DIR)/dsp/cost.c $(WEBP_DIR)/dsp/enc.c $(WEBP_DIR)/dsp/lossless_enc.c, \
+	$(wildcard $(WEBP_DIR)/dec/*.c $(WEBP_DIR)/dsp/*.c $(WEBP_DIR)/utils/*.c))
+
+$(eval $(call PORT_LIB_RULE,png,$(PNG_DIR),$(PNG_SRCS),-Iports/libpng -I$(PNG_DIR) -I$(ZLIB_DIR) -DPNG_ARM_NEON_OPT=0 -DPNG_INTEL_SSE_OPT=0))
+$(eval $(call PORT_LIB_RULE,jpeg,$(JPEG_DIR),$(JPEG_SRCS),-Iports/libjpeg-turbo -I$(JPEG_DIR)))
+$(eval $(call PORT_LIB_RULE,webp,$(WEBP_DIR),$(WEBP_SRCS),-mno-sse -mno-sse2 -I$(WEBP_DIR)/.. -I$(WEBP_DIR)))
+
+IMAGE_LIBS := bin/libpng.a bin/libjpeg.a bin/libwebp.a
+IMAGE_INCLUDES := -Iports/libpng -I$(PNG_DIR) -Iports/libjpeg-turbo -I$(JPEG_DIR) -I$(WEBP_DIR)
+
+COMPRESSION_LIBS := bin/libz.a bin/libbrotlidec.a bin/libzstd.a bin/libbz2.a bin/liblzma.a
+COMPRESSION_INCLUDES := -I$(ZLIB_DIR) -I$(BROTLI_DIR)/include -I$(ZSTD_DIR) -I$(BZIP2_DIR) -I$(LZMA_DIR)/api
+
+# wolfSSL TLS library with OpenSSL compatibility (third_party/wolfssl-5.9.4,
+# configured by ports/wolfssl/user_settings.h).
+WOLFSSL_DIR := third_party/wolfssl-5.9.4
+WOLFSSL_SRCS := $(wildcard $(WOLFSSL_DIR)/src/*.c) $(wildcard $(WOLFSSL_DIR)/wolfcrypt/src/*.c)
+WOLFSSL_OBJS := $(patsubst $(WOLFSSL_DIR)/%.c,bin/wolfssl_objs/%.o,$(WOLFSSL_SRCS)) bin/wolfssl_objs/cykos_seed.o
+WOLFSSL_CFLAGS := -m32 -ffreestanding -O2 -fno-pic -fno-pie -fno-stack-protector \
+	-fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
+	-nostdinc -isystem libc/include -D__cykos__ -DWOLFSSL_USER_SETTINGS \
+	-Iports/wolfssl -I$(WOLFSSL_DIR)
+# Programs using wolfSSL's OpenSSL API add these include paths.
+WOLFSSL_INCLUDES := -DWOLFSSL_USER_SETTINGS -Iports/wolfssl -I$(WOLFSSL_DIR) -I$(WOLFSSL_DIR)/wolfssl
+
+bin/wolfssl_objs/%.o: $(WOLFSSL_DIR)/%.c ports/wolfssl/user_settings.h | bin/.dirs-ready
+	@mkdir -p $(dir $@)
+	@"$(CC)" $(WOLFSSL_CFLAGS) -c $< -o $@
+
+bin/wolfssl_objs/cykos_seed.o: ports/wolfssl/cykos_seed.c | bin/.dirs-ready
+	@mkdir -p $(dir $@)
+	@"$(CC)" $(WOLFSSL_CFLAGS) -c $< -o $@
+
+bin/libwolfssl.a: $(WOLFSSL_OBJS)
+	@echo "Archiving wolfSSL..."
+	@rm -f $@
+	@ar rcs $@ $(WOLFSSL_OBJS)
+
+# tlstest: TLS client self-test (installed to /USR/BIN/TESTS)
+bin/TLSTEST.BIN: apps/tls/tlstest.c bin/libwolfssl.a bin/libc.a toolchain/cykos-high.ld
+	@echo "  Compiling TLS test: $<"
+	@"$(CC)" $(LIBC_CFLAGS) $(WOLFSSL_INCLUDES) -c $< -o $@.o
+	@"$(CC)" -m32 -nostdlib -static -no-pie -Wl,-m,elf_i386 -Wl,-T,toolchain/cykos-high.ld \
+		-Wl,-e,_start -Wl,-u,_start -Wl,--gc-sections -Wl,-s \
+		$@.o bin/libwolfssl.a bin/libc.a -lgcc -o $@
+	@rm -f $@.o
+
+# Links web browser, text mode (third_party/links-2.30, configured by
+# ports/links/config.h). Linked for the high user address space.
+LINKS_DIR := third_party/links-2.30
+LINKS_SRCS := $(addprefix $(LINKS_DIR)/,$(filter %.c,$(shell sed -n 's/^links_SOURCES=//p' $(LINKS_DIR)/Makefile.am)))
+LINKS_OBJS := $(patsubst $(LINKS_DIR)/%.c,bin/links_objs/%.o,$(LINKS_SRCS)) bin/links_objs/cykos_gr.o
+LINKS_CFLAGS := -m32 -ffreestanding -O2 -fno-pic -fno-pie -fno-stack-protector \
+	-fno-asynchronous-unwind-tables -ffunction-sections -fdata-sections \
+	-nostdinc -isystem libc/include -D__cykos__ -DHAVE_CONFIG_H \
+	-Iports/links -I$(LINKS_DIR) $(WOLFSSL_INCLUDES) $(COMPRESSION_INCLUDES) $(IMAGE_INCLUDES) -w
+
+bin/links_objs/cykos_gr.o: ports/links/cykos_gr.c ports/links/config.h | bin/.dirs-ready
+	@mkdir -p bin/links_objs
+	@"$(CC)" $(LINKS_CFLAGS) -c $< -o $@
+
+bin/links_objs/%.o: $(LINKS_DIR)/%.c ports/links/config.h ports/wolfssl/user_settings.h | bin/.dirs-ready
+	@mkdir -p bin/links_objs
+	@"$(CC)" $(LINKS_CFLAGS) -c $< -o $@
+
+bin/LINKS.BIN: $(LINKS_OBJS) bin/libwolfssl.a $(IMAGE_LIBS) $(COMPRESSION_LIBS) bin/libc.a toolchain/cykos-high.ld
+	@echo "Linking Links web browser..."
+	@"$(CC)" -m32 -nostdlib -static -no-pie -Wl,-m,elf_i386 -Wl,-T,toolchain/cykos-high.ld \
+		-Wl,-e,_start -Wl,-u,_start -Wl,--gc-sections -Wl,-s \
+		$(LINKS_OBJS) bin/libwolfssl.a $(IMAGE_LIBS) $(COMPRESSION_LIBS) bin/libc.a -lgcc -o $@
 	@echo "  -> Created $@ ($$(wc -c < $@) bytes)"
 
 bin/DOOM1.WAD: third_party/universal-doom/DOOM1.WAD | bin/.dirs-ready
 	cp $< $@
 
+# General MIDI SoundFont for DOOM's music (see third_party/soundfonts/README.CykOS)
+bin/GENERALUSER-GS.SF2: third_party/soundfonts/GeneralUser-GS.sf2 | bin/.dirs-ready
+	cp $< $@
+
 # Disk image packaging
-bin/images/os_image.bin: $(ALL_IMAGE_DEPS) makeext2.py install_bios.py \
+bin/images/os_image.bin: $(ALL_IMAGE_DEPS) makeext2.py install_bios.py ports/links/links.cfg third_party/ca-certificates/cacert.pem \
 	toolchain/build-binutils-gcc.sh toolchain/build-gcc-sysroot.sh \
 	toolchain/i686-cykos-gcc toolchain/cykos-high.ld bin/libc.a
 	@if [ ! -x toolchain/root/usr/bin/gcc ] || [ "$${CYKOS_BUILD_TOOLCHAIN:-0}" = "1" ] || \

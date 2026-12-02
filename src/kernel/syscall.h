@@ -21,6 +21,7 @@
 #define SYS_UMASK         60  // POSIX umask(mask)
 #define SYS_DUP2          63  // POSIX dup2(oldfd, newfd)
 #define SYS_FCNTL         55  // POSIX fcntl(fd, cmd, arg)
+#define SYS_IOCTL         54  // Linux ioctl(fd, request, arg): terminal requests on fds 0-2
 #define SYS_WAITPID       114 // POSIX waitpid(pid, status, options)
 #define SYS_MKDIR         39  // POSIX mkdir(path, mode)
 #define SYS_RMDIR         40  // POSIX rmdir(path)
@@ -79,6 +80,33 @@
 #define SYS_SETUID        23
 #define SYS_SETGID        46
 #define SYS_YIELD         158 // POSIX sched_yield()
+
+// BSD sockets (IPv4). Calls with more than four arguments take a pointer to
+// an argument block; the layouts are documented next to their handlers.
+#define SYS_SOCKET        220 // socket(domain, type, protocol)
+#define SYS_BIND          221 // bind(fd, addr, addrlen)
+#define SYS_CONNECT       222 // connect(fd, addr, addrlen)
+#define SYS_LISTEN        223 // listen(fd, backlog)
+#define SYS_ACCEPT        224 // accept(fd, addr, addrlen*)
+#define SYS_SENDTO        225 // sendto(args*)
+#define SYS_RECVFROM      226 // recvfrom(args*)
+#define SYS_SHUTDOWN      227 // shutdown(fd, how)
+#define SYS_SETSOCKOPT    228 // setsockopt(args*)
+#define SYS_GETSOCKOPT    229 // getsockopt(args*)
+#define SYS_GETSOCKNAME   230 // getsockname(fd, addr, addrlen*)
+#define SYS_GETPEERNAME   231 // getpeername(fd, addr, addrlen*)
+#define SYS_POLL          232 // poll(fds, nfds, timeout_ms)
+#define SYS_NET_RESOLVE   233 // resolve(hostname, uint32* ipv4_out_network_order)
+#define SYS_SOUND_STREAM_OPEN   234 // (rate_hz) -> actual rate, or -ENODEV
+#define SYS_SOUND_STREAM_WRITE  235 // (s16 stereo frames, bytes) -> bytes accepted
+#define SYS_SOUND_STREAM_QUEUED 236 // () -> bytes queued and not yet played
+#define SYS_SOUND_STREAM_CLOSE  237 // () -> 0
+#define SYS_SOUND_SPEAKER       238 // (frequency_hz; 0 = off) -> 0, or -ENODEV
+#define SYS_MOUSE_POLL    239 // (cyk_mouse_state_t*) -> 0, or -ENODEV without a mouse
+#define SYS_TIME          13  // Linux time(time_t*): seconds since 1970 (UTC)
+#define SYS_GETTIMEOFDAY  78  // Linux gettimeofday(timeval*, timezone*)
+#define SYS_CLOCK_GETTIME 265 // Linux clock_gettime(clockid, timespec*)
+#define SYS_GETRANDOM     355 // Linux getrandom(buf, len, flags)
 
 // File descriptor constants
 #define FD_STDIN          0

@@ -1,0 +1,12 @@
+GeneralUser-GS.sf2 - GeneralUser GS v2.0.3, a General MIDI / Roland GS SoundFont
+by S. Christian Collins (https://www.schristiancollins.com/generaluser)
+Source: https://github.com/mrbumpy409/GeneralUser-GS (GeneralUser-GS.sf2,
+documentation/LICENSE.txt), unmodified.
+License: GeneralUser GS License v2.0, see GeneralUser-GS-LICENSE.txt (free to
+use and redistribute in software projects; the author asks that copies be
+hosted locally rather than linking to his download files).
+sha256: 9575028c7a1f589f5770fccc8cff2734566af40cd26ed836944e9a5152688cfe  GeneralUser-GS.sf2
+
+Installed as /USR/SHARE/SOUNDFONTS/GENERALUSER-GS.SF2 and used for DOOM's
+General MIDI music (snd_musicdevice 8, the default; "doom -opl" selects FM).
+DOOM keeps its 32 MB of samples 16-bit in an anonymous mapping.

@@ -1,3 +1,4 @@
+#include "random.h"
 #include "idt.h"
 #include "cykastd.h"
 #include "usercmd.h"
@@ -21,6 +22,14 @@ static volatile unsigned char g_keyboard_queue[KEYBOARD_QUEUE_SIZE];
 static volatile unsigned char g_keyboard_head;
 static volatile unsigned char g_keyboard_tail;
 static volatile unsigned char g_irq_ctrl_down;
+/* When set, Ctrl+C typed while a program runs aborts it from the IRQ handler.
+ * The terminal clears it while a program has turned off ISIG (raw mode), so
+ * the program receives Ctrl+C as an ordinary 0x03 byte. */
+static volatile unsigned char g_irq_interrupt_key = 1;
+
+void keyboard_irq_set_interrupt_key(int enabled) {
+    g_irq_interrupt_key = enabled ? 1u : 0u;
+}
 
 int keyboard_irq_has_scancode(void) {
     return g_keyboard_head != g_keyboard_tail;
@@ -57,12 +66,46 @@ void keyboard_irq_inject_scancode(unsigned char scancode) {
     keyboard_queue_push(scancode);
 }
 
+#define MOUSE_QUEUE_SIZE 256
+static volatile unsigned char g_mouse_queue[MOUSE_QUEUE_SIZE];
+static volatile unsigned char g_mouse_head;
+static volatile unsigned char g_mouse_tail;
+
+int mouse_irq_read_byte(void) {
+    unsigned char tail = g_mouse_tail;
+    if (tail == g_mouse_head) return -1;
+    unsigned char value = g_mouse_queue[tail];
+    g_mouse_tail = (unsigned char)(tail + 1);
+    return value;
+}
+
+void mouse_irq_inject_byte(unsigned char value) {
+    unsigned char head = g_mouse_head;
+    unsigned char next = (unsigned char)(head + 1);
+    if (next == g_mouse_tail) g_mouse_tail = (unsigned char)(g_mouse_tail + 1);  /* drop oldest */
+    g_mouse_queue[head] = value;
+    g_mouse_head = next;
+}
+
+static void mouse_irq_handler(registers_t* regs) {
+    (void)regs;
+    /* Only take the byte if the controller really has mouse (AUX) data. */
+    if ((inb(0x64) & 0x21) == 0x21) {
+        unsigned char value = inb(0x60);
+        mouse_irq_inject_byte(value);
+        random_add_timing(0x100u | value);
+    }
+    outb(0xA0, 0x20);
+    outb(0x20, 0x20);
+}
+
 static void keyboard_irq_handler(registers_t* regs) {
     unsigned char scancode = inb(0x60);
+    random_add_timing(scancode);   /* key timing feeds the random generator */
     if (scancode == 0x1D) g_irq_ctrl_down = 1;
     else if (scancode == 0x9D) g_irq_ctrl_down = 0;
 
-    if (g_irq_ctrl_down && scancode == 0x2E && usercmd_is_running()) {
+    if (g_irq_interrupt_key && g_irq_ctrl_down && scancode == 0x2E && usercmd_is_running()) {
         keyboard_queue_clear();
         if ((regs->cs & 3u) != 0 && usercmd_redirect_user_irq(regs)) {
             /* Return to a user-mapped exit trampoline, then terminate by syscall. */
@@ -101,8 +144,8 @@ static void pic_init(void) {
     outb(0x21, 0x01); outb(0x80, 0);
     outb(0xA1, 0x01); outb(0x80, 0);
     // Enable PIT IRQ0 and keyboard IRQ1.
-    outb(0x21, 0xFC);
-    outb(0xA1, 0xFF);
+    outb(0x21, 0xF8);   /* IRQ0 timer, IRQ1 keyboard, IRQ2 cascade */
+    outb(0xA1, 0xEF);   /* IRQ12 PS/2 mouse */
 }
 
 // Names of standard x86 CPU exceptions (0..31)
@@ -231,6 +274,7 @@ extern void isr24(void); extern void isr25(void); extern void isr26(void); exter
 extern void isr28(void); extern void isr29(void); extern void isr30(void); extern void isr31(void);
 extern void isr32(void);  // IRQ0: PIT timer
 extern void isr33(void);  // IRQ1: keyboard
+extern void isr44(void);  // IRQ12: PS/2 mouse
 extern void isr128(void); // Vector 0x80: Syscall Gate
 
 // Inline assembly defining the raw ISR stubs
@@ -292,6 +336,7 @@ __asm__(
     // Remapped master PIC IRQ0 (PIT timer) and IRQ1 (keyboard)
     "ISR_NOERRCODE 32\n"
     "ISR_NOERRCODE 33\n"
+    "ISR_NOERRCODE 44\n"   // IRQ12: PS/2 mouse
 
     // Syscall 0x80 (128)
     "ISR_NOERRCODE 128\n"
@@ -373,6 +418,8 @@ void idt_init(void) {
     register_interrupt_handler(32, pit_irq_handler);
     idt_set_gate(33, (unsigned int)isr33, 0x08, 0x8E);
     register_interrupt_handler(33, keyboard_irq_handler);
+    idt_set_gate(44, (unsigned int)isr44, 0x08, 0x8E);
+    register_interrupt_handler(44, mouse_irq_handler);
 
     // Install Syscall Handler at 0x80 (128) - 0xEE sets DPL=3 so userland can call 'int 0x80'
     idt_set_gate(128, (unsigned int)isr128, 0x08, 0xEE);

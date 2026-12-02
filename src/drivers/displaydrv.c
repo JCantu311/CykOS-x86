@@ -1,5 +1,7 @@
 #include "module.h"
 #include "cykastd.h"
+#include "pci.h"
+#include "paging.h"
 
 #define VGA_AC_INDEX        0x3C0
 #define VGA_AC_READ         0x3C1
@@ -24,7 +26,12 @@
 static int g_current_mode;
 static int g_cached_set_reset = -1;
 static unsigned char g_text_mode_regs[61];
-static unsigned char g_text_palette[48];
+// Offsets into g_text_mode_regs: misc(1) + sequencer(5) + CRTC(25) + GC(9).
+#define TEXT_REGS_AC_OFFSET 40
+// The whole 256-entry DAC. Text mode does not use DAC entries 0-15 directly:
+// the Attribute Controller maps text colors 6 and 8-15 to entries such as
+// 0x14 and 0x38-0x3F, so all of them must survive a graphics application.
+static unsigned char g_text_palette[256 * 3];
 static unsigned char g_text_font[8192];
 static unsigned char g_text_pel_mask;
 static void set_vga16_palette(void);
@@ -130,6 +137,32 @@ static void restore_text_palette(void) {
     outb(0x3C8, 0);
     for (unsigned int i = 0; i < sizeof(g_text_palette); i++)
         outb(0x3C9, g_text_palette[i]);
+}
+
+// DAC index that text attribute color `color` displays through, derived from
+// the captured text-mode Attribute Controller palette, mode control (0x10)
+// and color select (0x14) registers.
+static unsigned char text_color_dac_index(unsigned int color) {
+    const unsigned char* ac = &g_text_mode_regs[TEXT_REGS_AC_OFFSET];
+    unsigned char mode_control = ac[0x10];
+    unsigned char color_select = ac[0x14];
+    unsigned char index = ac[color & 0x0F] & 0x3F;
+    if (mode_control & 0x80) {
+        // P54S: bits 4-5 come from color select bits 0-1.
+        index = (unsigned char)((index & 0x0F) | ((color_select & 0x03) << 4));
+    }
+    return (unsigned char)(index | ((color_select & 0x0C) << 4));
+}
+
+// Programs the canonical 16 text colors into the DAC entries text mode uses.
+static void set_text_mode_colors(void) {
+    outb(0x3C6, 0xFF);
+    for (unsigned int color = 0; color < 16; color++) {
+        outb(0x3C8, text_color_dac_index(color));
+        outb(0x3C9, (unsigned char)(((unsigned int)g_vga_palette[color][0] * 63u + 127u) / 255u));
+        outb(0x3C9, (unsigned char)(((unsigned int)g_vga_palette[color][1] * 63u + 127u) / 255u));
+        outb(0x3C9, (unsigned char)(((unsigned int)g_vga_palette[color][2] * 63u + 127u) / 255u));
+    }
 }
 
 static void select_text_font_plane(void) {
@@ -285,13 +318,175 @@ static unsigned char blend_channel(unsigned char source, unsigned char destinati
                             (unsigned int)destination * (255u - alpha)) / 255u);
 }
 
+
+// ---------------------------------------------------------------------------
+// High-resolution 32-bit modes through the Bochs VBE "DISPI" interface
+// (QEMU -vga std / bochs-display, VirtualBox VBoxVGA and VBoxSVGA).
+// ---------------------------------------------------------------------------
+
+#define DISPI_INDEX_PORT   0x01CE
+#define DISPI_DATA_PORT    0x01CF
+#define DISPI_ID           0
+#define DISPI_XRES         1
+#define DISPI_YRES         2
+#define DISPI_BPP          3
+#define DISPI_ENABLE       4
+#define DISPI_VIRT_WIDTH   6
+#define DISPI_VIDEO_MEMORY_64K 0x0A
+#define DISPI_ENABLED      0x01
+#define DISPI_LFB_ENABLED  0x40
+
+#define HIRES_FIRST_MODE 4
+#define HIRES_LAST_MODE  8
+static const unsigned short g_hires_sizes[][2] = {
+    { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 1024 }
+};
+
+static int g_dispi_available;
+static unsigned int g_lfb_physical;
+static unsigned int g_lfb_mapped;            /* bytes mapped so far */
+static unsigned int g_vram_bytes;
+static volatile unsigned char* g_lfb;
+static unsigned int g_hr_width, g_hr_height, g_hr_pitch;
+
+static inline void dispi_write(unsigned short index, unsigned short value) {
+    __asm__ volatile("outw %0, %1" :: "a"(index), "Nd"((unsigned short)DISPI_INDEX_PORT));
+    __asm__ volatile("outw %0, %1" :: "a"(value), "Nd"((unsigned short)DISPI_DATA_PORT));
+}
+
+static inline unsigned short dispi_read(unsigned short index) {
+    unsigned short value;
+    __asm__ volatile("outw %0, %1" :: "a"(index), "Nd"((unsigned short)DISPI_INDEX_PORT));
+    __asm__ volatile("inw %1, %0" : "=a"(value) : "Nd"((unsigned short)DISPI_DATA_PORT));
+    return value;
+}
+
+static int is_hires(int mode) {
+    return mode >= HIRES_FIRST_MODE && mode <= HIRES_LAST_MODE;
+}
+
+/* Finds the adapter's linear framebuffer (BAR0 of the PCI display device). */
+static void dispi_detect(void) {
+    unsigned short id = dispi_read(DISPI_ID);
+    if (id < 0xB0C0 || id > 0xB0CF) return;
+    for (unsigned int bus = 0; bus < 256u && !g_lfb_physical; bus++) {
+        for (unsigned char slot = 0; slot < 32u && !g_lfb_physical; slot++) {
+            unsigned char b = (unsigned char)bus;
+            unsigned short vendor = pci_read_config_word(b, slot, 0, PCI_VENDOR_ID);
+            if (vendor == 0xFFFFu || vendor == 0) continue;
+            if (pci_read_config_byte(b, slot, 0, PCI_CLASS) != 0x03) continue;   /* display */
+            if (vendor != 0x1234u && vendor != 0x80EEu) continue;  /* Bochs/QEMU, VirtualBox */
+            unsigned int bar0 = pci_read_config_dword(b, slot, 0, PCI_BAR0);
+            if (bar0 & 1u) continue;
+            g_lfb_physical = bar0 & ~0xFu;
+        }
+    }
+    if (!g_lfb_physical) return;
+    g_vram_bytes = id >= 0xB0C5 ? (unsigned int)dispi_read(DISPI_VIDEO_MEMORY_64K) * 65536u : 0;
+    if (g_vram_bytes == 0) g_vram_bytes = 8u * 1024u * 1024u;   /* older interface: assume 8 MiB */
+    g_dispi_available = 1;
+}
+
+static void dispi_disable(void) {
+    if (g_dispi_available) dispi_write(DISPI_ENABLE, 0);
+}
+
+static int hires_set_mode(int mode) {
+    if (!g_dispi_available) return -1;
+    unsigned int width = g_hires_sizes[mode - HIRES_FIRST_MODE][0];
+    unsigned int height = g_hires_sizes[mode - HIRES_FIRST_MODE][1];
+    unsigned int bytes = width * height * 4u;
+    if (bytes > g_vram_bytes) return -1;
+    if (bytes > g_lfb_mapped) {
+        unsigned int map = (bytes + 0xFFFFFu) & ~0xFFFFFu;
+        if (paging_map_mmio_range(g_lfb_physical, map) != 0) return -1;
+        g_lfb_mapped = map;
+        g_lfb = (volatile unsigned char*)g_lfb_physical;
+    }
+    dispi_write(DISPI_ENABLE, 0);
+    dispi_write(DISPI_XRES, (unsigned short)width);
+    dispi_write(DISPI_YRES, (unsigned short)height);
+    dispi_write(DISPI_BPP, 32);
+    dispi_write(DISPI_ENABLE, DISPI_ENABLED | DISPI_LFB_ENABLED);   /* also clears the screen */
+    if (dispi_read(DISPI_XRES) != width || dispi_read(DISPI_YRES) != height) {
+        dispi_disable();
+        return -1;
+    }
+    unsigned int virt = dispi_read(DISPI_VIRT_WIDTH);
+    g_hr_width = width;
+    g_hr_height = height;
+    g_hr_pitch = (virt >= width ? virt : width) * 4u;
+    g_current_mode = mode;
+    return 0;
+}
+
+static unsigned int vga16_to_xrgb(unsigned char color) {
+    static const unsigned int palette[16] = {
+        0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+        0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF
+    };
+    return palette[color & 15u];
+}
+
+static void hires_fill(int x, int y, int w, int h, unsigned int xrgb) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int)g_hr_width) w = (int)g_hr_width - x;
+    if (y + h > (int)g_hr_height) h = (int)g_hr_height - y;
+    if (w <= 0 || h <= 0) return;
+    for (int row = 0; row < h; row++) {
+        volatile unsigned int* p = (volatile unsigned int*)(g_lfb + (unsigned int)(y + row) * g_hr_pitch) + x;
+        for (int col = 0; col < w; col++) p[col] = xrgb;
+    }
+}
+
+/* Copies a bitmap to the framebuffer, clipped. XRGB32 rows are copied as is;
+ * other formats are converted (RGBA32 is alpha-blended). */
+static int hires_draw_bitmap(int x, int y, const cyk_bitmap_t* bitmap, int bytes_per_pixel) {
+    int src_x = 0, src_y = 0;
+    int w = (int)bitmap->width, h = (int)bitmap->height;
+    if (x < 0) { src_x = -x; w += x; x = 0; }
+    if (y < 0) { src_y = -y; h += y; y = 0; }
+    if (x + w > (int)g_hr_width) w = (int)g_hr_width - x;
+    if (y + h > (int)g_hr_height) h = (int)g_hr_height - y;
+    if (w <= 0 || h <= 0) return 0;
+    for (int row = 0; row < h; row++) {
+        const unsigned char* src = bitmap->pixels + (unsigned int)(src_y + row) * bitmap->stride +
+                                   (unsigned int)src_x * (unsigned int)bytes_per_pixel;
+        volatile unsigned int* dst = (volatile unsigned int*)(g_lfb + (unsigned int)(y + row) * g_hr_pitch) + x;
+        if (bitmap->format == CYK_BITMAP_XRGB32) {
+            memcpy((void*)dst, src, (unsigned int)w * 4u);
+            continue;
+        }
+        for (int col = 0; col < w; col++) {
+            const unsigned char* p = src + col * bytes_per_pixel;
+            unsigned int r = p[0], g = p[1], b = p[2];
+            if (bitmap->format == CYK_BITMAP_RGB332) {
+                r = ((p[0] >> 5) & 7u) * 255u / 7u;
+                g = ((p[0] >> 2) & 7u) * 255u / 7u;
+                b = (p[0] & 3u) * 255u / 3u;
+            } else if (bitmap->format == CYK_BITMAP_RGBA32 && p[3] != 255) {
+                unsigned int a = p[3];
+                if (a == 0) continue;
+                unsigned int old = dst[col];
+                r = (r * a + ((old >> 16) & 255u) * (255u - a)) / 255u;
+                g = (g * a + ((old >> 8) & 255u) * (255u - a)) / 255u;
+                b = (b * a + (old & 255u) * (255u - a)) / 255u;
+            }
+            dst[col] = (r << 16) | (g << 8) | b;
+        }
+    }
+    return 0;
+}
+
 static int bitmap_bytes_per_pixel(unsigned int format) {
     switch (format) {
         case CYK_BITMAP_INDEX8:
         case CYK_BITMAP_INDEX8_OPAQUE:
         case CYK_BITMAP_RGB332: return 1;
         case CYK_BITMAP_RGB24: return 3;
-        case CYK_BITMAP_RGBA32: return 4;
+        case CYK_BITMAP_RGBA32:
+        case CYK_BITMAP_XRGB32: return 4;
         default: return 0;
     }
 }
@@ -316,6 +511,15 @@ static void bitmap_pixel_rgb(const unsigned char* p, unsigned int format,
 
 static int gfx_draw_bitmap_ex(int x, int y, const cyk_bitmap_t* bitmap) {
     int bytes_per_pixel;
+    if (is_hires(g_current_mode)) {
+        if (!bitmap || !bitmap->pixels || !bitmap->width || !bitmap->height ||
+            bitmap->width > 4096 || bitmap->height > 4096) return -1;
+        bytes_per_pixel = bitmap_bytes_per_pixel(bitmap->format);
+        if (!bytes_per_pixel || bitmap->format == CYK_BITMAP_INDEX8 ||
+            bitmap->format == CYK_BITMAP_INDEX8_OPAQUE ||
+            bitmap->stride < bitmap->width * (unsigned int)bytes_per_pixel) return -1;
+        return hires_draw_bitmap(x, y, bitmap, bytes_per_pixel);
+    }
     if ((g_current_mode != 1 && g_current_mode != 2) ||
         !bitmap || !bitmap->pixels ||
         bitmap->width == 0 || bitmap->height == 0 ||
@@ -411,6 +615,10 @@ static void gfx_draw_bitmap(int x, int y, int w, int h, const unsigned char* dat
 }
 
 static void gfx_clear(unsigned char color) {
+    if (is_hires(g_current_mode)) {
+        hires_fill(0, 0, (int)g_hr_width, (int)g_hr_height, vga16_to_xrgb(color));
+        return;
+    }
     if (g_current_mode == 1) {
         planar_set_reset(color);
         outb(VGA_GC_INDEX, 0x08);
@@ -428,6 +636,8 @@ static void gfx_clear(unsigned char color) {
 }
 
 static int gfx_set_mode(int mode) {
+    if (is_hires(mode)) return hires_set_mode(mode);
+    if (is_hires(g_current_mode)) dispi_disable();   /* back to VGA register control */
     if (mode == 1 || mode == 3) {
         // Standard VGA mode 12h: 640x480, 16 colors, four planar bitplanes.
         write_vga_registers(g_mode12_regs);
@@ -451,9 +661,10 @@ static int gfx_set_mode(int mode) {
         write_vga_registers(g_text_mode_regs);
         restore_text_palette();
         // Applications may replace the complete DAC palette. Reassert the
-        // canonical 16 VGA text colors so console attributes remain readable
+        // canonical 16 VGA text colors at the DAC entries the text-mode
+        // attribute palette selects, so console attributes remain correct
         // even if firmware's captured palette was already altered.
-        set_vga16_palette();
+        set_text_mode_colors();
         restore_text_font();
         g_current_mode = 0;
         clear_screen();
@@ -466,6 +677,10 @@ static int gfx_set_mode(int mode) {
 static int gfx_get_mode(void) { return g_current_mode; }
 
 static void gfx_put_pixel(int x, int y, unsigned char color) {
+    if (is_hires(g_current_mode)) {
+        hires_fill(x, y, 1, 1, vga16_to_xrgb(color));
+        return;
+    }
     if (g_current_mode == 1) {
         if (x >= 0 && x < MODE_640_WIDTH && y >= 0 && y < MODE_640_HEIGHT)
             planar_put_pixel(x, y, color);
@@ -475,6 +690,10 @@ static void gfx_put_pixel(int x, int y, unsigned char color) {
 }
 
 static void gfx_fill_rect(int x, int y, int w, int h, unsigned char color) {
+    if (is_hires(g_current_mode)) {
+        hires_fill(x, y, w, h, vga16_to_xrgb(color));
+        return;
+    }
     if (g_current_mode == 1) {
         planar_fill_rect(x, y, w, h, color);
         return;
@@ -490,12 +709,20 @@ static void gfx_fill_rect(int x, int y, int w, int h, unsigned char color) {
 }
 
 static unsigned char* gfx_get_framebuffer(void) {
+    if (is_hires(g_current_mode)) return (unsigned char*)g_lfb;
     return g_current_mode == 2 ? (unsigned char*)VGA_GFX_ADDR : (unsigned char*)0;
 }
 
 static int gfx_get_info(cyk_display_info_t* info) {
     if (!info) return -1;
-    if (g_current_mode == 2) {
+    if (is_hires(g_current_mode)) {
+        info->width = g_hr_width;
+        info->height = g_hr_height;
+        info->pitch = g_hr_pitch;
+        info->bits_per_pixel = 32;
+        info->pixel_format = CYK_PIXEL_XRGB32;
+        info->framebuffer = (unsigned char*)g_lfb;
+    } else if (g_current_mode == 2) {
         info->width = MODE_320_WIDTH;
         info->height = MODE_320_HEIGHT;
         info->pitch = MODE_320_WIDTH;
@@ -523,6 +750,13 @@ static int gfx_get_info(cyk_display_info_t* info) {
 static int gfx_init(void) {
     capture_text_mode();
     capture_text_font();
+    dispi_detect();
+    if (g_dispi_available) {
+        print_string("[DISPLAY] High-resolution modes available (Bochs VBE, ");
+        print_char((char)('0' + g_vram_bytes / (1024u * 1024u) / 10u % 10u));
+        print_char((char)('0' + g_vram_bytes / (1024u * 1024u) % 10u));
+        print_string(" MiB video memory).\n");
+    }
     g_current_mode = 0;
     g_cached_set_reset = -1;
     return 0;

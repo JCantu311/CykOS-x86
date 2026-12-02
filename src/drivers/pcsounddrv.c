@@ -41,6 +41,12 @@ static void speaker_disable(void) {
 
 static void pcsound_tone(unsigned int frequency, unsigned int milliseconds) {
     if (frequency == 0 || milliseconds == 0) return;
+    if (g_pcsound_volume == 0) {
+        /* The speaker cannot attenuate, but volume 0 must be silent. Keep the
+         * duration so callers that time music or effects stay in step. */
+        msecwait(milliseconds);
+        return;
+    }
 
     // Clamp into the audible / representable range.
     if (frequency < MIN_FREQ_HZ)  frequency = MIN_FREQ_HZ;
@@ -67,8 +73,8 @@ static void pcsound_chime(void) {
 }
 
 static int pcsound_set_volume(unsigned int volume) {
-    // PC speaker has no hardware volume control; accept the value for API
-    // compatibility but cannot attenuate the square wave.
+    // The PC speaker has no hardware volume control: any non-zero volume plays
+    // at full level and 0 mutes it.
     if (volume > 100) volume = 100;
     g_pcsound_volume = volume;
     return 0;
@@ -88,7 +94,25 @@ static int pcsound_stop(void) {
 }
 
 static int pcsound_get_caps(void) {
-    return SOUND_CAP_TONE | SOUND_CAP_CHIME | SOUND_CAP_VOLUME;
+    return SOUND_CAP_TONE | SOUND_CAP_CHIME | SOUND_CAP_VOLUME | SOUND_CAP_SPEAKER;
+}
+
+/* Starts a continuous tone (0 = off) without waiting. Games use this to play
+ * PC-speaker sound effects while they keep running. */
+static void pcsound_tone_set(unsigned int frequency) {
+    if (frequency == 0 || g_pcsound_volume == 0) {
+        speaker_disable();
+        return;
+    }
+    if (frequency < MIN_FREQ_HZ) frequency = MIN_FREQ_HZ;
+    if (frequency > MAX_FREQ_HZ) frequency = MAX_FREQ_HZ;
+    unsigned int divisor = PIT_CLOCK / frequency;
+    if (divisor == 0) divisor = 1;
+    if (divisor > 0xFFFF) divisor = 0xFFFF;
+    outb(PIT_COMMAND, 0xB6);
+    outb(PIT_CHANNEL2, (unsigned char)(divisor & 0xFF));
+    outb(PIT_CHANNEL2, (unsigned char)(divisor >> 8));
+    speaker_enable();
 }
 
 // ---------------------------------------------------------------------------
@@ -116,7 +140,7 @@ __attribute__((section(".header"), used))
 const cyk_sound_driver_t cyk_pcsound_driver = {
     .header = {
         .magic = CYKOS_MODULE_MAGIC,
-        .name = "pcsound",
+        .name = "pcspeaker",
         .version = 0x00010000,
         .type = MODULE_TYPE_SOUND,
         .load_address = MODULE_LOAD_ADDRESS,
@@ -129,4 +153,5 @@ const cyk_sound_driver_t cyk_pcsound_driver = {
     .stop = pcsound_stop,
     .get_caps = pcsound_get_caps,
     .hardware_name = "PC Speaker",
+    .tone_set = pcsound_tone_set,
 };

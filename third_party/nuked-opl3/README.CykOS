@@ -1,0 +1,8 @@
+Nuked OPL3 1.8 - Yamaha YMF262 (OPL3) emulator by Nuke.YKT
+Source: https://github.com/nukeykt/Nuked-OPL3 (opl3.c, opl3.h, LICENSE), unmodified.
+License: GNU LGPL 2.1 or later (see LICENSE).
+sha256: 59eb873fdb6d52bc7977a0fcbb97c1bae03dd71cc88e3acddbcc01b7121bfe03  opl3.c
+        a84266b8d71a4929f15f573afbe407fd24310b77757d855835dacabf68763679  opl3.h
+
+Used by apps/doom/cykos_sound.c to play DOOM's music the way the original
+DMX sound library drove an AdLib / Sound Blaster OPL chip.

@@ -14,8 +14,11 @@ static int disk_mount_init(void) {
         mounted = fat16_mount_extra_drives();
         if (mounted < 0) mounted = 0;
     }
+    char digits[12];
+    unsigned int n = (unsigned int)mounted, len = 0;
+    do { digits[len++] = (char)('0' + n % 10u); n /= 10u; } while (n && len < sizeof(digits));
     print_string("[DISK] Additional FAT16 volumes mounted: ");
-    print_char((char)('0' + (mounted % 10)));
+    while (len) print_char(digits[--len]);
     print_string("\n");
     return 0;
 }

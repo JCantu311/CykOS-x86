@@ -22,6 +22,8 @@ static unsigned int input_debug_events;
 static unsigned int input_debug_empty_polls;
 static unsigned char g_physical_keys[256];
 
+void CYKOS_SoundPump(void);
+
 static void doom_log_key(const char *state, unsigned char key)
 {
     if (input_debug_enabled && input_debug_events < 64) {
@@ -111,10 +113,13 @@ void DG_DrawFrame(void)
         (const unsigned char *)DG_ScreenBuffer
     };
     (void)cykos_syscall3(SYS_GFX_BITMAP, 0, (uint32_t)&frame, 0);
+    CYKOS_SoundPump();
 }
 
 void DG_SleepMs(uint32_t ms)
 {
+    /* Keep the audio queue topped up while the game waits for the next tic. */
+    CYKOS_SoundPump();
     if (ms == 0) return;
     (void)cykos_syscall1(SYS_MSLEEP, ms);
 }

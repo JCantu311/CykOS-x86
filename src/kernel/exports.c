@@ -6,6 +6,7 @@
 #include "module.h"
 #include "paging.h"
 #include "pci.h"
+#include "modload.h"
 
 typedef struct {
     const char* name;
@@ -59,6 +60,9 @@ static const kernel_export_t g_kernel_exports[] = {
     KERNEL_EXPORT(pci_read_config_dword),
     KERNEL_EXPORT(pci_write_config_word),
     KERNEL_EXPORT(pci_write_config_dword),
+    KERNEL_EXPORT(modload_load_module),
+    KERNEL_EXPORT(mouse_irq_read_byte),
+    KERNEL_EXPORT(mouse_irq_inject_byte),
 };
 
 /* Keep hardware-module imports in the kernel image without exposing privileged
@@ -73,6 +77,9 @@ void kernel_module_services_keepalive(void) {
         (unsigned int)pci_read_config_dword,
         (unsigned int)pci_write_config_word,
         (unsigned int)pci_write_config_dword,
+        (unsigned int)modload_load_module,
+        (unsigned int)mouse_irq_read_byte,
+        (unsigned int)mouse_irq_inject_byte,
     };
     (void)services[0];
 }

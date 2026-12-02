@@ -1,0 +1,11 @@
+cacert.pem - Mozilla's trusted root certificates (118 roots, "Certificate
+data from Mozilla as of: Thu Nov 5 04:12:01 2026 GMT"), as packaged by curl.
+Source: https://curl.se/ca/cacert.pem (checked against
+https://curl.se/ca/cacert.pem.sha256).
+License: Mozilla Public License 2.0 (the certificate data is from Mozilla NSS).
+sha256: 427c064216761a1e72a8b30f0d954d08cb6e4435a82091fb865afd20c8497285  cacert.pem
+
+Installed as /ETC/SSL/CA-CERTIFICATES.CRT. The shell sets SSL_CERT_FILE to
+that path for every program, which OpenSSL-API programs (wolfSSL) use for
+SSL_CTX_set_default_verify_paths(). Update by replacing the file with a newer
+download from the same URL.

@@ -91,14 +91,33 @@ case "$MODE" in
             USB_OPTS=()
         fi
 
+        # Hardware virtualization: without it QEMU emulates every instruction,
+        # which makes games and audio stutter. Set CYKOS_QEMU_KVM=0 to disable.
+        ACCEL_OPTS=()
+        if [[ "${CYKOS_QEMU_KVM:-1}" != "0" && -r /dev/kvm && -w /dev/kvm ]]; then
+            ACCEL_OPTS=(-accel kvm -cpu host)
+            echo "[run.sh] Using KVM acceleration"
+        fi
+
         NET_OPTS=(-netdev user,id=net0 -device e1000,netdev=net0)
         if [[ "${CYKOS_QEMU_NET:-1}" == "0" ]]; then
             NET_OPTS=()
         fi
 
+        # Digital audio: an Intel HDA controller with an output codec on the
+        # same backend as the PC speaker (set CYKOS_QEMU_HDA=0 to leave it out).
+        if [[ $FOUND_AUDIO -eq 1 && "${CYKOS_QEMU_HDA:-1}" != "0" ]] && \
+           "$QEMU" -device help 2>/dev/null | grep -q '"intel-hda"'; then
+            if [[ " ${AUDIO_OPTS[*]} " == *"audiodev=snd0"* ]]; then
+                AUDIO_OPTS+=(-device intel-hda -device hda-output,audiodev=snd0)
+            else
+                AUDIO_OPTS+=(-device intel-hda -device hda-output)
+            fi
+        fi
+
         if [[ $FOUND_AUDIO -eq 1 ]]; then
             echo "[run.sh] QEMU audio: ${AUDIO_OPTS[*]}"
-            exec "$QEMU" -m 4G -vga std "${USB_OPTS[@]}" "${NET_OPTS[@]}" -drive file=bin/images/cykos.img,format=raw,if=ide,index=0 "${AUDIO_OPTS[@]}"
+            exec "$QEMU" -m 4G -vga std "${ACCEL_OPTS[@]}" "${USB_OPTS[@]}" "${NET_OPTS[@]}" -drive file=bin/images/cykos.img,format=raw,if=ide,index=0 "${AUDIO_OPTS[@]}"
         fi
 
         echo "[run.sh] Warning: No PC speaker device/audio backend combination works with this QEMU build."
@@ -111,10 +130,10 @@ case "$MODE" in
             # shellcheck disable=SC2086
             AUDIO_OPTS=(${CYKOS_QEMU_AUDIO})
             echo "[run.sh] Using override: ${AUDIO_OPTS[*]}"
-            exec "$QEMU" -m 4G -vga std "${USB_OPTS[@]}" "${NET_OPTS[@]}" -drive file=bin/images/cykos.img,format=raw,if=ide,index=0 "${AUDIO_OPTS[@]}"
+            exec "$QEMU" -m 4G -vga std "${ACCEL_OPTS[@]}" "${USB_OPTS[@]}" "${NET_OPTS[@]}" -drive file=bin/images/cykos.img,format=raw,if=ide,index=0 "${AUDIO_OPTS[@]}"
         fi
 
-        exec "$QEMU" -m 4G -vga std "${USB_OPTS[@]}" "${NET_OPTS[@]}" -drive file=bin/images/cykos.img,format=raw,if=ide,index=0
+        exec "$QEMU" -m 4G -vga std "${ACCEL_OPTS[@]}" "${USB_OPTS[@]}" "${NET_OPTS[@]}" -drive file=bin/images/cykos.img,format=raw,if=ide,index=0
         ;;
     virtualbox)
         if [[ $# -ne 2 ]] || ! command -v VBoxManage &> /dev/null; then

@@ -1,0 +1,4 @@
+Brotli 1.2.1 - Brotli decompression library (Google).
+Source: https://github.com/google/brotli tag v1.2.1 (archive sha256 98d35d11a78dc453aebb7d10c3748f3f73ff78c8267c0dc697b8631f67bf7e8f).
+License: MIT (see LICENSE). Only c/common, c/dec and c/include are kept; unmodified.
+Built by make as bin/libbrotlidec.a; used by Links (Content-Encoding: br).

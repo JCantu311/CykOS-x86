@@ -1,6 +1,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include "syscall.h"
+#include <errno.h>
 
 #define SYS_GET_TICKS_MS 201
 /* Base epoch: 2026-01-01 00:00:00 UTC */
@@ -12,23 +13,53 @@ clock_t clock(void) {
     return (clock_t)__syscall0(SYS_GET_TICKS_MS);
 }
 
+#define SYS_TIME 13
+#define SYS_GETTIMEOFDAY 78
+#define SYS_CLOCK_GETTIME 265
+
+/* Wall-clock time from the kernel's real-time clock. (These used to count
+ * from a fixed 2026-01-01 at boot, which breaks certificate validity checks
+ * and file times.) Kernels without the clock syscalls fall back to that. */
 time_t time(time_t* tloc) {
-    unsigned int ms = (unsigned int)__syscall0(SYS_GET_TICKS_MS);
-    time_t now = CYKOS_EPOCH_BASE + (time_t)(ms / 1000u);
+    int r = __syscall1(SYS_TIME, 0);
+    time_t now = r > 0 ? (time_t)r
+                       : CYKOS_EPOCH_BASE + (time_t)((unsigned int)__syscall0(SYS_GET_TICKS_MS) / 1000u);
     if (tloc) *tloc = now;
     return now;
 }
 
 int gettimeofday(struct timeval* tv, struct timezone* tz) {
     if (tv) {
-        unsigned int ms = (unsigned int)__syscall0(SYS_GET_TICKS_MS);
-        tv->tv_sec = CYKOS_EPOCH_BASE + (time_t)(ms / 1000u);
-        tv->tv_usec = (long)((ms % 1000u) * 1000u);
+        unsigned int raw[2];
+        if (__syscall2(SYS_GETTIMEOFDAY, (int)raw, 0) == 0) {
+            tv->tv_sec = (time_t)raw[0];
+            tv->tv_usec = (long)raw[1];
+        } else {
+            unsigned int ms = (unsigned int)__syscall0(SYS_GET_TICKS_MS);
+            tv->tv_sec = CYKOS_EPOCH_BASE + (time_t)(ms / 1000u);
+            tv->tv_usec = (long)((ms % 1000u) * 1000u);
+        }
     }
     if (tz) {
         tz->tz_minuteswest = 0;
         tz->tz_dsttime = 0;
     }
+    return 0;
+}
+
+int clock_gettime(clockid_t clock_id, struct timespec* tp) {
+    if (!tp) {
+        errno = EFAULT;
+        return -1;
+    }
+    unsigned int raw[2];
+    int r = __syscall2(SYS_CLOCK_GETTIME, (int)clock_id, (int)raw);
+    if (r < 0) {
+        errno = -r;
+        return -1;
+    }
+    tp->tv_sec = (time_t)raw[0];
+    tp->tv_nsec = (long)raw[1];
     return 0;
 }
 

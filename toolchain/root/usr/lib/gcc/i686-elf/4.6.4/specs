@@ -1,0 +1,9 @@
+*startfile:
+%{!shared:crt0.o%s}
+
+*endfile:
+
+
+*link:
++ %{!r:-static -z noexecstack -T cykos-high.ld%s}
+

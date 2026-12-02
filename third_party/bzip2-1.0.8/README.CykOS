@@ -1,0 +1,4 @@
+bzip2 1.0.8 - bzip2 compression library (Julian Seward).
+Source: https://sourceware.org/pub/bzip2/bzip2-1.0.8.tar.gz (sha256 ab5a03176ee106d3f0fa90e381da478ddae405918153cca248e682cd0c4a2269, matches upstream).
+License: BSD-style (see LICENSE). Library sources only; unmodified.
+Built by make as bin/libbz2.a; used by Links for .bz2 content.

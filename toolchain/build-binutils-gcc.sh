@@ -35,6 +35,7 @@ chmod +x "${WORK_DIR}/bin/i686-cykos-gcc"
 # layout changes. The compiler driver's implicit CRT/linker-script inputs are
 # not tracked by the upstream makefiles as ordinary prerequisites.
 SYSROOT_STAMP="$(find "${SYSROOT}" -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum | awk '{print $1}')"
+CYKOS_CC_STAMP="$(sha256sum "${TC_DIR}/i686-cykos-gcc" | awk '{print $1}')"
 if [[ ! -f "${WORK_DIR}/.sysroot-stamp" ]] ||
    [[ "$(cat "${WORK_DIR}/.sysroot-stamp")" != "${SYSROOT_STAMP}" ]]; then
     RELINK_GCC_RUNTIME=0
@@ -57,6 +58,7 @@ if [[ ! -f "${WORK_DIR}/.sysroot-stamp" ]] ||
 fi
 
 export CYKOS_SYSROOT="${SYSROOT}"
+export CYKOS_GCC_VERSION="${GCC_VER}"
 export CC="${WORK_DIR}/bin/i686-cykos-gcc"
 BUILD_CC_RAW="${CC_FOR_BUILD:-gcc}"
 cat > "${WORK_DIR}/bin/build-cc" <<EOF
@@ -71,6 +73,15 @@ exec ${BUILD_CC_RAW} "\$@" -std="\$BUILD_C_STD" \\
     -Wno-implicit-function-declaration -Wno-implicit-int -Wno-return-mismatch
 EOF
 chmod +x "${WORK_DIR}/bin/build-cc"
+cat > "${WORK_DIR}/bin/gcc-for-target" <<EOF
+#!/usr/bin/env bash
+if [[ "\$#" -eq 1 && ( "\$1" == "-dumpversion" || "\$1" == "-dumpfullversion" ) ]]; then
+    printf '%s\\n' '${GCC_VER}'
+    exit 0
+fi
+exec "${WORK_DIR}/bin/i686-cykos-gcc" "\$@"
+EOF
+chmod +x "${WORK_DIR}/bin/gcc-for-target"
 export CC_FOR_BUILD="${WORK_DIR}/bin/build-cc"
 export CXX_FOR_BUILD="${CXX_FOR_BUILD:-g++}"
 
@@ -86,15 +97,36 @@ exec x86_64-linux-gnu-ld -m elf_i386 "$@"
 EOF
     chmod +x "${WORK_DIR}/bin/i686-elf-as" "${WORK_DIR}/bin/i686-elf-ld"
 fi
+if ! command -v i686-elf-as &>/dev/null && [[ ! -x "${WORK_DIR}/bin/i686-elf-as" ]] && command -v as &>/dev/null; then
+    cat > "${WORK_DIR}/bin/i686-elf-as" <<'EOF'
+#!/usr/bin/env bash
+exec as --32 "$@"
+EOF
+    chmod +x "${WORK_DIR}/bin/i686-elf-as"
+fi
+if ! command -v i686-elf-ld &>/dev/null && [[ ! -x "${WORK_DIR}/bin/i686-elf-ld" ]] && command -v ld &>/dev/null; then
+    cat > "${WORK_DIR}/bin/i686-elf-ld" <<'EOF'
+#!/usr/bin/env bash
+exec ld -m elf_i386 "$@"
+EOF
+    chmod +x "${WORK_DIR}/bin/i686-elf-ld"
+fi
 if ! command -v i686-elf-ar &>/dev/null && command -v x86_64-linux-gnu-ar &>/dev/null; then
     for tool in ar ranlib nm strip objdump; do
         ln -sf "$(command -v "x86_64-linux-gnu-${tool}")" "${WORK_DIR}/bin/i686-elf-${tool}"
     done
 fi
+if ! command -v i686-elf-ar &>/dev/null && [[ ! -e "${WORK_DIR}/bin/i686-elf-ar" ]]; then
+    for tool in ar ranlib nm strip objdump objcopy readelf size strings; do
+        if command -v "${tool}" &>/dev/null; then
+            ln -sf "$(command -v "${tool}")" "${WORK_DIR}/bin/i686-elf-${tool}"
+        fi
+    done
+fi
 export PATH="${WORK_DIR}/bin:${PATH}"
 ln -sf i686-cykos-gcc "${WORK_DIR}/bin/i686-elf-cc"
 export CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc"
-export GCC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc"
+export GCC_FOR_TARGET="${WORK_DIR}/bin/gcc-for-target"
 export AS_FOR_TARGET="${WORK_DIR}/bin/i686-elf-as"
 export LD_FOR_TARGET="${WORK_DIR}/bin/i686-elf-ld"
 if ! command -v i686-elf-as &>/dev/null; then
@@ -112,6 +144,13 @@ else
 fi
 export CFLAGS="-O2 -std=gnu99 -Wno-implicit-function-declaration"
 export LDFLAGS=""
+# This header is a glibc extension. The cross compiler can see the build
+# machine's /usr/include/stdio_ext.h after exhausting the CykOS sysroot, so
+# Autoconf must not enable libiberty's glibc-specific include for CykOS.
+export ac_cv_header_stdio_ext_h=no
+# These optional libraries are discoverable through the host pkg-config, but
+# their headers are not part of the CykOS sysroot.
+export with_debuginfod=no
 
 mkdir -p "${CACHE_SRC}"
 
@@ -133,7 +172,7 @@ download_and_extract() {
 download_and_extract "binutils-${BINUTILS_VER}" \
     "https://ftp.gnu.org/gnu/binutils/binutils-${BINUTILS_VER}.tar.xz"
 
-BINUTILS_FLAGS_STAMP="${CC}|${CFLAGS}|${LDFLAGS}"
+BINUTILS_FLAGS_STAMP="${CC}|${CFLAGS}|${LDFLAGS}|${SYSROOT_STAMP}|${CYKOS_CC_STAMP}|stdio_ext=no|target-headers-only|zstd=no|debuginfod=no"
 if [[ ! -f "${WORK_DIR}/.binutils-flags-stamp" ]] ||
    [[ "$(cat "${WORK_DIR}/.binutils-flags-stamp")" != "${BINUTILS_FLAGS_STAMP}" ]]; then
     echo "[toolchain] Binutils build flags changed; refreshing build directory..."
@@ -142,10 +181,6 @@ if [[ ! -f "${WORK_DIR}/.binutils-flags-stamp" ]] ||
 fi
 mkdir -p "${BUILD_DIR}/binutils"
 cd "${BUILD_DIR}/binutils"
-if [[ -f binutils/config.h ]] && ! grep -q '^#define HAVE_UTIME_H 1' binutils/config.h; then
-    echo "[toolchain] Refreshing binutils configure cache for new libc headers..."
-    rm -f config.cache */config.cache binutils/Makefile binutils/config.h
-fi
 if [[ ! -f Makefile ]]; then
     "${SRC_DIR}/binutils-${BINUTILS_VER}/configure" \
         --host=i686-elf \
@@ -155,6 +190,7 @@ if [[ ! -f Makefile ]]; then
         --disable-werror \
         --disable-shared \
         --enable-static \
+        --with-zstd=no \
         --disable-gprofng \
         --disable-gdb \
         --with-sysroot=/
@@ -245,7 +281,7 @@ fi
 mkdir -p "${BUILD_DIR}/gcc"
 cd "${BUILD_DIR}/gcc"
 BUILD_TRIPLET="$("${BUILD_CC_RAW}" -dumpmachine)"
-FLAGS_STAMP="${CC_FOR_BUILD}|${CFLAGS}|${AS_FOR_TARGET}"
+FLAGS_STAMP="${CC_FOR_BUILD}|${CFLAGS}|${AS_FOR_TARGET}|build-sysroot=${SYSROOT}|cykos-cc=${CYKOS_CC_STAMP}"
 if [[ ! -f .flags-stamp ]] || [[ "$(cat .flags-stamp 2>/dev/null || true)" != "${FLAGS_STAMP}" ]]; then
     echo "[toolchain] Resetting gcc build directory for updated flags..."
     rm -rf "${BUILD_DIR}/gcc"/*
@@ -268,10 +304,41 @@ if [[ ! -f Makefile ]]; then
         --disable-multilib \
         --without-headers \
         --with-sysroot=/ \
+        --with-build-sysroot="${SYSROOT}" \
         --with-native-system-header-dir=/usr/include
 fi
-make -j"${JOBS}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" GCC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" all-gcc all-target-libgcc
-make DESTDIR="${STAGE_ROOT}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" GCC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" install-gcc install-target-libgcc
+make -j"${JOBS}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" GCC_FOR_TARGET="${WORK_DIR}/bin/gcc-for-target" all-gcc
+GCC_INTERNAL_INCLUDE="${BUILD_DIR}/gcc/gcc/include"
+GCC_TARGET_CFLAGS="-g ${CFLAGS} -I${GCC_INTERNAL_INCLUDE}"
+make -j"${JOBS}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" GCC_FOR_TARGET="${WORK_DIR}/bin/gcc-for-target" CFLAGS_FOR_TARGET="${GCC_TARGET_CFLAGS}" all-target-libgcc
+for version_dir in "${STAGE_ROOT}/usr/lib/gcc/i686-elf/"*; do
+    [[ -d "${version_dir}" ]] || continue
+    [[ "${version_dir##*/}" == "${GCC_VER}" ]] || rm -rf "${version_dir}"
+done
+rm -rf "${STAGE_ROOT}/usr/lib/gcc/i686-elf/${GCC_VER}" \
+       "${STAGE_ROOT}/usr/libexec/gcc/i686-elf/${GCC_VER}"
+make DESTDIR="${STAGE_ROOT}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" GCC_FOR_TARGET="${WORK_DIR}/bin/gcc-for-target" install-gcc
+make DESTDIR="${STAGE_ROOT}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-cykos-gcc" GCC_FOR_TARGET="${WORK_DIR}/bin/gcc-for-target" CFLAGS_FOR_TARGET="${GCC_TARGET_CFLAGS}" install-target-libgcc
+
+# The bare i686-elf link spec uses ld's built-in script, which does not define
+# the __ctors_*/__dtors_* bounds crt0 needs. GCC reads this specs file from its
+# library directory and appends the CykOS layout to every native link.
+# cykos-high.ld%s resolves through GCC's startfile search path (/usr/lib).
+# CykOS objects carry no .note.GNU-stack, so state the stack policy explicitly.
+# crt0 runs constructors and destructors itself, so (like the host-side
+# i686-cykos-gcc wrapper) link only crt0.o: crtbegin/crtend hook .init/.fini,
+# which CykOS never calls, and reference .eh_frame, which cykos-high.ld discards.
+cat > "${STAGE_ROOT}/usr/lib/gcc/i686-elf/${GCC_VER}/specs" <<'EOF'
+*startfile:
+%{!shared:crt0.o%s}
+
+*endfile:
+
+
+*link:
++ %{!r:-static -z noexecstack -T cykos-high.ld%s}
+
+EOF
 
 # 4. Ensure unprefixed tool binaries exist and strip debug symbols
 for tool in gcc gcov cpp as ld ar ranlib nm objdump objcopy readelf size strings strip; do

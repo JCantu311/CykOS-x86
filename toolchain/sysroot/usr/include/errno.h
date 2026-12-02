@@ -51,5 +51,23 @@ extern int errno;
 #define ENOBUFS     105  /* No buffer space available */
 #define EMSGSIZE    90   /* Message too long */
 #define EADDRINUSE  98   /* Address already in use */
+#define EDESTADDRREQ 89   /* Destination address required */
+#define EPROTOTYPE  91   /* Protocol wrong type for socket */
+#define ENOPROTOOPT 92   /* Protocol not available */
+#define EPROTONOSUPPORT 93 /* Protocol not supported */
+#define EOPNOTSUPP  95   /* Operation not supported */
+#define ENOTSUP     EOPNOTSUPP
+#define EAFNOSUPPORT 97  /* Address family not supported */
+#define EADDRNOTAVAIL 99 /* Cannot assign requested address */
+#define ENETDOWN    100  /* Network is down */
+#define ENETUNREACH 101  /* Network is unreachable */
+#define ECONNABORTED 103 /* Software caused connection abort */
+#define ECONNRESET  104  /* Connection reset by peer */
+#define EISCONN     106  /* Transport endpoint is already connected */
+#define ENOTCONN    107  /* Transport endpoint is not connected */
+#define EHOSTDOWN   112  /* Host is down */
+#define EHOSTUNREACH 113 /* No route to host */
+#define EALREADY    114  /* Operation already in progress */
+#define EINPROGRESS 115  /* Operation now in progress */
 
 #endif

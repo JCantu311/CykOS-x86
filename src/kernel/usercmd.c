@@ -1,4 +1,5 @@
 #include "usercmd.h"
+#include "terminal.h"
 #include "vfs.h"
 #include "cykastd.h"
 #include "heap.h"
@@ -801,6 +802,7 @@ static volatile int g_usercmd_user_mapping_active;
 static int usercmd_set_app_memory_access(int user);
 
 static void usercmd_reset_keyboard_state(void) {
+    syscall_terminal_program_reset();
     keyboard_irq_reset_state();
     cyk_keyboard_driver_t* keyboard = modload_get_keyboard_driver();
     if (keyboard && keyboard->reset_state) keyboard->reset_state();
@@ -980,15 +982,55 @@ static int usercmd_call_on_app_stack(int (*entry)(int, char**), int argc,
     return result;
 }
 
+/* Environment given to programs started by the shell (envp), registered by
+ * the shell with usercmd_set_environment(): TERM, LANG, HOME and so on. */
+#define USERCMD_ENV_MAX_VARS  32
+#define USERCMD_ENV_MAX_BYTES 2048
+static char g_usercmd_env_data[USERCMD_ENV_MAX_BYTES];
+static unsigned int g_usercmd_env_offsets[USERCMD_ENV_MAX_VARS];
+static int g_usercmd_env_count;
+
+/* Replaces the environment with `count` "NAME=value" strings. Returns 0, or
+ * -1 if they do not fit (the environment is then left empty). */
+int usercmd_set_environment(const char* const* vars, int count) {
+    unsigned int used = 0;
+    g_usercmd_env_count = 0;
+    if (count < 0 || count > USERCMD_ENV_MAX_VARS || (count && !vars)) return -1;
+    for (int i = 0; i < count; i++) {
+        if (!vars[i]) return -1;
+        unsigned int length = (unsigned int)strlen(vars[i]) + 1u;
+        if (length > USERCMD_ENV_MAX_BYTES - used) {
+            g_usercmd_env_count = 0;
+            return -1;
+        }
+        memcpy(g_usercmd_env_data + used, vars[i], length);
+        g_usercmd_env_offsets[i] = used;
+        used += length;
+    }
+    g_usercmd_env_count = count;
+    return 0;
+}
+
 static int usercmd_copy_arguments_to_app_stack(int argc, char** argv,
                                                 unsigned int stack_base,
                                                 unsigned int stack_size,
                                                 int* argc_out, char*** argv_out,
+                                                char*** envp_out,
                                                 unsigned int* stack_top_out) {
     unsigned int addresses[17];
-    if (argc < 0 || argc > 16 || !argc_out || !argv_out || !stack_top_out)
+    unsigned int env_addresses[USERCMD_ENV_MAX_VARS];
+    if (argc < 0 || argc > 16 || !argc_out || !argv_out || !envp_out || !stack_top_out)
         return -1;
     unsigned int cursor = (stack_base + stack_size) & ~15u;
+    int envc = g_usercmd_env_count;
+    for (int i = envc - 1; i >= 0; i--) {
+        const char* var = g_usercmd_env_data + g_usercmd_env_offsets[i];
+        unsigned int length = (unsigned int)strlen(var) + 1u;
+        if (length > cursor - stack_base) return -1;
+        cursor -= length;
+        memcpy((void*)cursor, var, length);
+        env_addresses[i] = cursor;
+    }
     for (int i = argc - 1; i >= 0; i--) {
         if (!argv[i]) return -1;
         unsigned int length = (unsigned int)strlen(argv[i]) + 1u;
@@ -998,6 +1040,12 @@ static int usercmd_copy_arguments_to_app_stack(int argc, char** argv,
         addresses[i] = cursor;
     }
     cursor &= ~3u;
+    unsigned int env_bytes = ((unsigned int)envc + 1u) * sizeof(unsigned int);
+    if (env_bytes > cursor - stack_base) return -1;
+    cursor -= env_bytes;
+    unsigned int* user_envp = (unsigned int*)cursor;
+    for (int i = 0; i < envc; i++) user_envp[i] = env_addresses[i];
+    user_envp[envc] = 0;
     unsigned int vector_bytes = ((unsigned int)argc + 1u) * sizeof(unsigned int);
     if (vector_bytes > cursor - stack_base) return -1;
     cursor -= vector_bytes;
@@ -1006,11 +1054,12 @@ static int usercmd_copy_arguments_to_app_stack(int argc, char** argv,
     user_argv[argc] = 0;
     *argc_out = argc;
     *argv_out = (char**)user_argv;
+    *envp_out = envc ? (char**)user_envp : (char**)0;
     *stack_top_out = (cursor - 16u) & ~15u;
     return *stack_top_out >= stack_base ? 0 : -1;
 }
 
-static unsigned int usercmd_build_user_return_frame(int argc, char** argv,
+static unsigned int usercmd_build_user_return_frame(int argc, char** argv, char** envp,
                                                      unsigned int stack_top) {
     static const unsigned char trampoline[] = {
         0x89, 0xC3,                         /* mov ebx,eax */
@@ -1027,7 +1076,7 @@ static unsigned int usercmd_build_user_return_frame(int argc, char** argv,
     frame[0] = trampoline_address;
     frame[1] = (unsigned int)argc;
     frame[2] = (unsigned int)argv;
-    frame[3] = 0; /* envp = NULL when launched directly from shell */
+    frame[3] = (unsigned int)envp; /* the shell's environment, or NULL */
     g_usercmd_user_exit_trampoline = trampoline_address;
     return user_esp;
 }
@@ -1531,9 +1580,10 @@ int exec_user_command(const char* cmd_name, const char* args) {
 
     int app_argc = 0;
     char** app_argv = (char**)0;
+    char** app_envp = (char**)0;
     unsigned int app_stack_top = 0;
     if (usercmd_copy_arguments_to_app_stack(argc, s_argv, active_stack_base,
-            active_stack_size, &app_argc, &app_argv, &app_stack_top) != 0) {
+            active_stack_size, &app_argc, &app_argv, &app_envp, &app_stack_top) != 0) {
         g_usercmd_active = 0;
         print_color_string("CykShell: application arguments exceed its stack.\n", VGA_RED);
         return 1;
@@ -1583,7 +1633,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
         sched_set_current_tls_base(user_tls_base);
         g_usercmd_user_entry = entry_address;
         g_usercmd_user_esp = usercmd_build_user_return_frame(
-            app_argc, app_argv, app_stack_top);
+            app_argc, app_argv, app_envp, app_stack_top);
         g_usercmd_user_mode_active = 1;
         asm volatile("cli" ::: "memory");
         if (g_usercmd_cancel_requested) {

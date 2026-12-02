@@ -228,9 +228,10 @@ unsigned int sleep(unsigned int seconds) {
 }
 
 int usleep(unsigned int usec) {
-    unsigned int sec = (usec + 999999u) / 1000000u;
-    if (usec > 0 && sec > 0) {
-        __syscall1(SYS_SLEEP, (int)sec);
+    /* Millisecond sleep (SYS_MSLEEP); this used to round every request up
+     * to whole seconds. */
+    if (usec > 0) {
+        __syscall1(186 /* SYS_MSLEEP */, (int)((usec + 999u) / 1000u));
     }
     return 0;
 }
@@ -263,7 +264,14 @@ int link(const char* oldpath, const char* newpath) {
 }
 
 int isatty(int fd) {
-    return (fd >= 0 && fd <= 2) ? 1 : 0;
+    /* A descriptor is a terminal when the terminal accepts TCGETS. */
+    unsigned char termios_buf[36]; /* struct termios */
+    int ret = __syscall3(54 /* ioctl */, fd, 0x5401 /* TCGETS */, (int)termios_buf);
+    if (ret < 0) {
+        errno = ret == -EBADF ? EBADF : ENOTTY;
+        return 0;
+    }
+    return 1;
 }
 
 #define SYS_FORK   2

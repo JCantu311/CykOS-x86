@@ -25,6 +25,15 @@ struct timespec {
     long tv_nsec;
 };
 
+typedef int clockid_t;
+#define CLOCK_REALTIME           0
+#define CLOCK_MONOTONIC          1
+#define CLOCK_PROCESS_CPUTIME_ID 2
+#define CLOCK_THREAD_CPUTIME_ID  3
+#define CLOCK_MONOTONIC_RAW      4
+#define CLOCK_BOOTTIME           7
+
+int clock_gettime(clockid_t clock_id, struct timespec* tp);
 clock_t clock(void);
 time_t time(time_t* tloc);
 double difftime(time_t time1, time_t time0);

@@ -3,6 +3,8 @@
 
 use core::panic::PanicInfo;
 
+mod terminal;
+
 // Navigation & Special Key Codes
 const KEY_UP: u8       = 0x80;
 const KEY_DOWN: u8     = 0x81;
@@ -63,6 +65,7 @@ extern "C" {
 
     // External user command support (usercmd.c)
     fn exec_user_command(cmd_name: *const u8, args: *const u8) -> i32;
+    fn usercmd_set_environment(vars: *const *const u8, count: i32) -> i32;
     fn list_user_commands();
 
     // Temporary in-memory standard input/output for synchronous pipelines.
@@ -75,6 +78,49 @@ extern "C" {
     fn net_set_config(ip: u32, netmask: u32, gateway: u32) -> i32;
     fn net_dhcp() -> i32;
     fn net_ping(dst_ip: u32, seq: u16, timeout_ms: u32, rtt_ms_out: *mut u32) -> i32;
+    fn net_ping_ex(dst_ip: u32, seq: u16, timeout_ms: u32, result: *mut PingResult) -> i32;
+    fn net_resolve(name: *const u8, out_ip: *mut u32) -> i32;
+    fn msecwait(ms: u32);
+    fn calloc(count: usize, size: usize) -> *mut u8;
+}
+
+// Large shell work buffers live on the kernel heap: the BIOS kernel image and
+// its BSS must fit below the driver arena at 0x90000. They are allocated
+// (zeroed) on first use; each name expands to the corresponding field.
+#[repr(C)]
+struct ShellBuffers {
+    file: [u8; 32768],
+    script: [u8; 32768],
+    pipe: [[u8; 32768]; 2],
+    less_lines: [u32; 1024],
+}
+static mut SHELL_BUFFERS: *mut ShellBuffers = core::ptr::null_mut();
+
+unsafe fn shell_buffers() -> *mut ShellBuffers {
+    if SHELL_BUFFERS.is_null() {
+        SHELL_BUFFERS = calloc(1, core::mem::size_of::<ShellBuffers>()) as *mut ShellBuffers;
+        if SHELL_BUFFERS.is_null() {
+            print_string(b"shell: out of memory for work buffers\n\0".as_ptr());
+            loop { core::arch::asm!("hlt"); }
+        }
+    }
+    SHELL_BUFFERS
+}
+macro_rules! SHELL_FILE_BUF { () => { (&mut (*shell_buffers()).file) } }
+macro_rules! SCRIPT_BUF { () => { (&mut (*shell_buffers()).script) } }
+macro_rules! PIPE_BUFFERS { () => { (&mut (*shell_buffers()).pipe) } }
+macro_rules! LESS_LINE_STARTS { () => { (&mut (*shell_buffers()).less_lines) } }
+
+/// Mirrors net_ping_result_t in src/kernel/net.h.
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct PingResult {
+    status: i32,
+    rtt_ms: u32,
+    ttl: u32,
+    from_ip: u32,
+    icmp_type: i32,
+    icmp_code: i32,
 }
 
 #[repr(C)]
@@ -381,10 +427,7 @@ fn cmd_rm(args: &[u8]) {
 }
 
 // Static file buffer in .bss for shell file operations (32 KB)
-static mut SHELL_FILE_BUF: [u8; 32768] = [0; 32768];
-static mut SCRIPT_BUF: [u8; 32768] = [0; 32768];
 static mut SCRIPT_ACTIVE: bool = false;
-static mut PIPE_BUFFERS: [[u8; 32768]; 2] = [[0; 32768]; 2];
 static mut REDIRECT_PATH: [u8; 64] = [0; 64];
 static mut REDIRECT_ACTIVE: bool = false;
 static mut REDIRECT_APPEND: bool = false;
@@ -471,7 +514,7 @@ fn cmd_cp(args: &[u8]) {
     dst_buf[dst_len] = 0;
 
     unsafe {
-        let bytes_read = vfs_read_file_by_name(src_buf.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 32768);
+        let bytes_read = vfs_read_file_by_name(src_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
         if bytes_read < 0 {
             puts(b"cp: cannot open source file: ");
             puts(src);
@@ -479,7 +522,7 @@ fn cmd_cp(args: &[u8]) {
             return;
         }
 
-        let res = vfs_write_file(dst_buf.as_ptr(), SHELL_FILE_BUF.as_ptr(), bytes_read as u32);
+        let res = vfs_write_file(dst_buf.as_ptr(), SHELL_FILE_BUF!().as_ptr(), bytes_read as u32);
         if res == 0 {
             puts(b"Copied ");
             puts(src);
@@ -501,7 +544,7 @@ fn cmd_wc(args: &[u8]) {
     let filename = trim_slice(args);
     let bytes_read = unsafe {
         if filename.is_empty() {
-            syscall_pipe_read(SHELL_FILE_BUF.as_mut_ptr(), 32768)
+            syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768)
         } else {
             let mut fname_buf = [0u8; 64];
             let len = if filename.len() < 63 { filename.len() } else { 63 };
@@ -511,7 +554,7 @@ fn cmd_wc(args: &[u8]) {
                 i += 1;
             }
             fname_buf[len] = 0;
-            vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 32768)
+            vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768)
         }
     };
     if bytes_read < 0 {
@@ -533,7 +576,7 @@ fn cmd_wc(args: &[u8]) {
 
         let mut idx = 0;
         while idx < total {
-            let b = SHELL_FILE_BUF[idx];
+            let b = SHELL_FILE_BUF!()[idx];
             if b == b'\n' {
                 lines += 1;
             }
@@ -576,7 +619,7 @@ fn cmd_hexdump(args: &[u8]) {
     fname_buf[len] = 0;
 
     unsafe {
-        let bytes_read = vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 16384);
+        let bytes_read = vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 16384);
         if bytes_read < 0 {
             puts(b"hexdump: cannot open file: ");
             puts(filename);
@@ -594,7 +637,7 @@ fn cmd_hexdump(args: &[u8]) {
             let mut j = 0;
             while j < 16 {
                 if offset + j < total {
-                    let b = SHELL_FILE_BUF[offset + j];
+                    let b = SHELL_FILE_BUF!()[offset + j];
                     print_hex_byte(b);
                     print_char(b' ');
                 } else {
@@ -610,7 +653,7 @@ fn cmd_hexdump(args: &[u8]) {
             j = 0;
             while j < 16 {
                 if offset + j < total {
-                    let b = SHELL_FILE_BUF[offset + j];
+                    let b = SHELL_FILE_BUF!()[offset + j];
                     if b >= 32 && b <= 126 {
                         print_char(b);
                     } else {
@@ -850,7 +893,6 @@ fn vga_write(col: usize, row: usize, ch: u8, attr: u8) {
 }
 
 // Pre-parsed line start offsets for the pager (supports files up to ~1024 lines)
-static mut LESS_LINE_STARTS: [u32; 1024] = [0; 1024];
 static mut LESS_LINE_COUNT: usize = 0;
 
 fn cmd_less(args: &[u8]) {
@@ -858,7 +900,7 @@ fn cmd_less(args: &[u8]) {
     let mut display_name = target;
     let mut bytes_read;
     if target.is_empty() {
-        bytes_read = unsafe { syscall_pipe_read(SHELL_FILE_BUF.as_mut_ptr(), 32768) };
+        bytes_read = unsafe { syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768) };
         if bytes_read < 0 {
             puts(b"Usage: less <filename|command> (or pipe input)\n");
             return;
@@ -873,7 +915,7 @@ fn cmd_less(args: &[u8]) {
             }
             fname_buf[target.len()] = 0;
             bytes_read = unsafe {
-                vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 32768)
+                vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768)
             };
         }
     }
@@ -891,7 +933,7 @@ fn cmd_less(args: &[u8]) {
         }
 
         unsafe {
-            syscall_pipe_begin(core::ptr::null(), 0, PIPE_BUFFERS[0].as_mut_ptr(), PIPE_BUFFER_CAPACITY as u32);
+            syscall_pipe_begin(core::ptr::null(), 0, PIPE_BUFFERS!()[0].as_mut_ptr(), PIPE_BUFFER_CAPACITY as u32);
             PIPE_CAPTURE_ACTIVE = true;
         }
         let command_found = dispatch_single_command(target);
@@ -907,7 +949,7 @@ fn cmd_less(args: &[u8]) {
         }
         unsafe {
             for i in 0..command_output_len {
-                SHELL_FILE_BUF[i] = PIPE_BUFFERS[0][i];
+                SHELL_FILE_BUF!()[i] = PIPE_BUFFERS!()[0][i];
             }
         }
         bytes_read = command_output_len as i32;
@@ -922,13 +964,13 @@ fn cmd_less(args: &[u8]) {
 
     // Pre-scan line start offsets
     unsafe {
-        LESS_LINE_STARTS[0] = 0;
+        LESS_LINE_STARTS!()[0] = 0;
         LESS_LINE_COUNT = 1;
 
         let mut idx = 0;
         while idx < total {
-            if SHELL_FILE_BUF[idx] == b'\n' && idx + 1 < total && LESS_LINE_COUNT < 1024 {
-                LESS_LINE_STARTS[LESS_LINE_COUNT] = (idx + 1) as u32;
+            if SHELL_FILE_BUF!()[idx] == b'\n' && idx + 1 < total && LESS_LINE_COUNT < 1024 {
+                LESS_LINE_STARTS!()[LESS_LINE_COUNT] = (idx + 1) as u32;
                 LESS_LINE_COUNT += 1;
             }
             idx += 1;
@@ -952,9 +994,9 @@ fn cmd_less(args: &[u8]) {
                     print_color_string(tilde.as_ptr(), 0x09); // Light Blue
                     print_char(b'\n');
                 } else {
-                    let start = LESS_LINE_STARTS[line_idx] as usize;
+                    let start = LESS_LINE_STARTS!()[line_idx] as usize;
                     let end = if line_idx + 1 < LESS_LINE_COUNT {
-                        LESS_LINE_STARTS[line_idx + 1] as usize
+                        LESS_LINE_STARTS!()[line_idx + 1] as usize
                     } else {
                         total
                     };
@@ -962,7 +1004,7 @@ fn cmd_less(args: &[u8]) {
                     let mut col: usize = 0;
                     let mut bi = start;
                     while bi < end {
-                        let b = SHELL_FILE_BUF[bi];
+                        let b = SHELL_FILE_BUF!()[bi];
                         if b == b'\r' {
                             bi += 1;
                             continue;
@@ -1142,11 +1184,11 @@ fn cmd_cat(args: &[u8]) {
     if trimmed.is_empty() {
         // Read from pipe if active, otherwise interactive stdin until Ctrl+C or Ctrl+D (EOF / 0x04)
         unsafe {
-            let bytes_read = syscall_pipe_read(SHELL_FILE_BUF.as_mut_ptr(), 32768);
+            let bytes_read = syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768);
             if bytes_read > 0 {
                 let total = bytes_read as usize;
                 for i in 0..total {
-                    print_char(SHELL_FILE_BUF[i]);
+                    print_char(SHELL_FILE_BUF!()[i]);
                 }
                 return;
             }
@@ -1185,11 +1227,11 @@ fn cmd_cat(args: &[u8]) {
         if bytes_eq(file_arg, b"-") {
             // Read from standard input / pipe
             unsafe {
-                let bytes_read = syscall_pipe_read(SHELL_FILE_BUF.as_mut_ptr(), 32768);
+                let bytes_read = syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768);
                 if bytes_read > 0 {
                     let total = bytes_read as usize;
                     for i in 0..total {
-                        print_char(SHELL_FILE_BUF[i]);
+                        print_char(SHELL_FILE_BUF!()[i]);
                     }
                 } else {
                     loop {
@@ -1213,7 +1255,7 @@ fn cmd_cat(args: &[u8]) {
         fname_buf[len] = 0;
 
         unsafe {
-            let bytes_read = vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 32768);
+            let bytes_read = vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
             if bytes_read < 0 {
                 puts(b"cat: ");
                 puts(file_arg);
@@ -1221,7 +1263,7 @@ fn cmd_cat(args: &[u8]) {
             } else {
                 let total = bytes_read as usize;
                 for i in 0..total {
-                    print_char(SHELL_FILE_BUF[i]);
+                    print_char(SHELL_FILE_BUF!()[i]);
                 }
             }
         }
@@ -1443,6 +1485,7 @@ fn cmd_runas(args: &[u8]) {
         let mut args_buf = [0u8; 128];
         command_buf[..command.len()].copy_from_slice(command);
         args_buf[..app_args.len()].copy_from_slice(app_args);
+        set_program_environment();
         let _ = exec_user_command(command_buf.as_ptr(), args_buf.as_ptr());
         permissions_set_identity(old_uid, old_gid);
         let _ = permissions_set_umask(old_umask);
@@ -1463,6 +1506,72 @@ fn read_secret(prompt: &[u8]) -> ([u8; 65], usize) {
         if key >= 0x20 && key < 0x7f && len < 64 { secret[len] = key; len += 1; }
     }
     (secret, len)
+}
+
+/// Builds the environment for programs the shell starts. The shell is their
+/// terminal, so it also advertises the terminal type (TERM) and character set
+/// (LANG) that terminal.rs implements.
+fn set_program_environment() {
+    const SLOTS: usize = 11;
+    const LEN: usize = 160;
+    static mut VARS: [[u8; LEN]; SLOTS] = [[0; LEN]; SLOTS];
+
+    fn put(slot: &mut [u8; LEN], parts: &[&[u8]]) {
+        let mut n = 0;
+        for part in parts {
+            for &b in part.iter() {
+                if b == 0 || n + 1 >= LEN { break; }
+                slot[n] = b;
+                n += 1;
+            }
+        }
+        slot[n] = 0;
+    }
+
+    let mut name = [0u8; 24];
+    if !username_for_uid(unsafe { permissions_uid() }, &mut name) {
+        name[..4].copy_from_slice(b"user");
+    }
+    let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let user = &name[..name_len];
+
+    // Home directory: /HOME/<NAME>, or / if it does not exist.
+    let mut home = [0u8; 64];
+    home[..6].copy_from_slice(b"/HOME/");
+    for i in 0..name_len.min(56) {
+        let c = user[i];
+        home[6 + i] = if c >= b'a' && c <= b'z' { c - 32 } else { c };
+    }
+    let mut home_len = 6 + name_len.min(56);
+    unsafe {
+        let mut probe = core::mem::MaybeUninit::<VfsFile>::uninit();
+        if vfs_find_file(home.as_ptr(), probe.as_mut_ptr()) != 0 {
+            home[1] = 0;
+            home_len = 1;
+        }
+    }
+
+    let mut cwd = [0u8; 128];
+    let cwd_len = unsafe { vfs_getcwd(cwd.as_mut_ptr(), cwd.len() as u32) };
+    let cwd_len = if cwd_len > 0 { (cwd_len as usize).min(127) } else { cwd[0] = b'/'; 1 };
+
+    unsafe {
+        let vars = &mut *core::ptr::addr_of_mut!(VARS);
+        put(&mut vars[0], &[b"PATH=/USR/BIN:/BIN:/usr/bin"]);
+        put(&mut vars[1], &[b"HOME=", &home[..home_len]]);
+        put(&mut vars[2], &[b"USER=", user]);
+        put(&mut vars[3], &[b"LOGNAME=", user]);
+        put(&mut vars[4], &[b"SHELL=/BIN/SHELL.BIN"]);
+        put(&mut vars[5], &[b"TERM=xterm"]);
+        put(&mut vars[6], &[b"LANG=C.UTF-8"]);
+        put(&mut vars[7], &[b"TMPDIR=/TMP"]);
+        put(&mut vars[8], &[b"PWD=", &cwd[..cwd_len]]);
+        // Trusted root certificates for TLS (OpenSSL convention).
+        put(&mut vars[9], &[b"SSL_CERT_FILE=/ETC/SSL/CA-CERTIFICATES.CRT"]);
+        let mut ptrs = [core::ptr::null::<u8>(); SLOTS];
+        for i in 0..10 { ptrs[i] = vars[i].as_ptr(); }
+        let _ = usercmd_set_environment(ptrs.as_ptr(), 10);
+    }
 }
 
 fn username_for_uid(uid: u32, out: &mut [u8; 24]) -> bool {
@@ -1960,65 +2069,224 @@ fn cmd_dhcp(_args: &[u8]) {
     }
 }
 
-fn cmd_ping(args: &[u8]) {
-    let (ip_tok, rest) = split_first_word(args);
-    if ip_tok.is_empty() {
-        puts(b"Usage: ping <a.b.c.d> [count]\n");
-        return;
+/// Extracts the host from a URL-like argument: drops "scheme://", "user@",
+/// the path/query/fragment, a ":port" suffix and surrounding brackets.
+fn host_from_target(target: &[u8]) -> &[u8] {
+    let mut t = target;
+    if let Some(p) = t.windows(3).position(|w| w == b"://") {
+        t = &t[p + 3..];
     }
-    let dst_ip = match parse_ipv4(ip_tok) {
-        Some(v) => v,
-        None => {
-            puts(b"ping: invalid IPv4 address\n");
-            return;
-        }
-    };
+    let end = t.iter().position(|&b| b == b'/' || b == b'?' || b == b'#').unwrap_or(t.len());
+    t = &t[..end];
+    if let Some(at) = t.iter().rposition(|&b| b == b'@') {
+        t = &t[at + 1..];
+    }
+    if t.first() == Some(&b'[') {
+        let close = t.iter().position(|&b| b == b']').unwrap_or(t.len());
+        return &t[1..close];
+    }
+    if let Some(colon) = t.iter().position(|&b| b == b':') {
+        t = &t[..colon];
+    }
+    t
+}
+
+fn net_error_text(err: i32) -> &'static [u8] {
+    match -err {
+        2 => b"unknown host",
+        22 => b"invalid host name",
+        100 => b"network is down (no interface or address; try 'dhcp')",
+        101 => b"network is unreachable",
+        110 => b"timed out",
+        113 => b"no route to host",
+        11 => b"name server failure",
+        _ => b"error",
+    }
+}
+
+/// Resolves a host name, dotted quad or URL to an IPv4 address.
+fn resolve_target(target: &[u8], cmd: &[u8]) -> Option<(u32, [u8; 256], usize)> {
+    let host = host_from_target(target);
+    let mut name = [0u8; 256];
+    if host.is_empty() || host.len() >= name.len() {
+        puts(cmd);
+        puts(b": invalid host\n");
+        return None;
+    }
+    name[..host.len()].copy_from_slice(host);
+    let mut ip = 0u32;
+    let res = unsafe { net_resolve(name.as_ptr(), &mut ip as *mut u32) };
+    if res != 0 {
+        puts(cmd);
+        puts(b": ");
+        puts(host);
+        puts(b": ");
+        puts(net_error_text(res));
+        puts(b"\n");
+        return None;
+    }
+    Some((ip, name, host.len()))
+}
+
+fn parse_count(tok: &[u8]) -> Option<u32> {
+    if tok.is_empty() { return None; }
+    let mut v = 0u32;
+    for &b in tok {
+        if b < b'0' || b > b'9' { return None; }
+        v = v.saturating_mul(10).saturating_add((b - b'0') as u32);
+    }
+    Some(v)
+}
+
+fn icmp_error_text(t: i32, code: i32) -> &'static [u8] {
+    match (t, code) {
+        (3, 0) => b"Destination Net Unreachable",
+        (3, 1) => b"Destination Host Unreachable",
+        (3, 2) => b"Destination Protocol Unreachable",
+        (3, 3) => b"Destination Port Unreachable",
+        (3, 4) => b"Fragmentation needed",
+        (3, 9) | (3, 10) | (3, 13) => b"Communication administratively prohibited",
+        (3, _) => b"Destination Unreachable",
+        (11, _) => b"Time to live exceeded",
+        _ => b"ICMP error",
+    }
+}
+
+fn cmd_ping(args: &[u8]) {
+    let mut target: &[u8] = b"";
     let mut count = 4u32;
-    let (cnt_tok, _) = split_first_word(rest);
-    if !cnt_tok.is_empty() {
-        let mut parsed = 0u32;
-        let mut ok = true;
-        for &b in cnt_tok {
-            if b >= b'0' && b <= b'9' {
-                parsed = parsed * 10 + (b - b'0') as u32;
-            } else {
-                ok = false;
-                break;
+    let mut rest = args;
+    loop {
+        let (tok, r) = split_first_word(rest);
+        if tok.is_empty() { break; }
+        rest = r;
+        if tok == b"-c" {
+            let (n, r2) = split_first_word(rest);
+            rest = r2;
+            match parse_count(n) {
+                Some(v) if v >= 1 && v <= 1000 => count = v,
+                _ => { puts(b"ping: invalid count\n"); return; }
+            }
+        } else if target.is_empty() {
+            target = tok;
+        } else {
+            match parse_count(tok) {
+                Some(v) if v >= 1 && v <= 1000 => count = v,
+                _ => { puts(b"ping: invalid count\n"); return; }
             }
         }
-        if ok && parsed >= 1 && parsed <= 16 {
-            count = parsed;
-        }
+    }
+    if target.is_empty() {
+        puts(b"Usage: ping <host|address|URL> [count]   (or -c <count>)\n");
+        puts(b"  e.g. ping 1.1.1.1    ping example.com    ping https://www.bbc.co.uk/news\n");
+        return;
     }
 
+    let (dst_ip, name, name_len) = match resolve_target(target, b"ping") {
+        Some(v) => v,
+        None => return,
+    };
     puts(b"PING ");
+    puts(&name[..name_len]);
+    puts(b" (");
     print_ipv4(dst_ip);
-    puts(b": 64 data bytes\n");
+    puts(b") 56(84) bytes of data.\n");
 
     let mut received = 0u32;
+    let mut errors = 0u32;
+    let mut sent = 0u32;
+    let (mut rtt_min, mut rtt_max, mut rtt_sum) = (u32::MAX, 0u32, 0u32);
     for seq in 1..=count {
-        let mut rtt_ms = 0u32;
-        let res = unsafe { net_ping(dst_ip, seq as u16, 1500, &mut rtt_ms as *mut u32) };
-        if res == 0 {
+        sent += 1;
+        let mut r = PingResult { status: 0, rtt_ms: 0, ttl: 0, from_ip: 0, icmp_type: 0, icmp_code: 0 };
+        let res = unsafe { net_ping_ex(dst_ip, seq as u16, 2000, &mut r as *mut PingResult) };
+        if res == 0 && r.status == 0 {
             received += 1;
+            rtt_min = rtt_min.min(r.rtt_ms);
+            rtt_max = rtt_max.max(r.rtt_ms);
+            rtt_sum += r.rtt_ms;
             puts(b"64 bytes from ");
-            print_ipv4(dst_ip);
+            print_ipv4(r.from_ip);
             puts(b": icmp_seq=");
             print_u32(seq);
-            puts(b" ttl=64 time=");
-            print_u32(rtt_ms);
+            puts(b" ttl=");
+            print_u32(r.ttl);
+            puts(b" time=");
+            print_u32(r.rtt_ms);
             puts(b" ms\n");
-        } else {
+        } else if res == 0 {
+            errors += 1;
+            puts(b"From ");
+            print_ipv4(r.from_ip);
+            puts(b" icmp_seq=");
+            print_u32(seq);
+            puts(b" ");
+            puts(icmp_error_text(r.icmp_type, r.icmp_code));
+            puts(b"\n");
+        } else if res == -110 {
             puts(b"Request timed out for icmp_seq ");
             print_u32(seq);
-            unsafe { print_char(b'\n'); }
+            puts(b"\n");
+        } else {
+            puts(b"ping: ");
+            puts(net_error_text(res));
+            puts(b"\n");
+            if res == -100 { break; }
+        }
+        if seq < count {
+            // Pace requests about one per second, like other ping tools.
+            let wait = if res == 0 && r.status == 0 { 1000u32.saturating_sub(r.rtt_ms) } else { 0 };
+            if wait > 0 { unsafe { msecwait(wait); } }
         }
     }
-    puts(b"--- ping statistics ---\n");
-    print_u32(count);
+
+    puts(b"--- ");
+    puts(&name[..name_len]);
+    puts(b" ping statistics ---\n");
+    print_u32(sent);
     puts(b" packets transmitted, ");
     print_u32(received);
-    puts(b" received\n");
+    puts(b" received, ");
+    if errors > 0 {
+        puts(b"+");
+        print_u32(errors);
+        puts(b" errors, ");
+    }
+    print_u32(if sent > 0 { (sent - received) * 100 / sent } else { 0 });
+    puts(b"% packet loss\n");
+    if received > 0 {
+        puts(b"rtt min/avg/max = ");
+        print_u32(rtt_min);
+        puts(b"/");
+        print_u32(rtt_sum / received);
+        puts(b"/");
+        print_u32(rtt_max);
+        puts(b" ms\n");
+    }
+}
+
+fn cmd_nslookup(args: &[u8]) {
+    let (target, _) = split_first_word(args);
+    if target.is_empty() {
+        puts(b"Usage: nslookup <host|URL>\n");
+        return;
+    }
+    let mut info = NetInfo {
+        available: 0, link_up: 0, mac: [0; 6],
+        ip: 0, netmask: 0, gateway: 0, dns: 0,
+        rx_packets: 0, tx_packets: 0, hw_name: [0; 32],
+    };
+    unsafe { net_get_info(&mut info as *mut NetInfo); }
+    puts(b"Server:  ");
+    if info.dns != 0 { print_ipv4(info.dns); } else { puts(b"8.8.8.8 (fallback)"); }
+    puts(b"\n");
+    if let Some((ip, name, name_len)) = resolve_target(target, b"nslookup") {
+        puts(b"Name:    ");
+        puts(&name[..name_len]);
+        puts(b"\nAddress: ");
+        print_ipv4(ip);
+        puts(b"\n");
+    }
 }
 
 fn cmd_filter(args: &[u8], mode: u8) {
@@ -2031,18 +2299,18 @@ fn cmd_filter(args: &[u8], mode: u8) {
         puts(b"Usage: grep <text> [file]\n"); return;
     }
     let bytes = unsafe {
-        if filename.is_empty() { syscall_pipe_read(SHELL_FILE_BUF.as_mut_ptr(), 32768) }
+        if filename.is_empty() { syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768) }
         else {
             let mut path = [0u8; 64]; let n = filename.len().min(63);
             path[..n].copy_from_slice(&filename[..n]); path[n] = 0;
-            vfs_read_file_by_name(path.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 32768)
+            vfs_read_file_by_name(path.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768)
         }
     };
     if bytes < 0 { puts(b"grep: cannot read input\n"); return; }
     let mut start = 0usize; let mut i = 0usize; let mut shown = 0usize;
     while i <= bytes as usize {
-        if i == bytes as usize || unsafe { SHELL_FILE_BUF[i] == b'\n' } {
-            let line = unsafe { &SHELL_FILE_BUF[start..i] };
+        if i == bytes as usize || unsafe { SHELL_FILE_BUF!()[i] == b'\n' } {
+            let line = unsafe { &SHELL_FILE_BUF!()[start..i] };
             let keep = if mode == b'g' { line.windows(pattern.len()).any(|w| bytes_eq(w, pattern)) }
                        else if mode == b'h' { shown < 10 } else { true };
             if keep { puts(line); print_char(b'\n'); shown += 1; }
@@ -2057,13 +2325,13 @@ fn cmd_head(args: &[u8]) { cmd_filter(args, b'h'); }
 fn cmd_tail(args: &[u8]) {
     let filename = trim_slice(args);
     let bytes = unsafe {
-        if filename.is_empty() { syscall_pipe_read(SHELL_FILE_BUF.as_mut_ptr(), 32768) }
-        else { let mut path=[0u8;64]; let n=filename.len().min(63); path[..n].copy_from_slice(&filename[..n]); path[n]=0; vfs_read_file_by_name(path.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(),32768) }
+        if filename.is_empty() { syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768) }
+        else { let mut path=[0u8;64]; let n=filename.len().min(63); path[..n].copy_from_slice(&filename[..n]); path[n]=0; vfs_read_file_by_name(path.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(),32768) }
     };
     if bytes < 0 { puts(b"Usage: tail [file]\n"); return; }
     let mut lines=0usize; let mut i=bytes as usize;
-    while i>0 { i-=1; if unsafe { SHELL_FILE_BUF[i]==b'\n' } { lines+=1; if lines==10 { i+=1; break; } } }
-    unsafe { for j in i..bytes as usize { print_char(SHELL_FILE_BUF[j]); } }
+    while i>0 { i-=1; if unsafe { SHELL_FILE_BUF!()[i]==b'\n' } { lines+=1; if lines==10 { i+=1; break; } } }
+    unsafe { for j in i..bytes as usize { print_char(SHELL_FILE_BUF!()[j]); } }
 }
 
 // Built-in Command: help
@@ -2380,7 +2648,8 @@ pub static COMMANDS: &[Command] = &[
     Command { name: b"IFCONFIG", description: b"", handler: cmd_ifconfig },
     Command { name: b"dhcp", description: b"Acquire IPv4 configuration via DHCP", handler: cmd_dhcp },
     Command { name: b"DHCP", description: b"", handler: cmd_dhcp },
-    Command { name: b"ping", description: b"Send ICMP echo requests to an IPv4 host", handler: cmd_ping },
+    Command { name: b"ping", description: b"Send ICMP echo requests to a host, address or URL", handler: cmd_ping },
+    Command { name: b"nslookup", description: b"Resolve a host name with DNS", handler: cmd_nslookup },
     Command { name: b"PING", description: b"", handler: cmd_ping },
     Command { name: b"grep", description: b"Print lines containing text (grep text [file])", handler: cmd_grep },
     Command { name: b"GREP", description: b"", handler: cmd_grep },
@@ -2442,7 +2711,7 @@ fn run_script(filename: &[u8]) {
     filename_buf[filename.len()] = 0;
 
     let bytes_read = unsafe {
-        vfs_read_file_by_name(filename_buf.as_ptr(), SCRIPT_BUF.as_mut_ptr(), 32767)
+        vfs_read_file_by_name(filename_buf.as_ptr(), SCRIPT_BUF!().as_mut_ptr(), 32767)
     };
     if bytes_read < 0 {
         puts(b"CykShell: cannot open script: ");
@@ -2453,14 +2722,14 @@ fn run_script(filename: &[u8]) {
     }
 
     let total = bytes_read as usize;
-    unsafe { SCRIPT_BUF[total] = 0; }
+    unsafe { SCRIPT_BUF!()[total] = 0; }
     let mut line_start = 0;
     let mut index = 0;
     while index <= total {
         let at_end = index == total;
-        let at_newline = !at_end && unsafe { SCRIPT_BUF[index] == b'\n' };
+        let at_newline = !at_end && unsafe { SCRIPT_BUF!()[index] == b'\n' };
         if at_end || at_newline {
-            let line = unsafe { trim_slice(&SCRIPT_BUF[line_start..index]) };
+            let line = unsafe { trim_slice(&SCRIPT_BUF!()[line_start..index]) };
             if !line.is_empty() && line[0] != b'#' {
                 if line.len() > 127 {
                     puts(b"CykShell: script line exceeds 127 bytes\n");
@@ -2550,6 +2819,7 @@ fn dispatch_single_command(raw_line: &[u8]) -> bool {
         }
         args_buf[args_len] = 0;
 
+        set_program_environment();
         if exec_user_command(cmd_buf.as_ptr(), args_buf.as_ptr()) != 0 {
             return true;
         }
@@ -2628,9 +2898,9 @@ fn dispatch_pipeline(raw_line: &[u8]) -> bool {
         let (start, end) = stages[stage_index];
         let stage = trim_slice(&trimmed[start..end]);
         let output_ptr = if stage_index + 1 < stage_count {
-            unsafe { PIPE_BUFFERS[stage_index % 2].as_mut_ptr() }
+            unsafe { PIPE_BUFFERS!()[stage_index % 2].as_mut_ptr() }
         } else if unsafe { REDIRECT_ACTIVE } {
-            unsafe { PIPE_BUFFERS[stage_count % 2].as_mut_ptr() }
+            unsafe { PIPE_BUFFERS!()[stage_count % 2].as_mut_ptr() }
         } else {
             core::ptr::null_mut()
         };
@@ -2652,21 +2922,21 @@ fn dispatch_pipeline(raw_line: &[u8]) -> bool {
         if stage_index + 1 == stage_count { final_output_len = output_len; }
 
         if stage_index + 1 < stage_count {
-            input_ptr = unsafe { PIPE_BUFFERS[stage_index % 2].as_ptr() };
+            input_ptr = unsafe { PIPE_BUFFERS!()[stage_index % 2].as_ptr() };
             input_len = output_len;
         }
     }
     unsafe {
         if REDIRECT_ACTIVE {
-            let out = PIPE_BUFFERS[stage_count % 2].as_ptr();
+            let out = PIPE_BUFFERS!()[stage_count % 2].as_ptr();
             let mut out_len = final_output_len as usize;
             if REDIRECT_APPEND {
-                let old_len = vfs_read_file_by_name(REDIRECT_PATH.as_ptr(), SHELL_FILE_BUF.as_mut_ptr(), 32768);
+                let old_len = vfs_read_file_by_name(REDIRECT_PATH.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
                 if old_len > 0 {
                     let copy = (old_len as usize).min(32768usize.saturating_sub(out_len));
                     let mut j = out_len;
-                    while j > 0 { j -= 1; PIPE_BUFFERS[stage_count % 2][j + copy] = *out.add(j); }
-                    PIPE_BUFFERS[stage_count % 2][..copy].copy_from_slice(&SHELL_FILE_BUF[..copy]);
+                    while j > 0 { j -= 1; PIPE_BUFFERS!()[stage_count % 2][j + copy] = *out.add(j); }
+                    PIPE_BUFFERS!()[stage_count % 2][..copy].copy_from_slice(&SHELL_FILE_BUF!()[..copy]);
                     out_len += copy;
                 }
             }
@@ -2723,8 +2993,8 @@ fn dispatch_command(raw_line: &[u8]) {
 // Static line buffer in .bss (avoids runtime stack allocations/zeroing)
 static mut LINE_BUF: [u8; 128] = [0; 128];
 
-// Command History (Up to 16 commands)
-const MAX_HISTORY: usize = 16;
+// Command History (Up to 12 commands)
+const MAX_HISTORY: usize = 12;
 static mut HISTORY: [[u8; 128]; MAX_HISTORY] = [[0; 128]; MAX_HISTORY];
 static mut HISTORY_LENS: [usize; MAX_HISTORY] = [0; MAX_HISTORY];
 static mut HISTORY_COUNT: usize = 0;
@@ -2927,6 +3197,8 @@ fn print_shell_prompt() {
 
 #[no_mangle]
 pub extern "C" fn shell_main() -> ! {
+    // The shell is the terminal for the programs it runs.
+    terminal::init();
     puts(b"\n========================================\n");
     puts_color(b" CykOS Interactive Shell (CykShell v0.2)\n", 0x0A); // VGA Green
     puts(b" Type 'help' for available commands.\n");
@@ -2949,7 +3221,44 @@ pub extern "C" fn shell_main() -> ! {
         let mut saved_scratch_len = 0;
 
         loop {
-            let c = unsafe { get_char() };
+            // Emacs/readline-style control keys map onto the editing keys.
+            let c = match unsafe { get_char() } {
+                0x01 => KEY_HOME,  // Ctrl+A
+                0x05 => KEY_END,   // Ctrl+E
+                0x02 => KEY_LEFT,  // Ctrl+B
+                0x06 => KEY_RIGHT, // Ctrl+F
+                0x10 => KEY_UP,    // Ctrl+P
+                0x0E => KEY_DOWN,  // Ctrl+N
+                0x7F => 0x08,      // DEL acts as Backspace
+                other => other,
+            };
+
+            if c == 0x15 || c == 0x0B || c == 0x17 { // Ctrl+U, Ctrl+K, Ctrl+W
+                unsafe {
+                    let (from, to) = if c == 0x0B {
+                        (cursor_pos, line_len)
+                    } else if c == 0x15 {
+                        (0, cursor_pos)
+                    } else {
+                        let mut start = cursor_pos;
+                        while start > 0 && LINE_BUF[start - 1] == b' ' { start -= 1; }
+                        while start > 0 && LINE_BUF[start - 1] != b' ' { start -= 1; }
+                        (start, cursor_pos)
+                    };
+                    if to > from {
+                        let removed = to - from;
+                        for i in from..(line_len - removed) { LINE_BUF[i] = LINE_BUF[i + removed]; }
+                        let old_len = line_len;
+                        line_len -= removed;
+                        cursor_pos = from;
+                        set_cursor_pos(start_x, start_y);
+                        for i in 0..line_len { print_char(LINE_BUF[i]); }
+                        for _ in line_len..old_len { print_char(b' '); }
+                        set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                    }
+                }
+                continue;
+            }
 
             if c == 0x03 { // Ctrl+C
                 puts(b"^C\n");

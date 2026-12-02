@@ -56,7 +56,7 @@ nasm -f elf32 src/boot/uefi_entry.asm -o bin/uefi_entry.o
 nasm -f bin src/boot/mbr.asm -o bin/mbr.bin
 nasm -f bin src/boot/stage2.asm -o bin/stage2.bin
 
-COMMON_CFLAGS="-m32 -ffreestanding -O2 -nostdlib -fno-pic -fno-pie -fno-delete-null-pointer-checks --param=min-pagesize=0 -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-builtin -fno-stack-protector -Wall -Wextra -Isrc/kernel -Isrc/storage -Isrc/drivers"
+COMMON_CFLAGS="-m32 -ffreestanding -O2 -nostdlib -fno-pic -fno-pie -mno-sse -mno-sse2 -mno-mmx -mno-3dnow -mno-avx -fno-delete-null-pointer-checks --param=min-pagesize=0 -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables -fno-builtin -fno-stack-protector -Wall -Wextra -Isrc/kernel -Isrc/storage -Isrc/drivers"
 
 # 4. Compile Level 1 Kernel components
 echo "Compiling Level 1 Kernel components..."
@@ -71,19 +71,19 @@ if command -v rustc &> /dev/null; then
     
     # Auto-add i686 target if rustup is present
     if command -v rustup &> /dev/null; then
-        rustup target add i686-unknown-linux-gnu 2>/dev/null || true
+        rustup target add i686-unknown-linux-gnu i586-unknown-linux-gnu 2>/dev/null || true
     fi
 
     # Compile with optimizations, disabled overflow panics, and staticlib bundling
-    if rustc --target i686-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib src/user/shell.rs -o bin/libshell.a 2>/dev/null; then
+    if rustc --target i586-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib src/user/shell.rs -o bin/libshell.a 2>/dev/null; then
         echo "CykShell compiled successfully into bin/libshell.a."
         SHELL_LIB="bin/libshell.a"
-    elif rustc --target i686-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --emit=obj src/user/shell.rs -o bin/shell.o 2>/dev/null; then
+    elif rustc --target i586-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --emit=obj src/user/shell.rs -o bin/shell.o 2>/dev/null; then
         echo "CykShell compiled successfully into bin/shell.o."
         SHELL_LIB="bin/shell.o"
     else
         echo "Attempting compilation with verbose output..."
-        rustc --target i686-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib src/user/shell.rs -o bin/libshell.a
+        rustc --target i586-unknown-linux-gnu -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib src/user/shell.rs -o bin/libshell.a
         SHELL_LIB="bin/libshell.a"
     fi
 else
@@ -409,6 +409,9 @@ if [ -f "DRIVERS.LST" ]; then
         # Extract the output filename (second field: the .drv file path)
         driver_file=$(echo "$line" | awk '{print $2}')
         [ -z "$driver_file" ] && continue
+        # On-demand drivers are loaded by another module (e.g. the sound
+        # auto-detector), not at boot.
+        [ "$(echo "$line" | awk '{print $3}')" = "ondemand" ] && continue
         # Extract just the filename (remove any directory path keeping only the .drv name)
         driver_filename="${driver_file##*/}"
         # FAT16 uses 8.3 names. Match the base-name truncation performed by
@@ -425,7 +428,6 @@ else
 /BOOT/DRIVERS/CYKEYBRD.DRV
 /BOOT/DRIVERS/CYKDISK.DRV
 /BOOT/DRIVERS/CYSOUND.DRV
-/BOOT/DRIVERS/CYHDA.DRV
 /BOOT/DRIVERS/CYDISPLA.DRV
 /BOOT/DRIVERS/CYKUSB.DRV
 MODULES_EOF

@@ -29,6 +29,20 @@ else
     exit 1
 fi
 
+# During the GCC bootstrap this wrapper also stands in for GCC_FOR_TARGET.
+# Report the GCC being built, rather than the host compiler's version, so
+# libgcc is installed into the matching target version directory.
+if [[ -n "${CYKOS_GCC_VERSION:-}" ]]; then
+    for arg in "$@"; do
+        case "$arg" in
+            -dumpversion|-dumpfullversion)
+                printf '%s\n' "${CYKOS_GCC_VERSION}"
+                exit 0
+                ;;
+        esac
+    done
+fi
+
 ARGS=()
 COMPILE_ONLY=0
 for arg in "$@"; do
@@ -43,6 +57,7 @@ COMMON_FLAGS=(
     -ffreestanding
     -fno-stack-protector
     -fno-asynchronous-unwind-tables
+    -nostdinc
     -isystem "${SYSROOT}/usr/include"
     -D__cykos__
 )
@@ -52,6 +67,7 @@ if [[ "$COMPILE_ONLY" -eq 1 ]]; then
 else
     exec "$HOST_CC" "${COMMON_FLAGS[@]}" \
         -nostdlib \
+        -static -no-pie \
         -Wl,-m,elf_i386 \
         -Wl,--allow-multiple-definition \
         -Wl,-T,"${SYSROOT}/usr/lib/cykos-high.ld" \

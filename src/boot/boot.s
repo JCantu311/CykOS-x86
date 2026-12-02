@@ -177,6 +177,8 @@ init_32bit_protected:
     cld
     rep stosb
 
+    call require_sse2
+
     ; Enable the SSE state used by compiler-generated code.
     mov eax, cr0
     and ax, 0xFFFB          ; Clear CR0.EM (bit 2)
@@ -193,3 +195,48 @@ init_32bit_protected:
     cli
     hlt
     jmp .halt
+
+; ---------------------------------------------------------------------------
+; CykOS requires SSE2 (user programs are built for it). Stop with a message on
+; older CPUs instead of faulting later. Clobbers eax, ebx, ecx, edx, esi, edi.
+; ---------------------------------------------------------------------------
+require_sse2:
+    pushfd                      ; CPUID present? (EFLAGS.ID is writable)
+    pop eax
+    mov ecx, eax
+    xor eax, 1 << 21
+    push eax
+    popfd
+    pushfd
+    pop eax
+    push ecx
+    popfd
+    xor eax, ecx
+    test eax, 1 << 21
+    jz .unsupported
+    xor eax, eax
+    cpuid
+    cmp eax, 1
+    jb .unsupported
+    mov eax, 1
+    cpuid
+    and edx, (1 << 24) | (1 << 25) | (1 << 26) ; FXSR, SSE, SSE2
+    cmp edx, (1 << 24) | (1 << 25) | (1 << 26)
+    jne .unsupported
+    ret
+.unsupported:
+    mov esi, .message
+    mov edi, 0xB8000
+.print:
+    lodsb
+    test al, al
+    jz .stop
+    mov ah, 0x4F                ; white on red
+    stosw
+    jmp .print
+.stop:
+    cli
+    hlt
+    jmp .stop
+.message:
+    db "CykOS requires a CPU with SSE2 (Pentium 4 / Athlon 64 or newer). System halted.", 0

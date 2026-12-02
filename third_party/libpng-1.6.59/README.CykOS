@@ -1,0 +1,5 @@
+libpng 1.6.59 - PNG reference library.
+Source: https://github.com/pnggroup/libpng tag v1.6.59 (archive sha256 2540302a1844ad2b2b501977abecfa850f265f97b78f065a712ab4074a89f5b5).
+License: PNG Reference Library License version 2 (see LICENSE). Core sources only; unmodified.
+ports/libpng/pnglibconf.h is upstream's scripts/pnglibconf.h.prebuilt.
+Built by make as bin/libpng.a; used by Links graphics mode (images and its fonts).

@@ -229,6 +229,15 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* stream) {
 int fseek(FILE* stream, long offset, int whence) {
     if (!stream) return -1;
     fflush(stream);
+    if (whence == SEEK_CUR) {
+        /* The descriptor has already advanced past any read-ahead bytes (and a
+         * pushed-back ungetc byte) that the caller has not consumed yet, so a
+         * relative seek must be measured from the logical stream position. */
+        if (stream->buf_len > stream->buf_pos) {
+            offset -= (long)(stream->buf_len - stream->buf_pos);
+        }
+        if (stream->ungetc_char >= 0) offset -= 1;
+    }
     stream->buf_pos = 0;
     stream->buf_len = 0;
     stream->eof = 0;

@@ -1,0 +1,5 @@
+libjpeg-turbo 3.2.1 - JPEG codec.
+Source: https://github.com/libjpeg-turbo/libjpeg-turbo tag 3.2.1 (archive sha256 6f5819c51649bce2571a23b1b0cd41eae2f57fc3f8908c7ec9e7047efb65ca13).
+License: IJG license and modified BSD license (see LICENSE.md, README.ijg). Library sources only; unmodified.
+Built by make as bin/libjpeg.a without SIMD, with the hand-written headers in ports/libjpeg-turbo
+(jconfig.h, jconfigint.h, jversion.h); used by Links graphics mode.

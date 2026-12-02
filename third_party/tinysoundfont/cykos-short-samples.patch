@@ -1,0 +1,116 @@
+--- /tmp/claude-1000/-home-cyka-CykOS-x86/ef98cfe3-c6ef-4a74-9836-8151c9d4b0ba/scratchpad/tsf.h.orig	2026-12-01 13:14:52.563707343 -0600
++++ third_party/tinysoundfont/tsf.h	2026-12-01 13:15:06.610112303 -0600
+@@ -307,6 +307,24 @@
+ #  include <stdio.h>
+ #endif
+ 
++/* CykOS local change: with TSF_SHORT_SAMPLES the SoundFont samples stay
++ * 16-bit in memory (half the size of the float copy) and are scaled while
++ * rendering. TSF_SAMPLE_MALLOC/TSF_SAMPLE_FREE allocate that buffer. */
++#ifdef TSF_SHORT_SAMPLES
++#  ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
++#    error "TSF_SHORT_SAMPLES does not support SF3 (Ogg Vorbis) SoundFonts"
++#  endif
++typedef short tsf_sample_t;
++#  define TSF_SAMPLE_SCALE (1.0f / 32767.0f)
++#else
++typedef float tsf_sample_t;
++#  define TSF_SAMPLE_SCALE 1.0f
++#endif
++#ifndef TSF_SAMPLE_MALLOC
++#  define TSF_SAMPLE_MALLOC(size) TSF_MALLOC(size)
++#  define TSF_SAMPLE_FREE(ptr, size) TSF_FREE(ptr)
++#endif
++
+ #define TSF_TRUE 1
+ #define TSF_FALSE 0
+ #define TSF_BOOL unsigned char
+@@ -330,7 +348,8 @@
+ struct tsf
+ {
+ 	struct tsf_preset* presets;
+-	float* fontSamples;
++	tsf_sample_t* fontSamples;
++	unsigned int fontSampleCount;
+ 	struct tsf_voice* voices;
+ 	struct tsf_channels* channels;
+ 
+@@ -972,7 +991,7 @@
+ }
+ #endif
+ 
+-static int tsf_load_samples(void** pRawBuffer, float** pFloatBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
++static int tsf_load_samples(void** pRawBuffer, tsf_sample_t** pFloatBuffer, unsigned int* pSmplCount, struct tsf_riffchunk *chunkSmpl, struct tsf_stream* stream)
+ {
+ 	#ifdef STB_VORBIS_INCLUDE_STB_VORBIS_H
+ 	// With OGG Vorbis support we cannot pre-allocate the memory for tsf_decode_sf3_samples
+@@ -989,6 +1008,15 @@
+ 	if (!(*pFloatBuffer = (float*)TSF_REALLOC(*pFloatBuffer, resNum * sizeof(float)))) *pFloatBuffer = oldres;
+ 	*pSmplCount = resNum;
+ 	return (*pFloatBuffer ? 1 : 0);
++	#elif defined(TSF_SHORT_SAMPLES)
++	// Keep the samples as 16-bit
++	(void)pRawBuffer;
++	*pSmplCount = chunkSmpl->size / (unsigned int)sizeof(short);
++	*pFloatBuffer = (tsf_sample_t*)TSF_SAMPLE_MALLOC(*pSmplCount * sizeof(short));
++	if (!*pFloatBuffer) return 0;
++	if (!stream->read(stream->data, *pFloatBuffer, *pSmplCount * (unsigned int)sizeof(short))) return 0;
++	if (chunkSmpl->size & 1) stream->skip(stream->data, 1);
++	return 1;
+ 	#else
+ 	// Inline convert the samples from short to float
+ 	float *res, *out; const short *in;
+@@ -1220,7 +1248,7 @@
+ static void tsf_voice_render(tsf* f, struct tsf_voice* v, float* outputBuffer, int numSamples)
+ {
+ 	struct tsf_region* region = v->region;
+-	float* input = f->fontSamples;
++	const tsf_sample_t* input = f->fontSamples;
+ 	float* outL = outputBuffer;
+ 	float* outR = (f->outputmode == TSF_STEREO_UNWEAVED ? outL + numSamples : TSF_NULL);
+ 
+@@ -1273,7 +1301,7 @@
+ 		if (dynamicGain)
+ 			noteGain = tsf_decibelsToGain(v->noteGainDB + (v->modlfo.level * tmpModLfoToVolume));
+ 
+-		gainMono = noteGain * v->ampenv.level;
++		gainMono = noteGain * v->ampenv.level * TSF_SAMPLE_SCALE;
+ 
+ 		// Update EG.
+ 		tsf_voice_envelope_process(&v->ampenv, blockSamples, tmpSampleRate);
+@@ -1365,7 +1393,7 @@
+ 	struct tsf_riffchunk chunkList;
+ 	struct tsf_hydra hydra;
+ 	void* rawBuffer = TSF_NULL;
+-	float* floatBuffer = TSF_NULL;
++	tsf_sample_t* floatBuffer = TSF_NULL;
+ 	tsf_u32 smplCount = 0;
+ 
+ 	if (!tsf_riffchunk_read(TSF_NULL, &chunkHead, stream) || !TSF_FourCCEquals(chunkHead.id, "sfbk"))
+@@ -1439,6 +1467,7 @@
+ 		if (!res || !tsf_load_presets(res, &hydra, smplCount)) goto out_of_memory;
+ 		res->outSampleRate = 44100.0f;
+ 		res->fontSamples = floatBuffer;
++		res->fontSampleCount = smplCount;
+ 		floatBuffer = TSF_NULL; // don't free below
+ 	}
+ 	if (0)
+@@ -1451,7 +1480,8 @@
+ 	TSF_FREE(hydra.phdrs); TSF_FREE(hydra.pbags); TSF_FREE(hydra.pmods);
+ 	TSF_FREE(hydra.pgens); TSF_FREE(hydra.insts); TSF_FREE(hydra.ibags);
+ 	TSF_FREE(hydra.imods); TSF_FREE(hydra.igens); TSF_FREE(hydra.shdrs);
+-	TSF_FREE(rawBuffer);   TSF_FREE(floatBuffer);
++	TSF_FREE(rawBuffer);
++	if (floatBuffer) TSF_SAMPLE_FREE(floatBuffer, smplCount * sizeof(tsf_sample_t));
+ 	return res;
+ }
+ 
+@@ -1483,7 +1513,7 @@
+ 		struct tsf_preset *preset = f->presets, *presetEnd = preset + f->presetNum;
+ 		for (; preset != presetEnd; preset++) TSF_FREE(preset->regions);
+ 		TSF_FREE(f->presets);
+-		TSF_FREE(f->fontSamples);
++		TSF_SAMPLE_FREE(f->fontSamples, f->fontSampleCount * sizeof(tsf_sample_t));
+ 		TSF_FREE(f->refCount);
+ 	}
+ 	TSF_FREE(f->channels);

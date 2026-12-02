@@ -21,6 +21,10 @@
 int exec_user_command(const char* cmd_name, const char* args);
 
 /* Load and relocate an ELF32 ET_DYN kernel module into caller-owned RAM. */
+/* Environment ("NAME=value" strings) passed as envp to programs the shell
+ * starts. Returns 0, or -1 if it does not fit (32 variables, 2 KiB). */
+int usercmd_set_environment(const char* const* vars, int count);
+
 int module_elf32_load(const unsigned char* file, unsigned int file_size,
                       void* load_area, unsigned int capacity);
 

@@ -1,6 +1,12 @@
+# Driver manifest: <source> <output> [ondemand]
+# Every listed driver is built and installed to /BOOT/DRIVERS. Drivers marked
+# "ondemand" are not loaded from MODULES.CFG; another module loads them when it
+# finds matching hardware (the cysound auto-detector loads the sound drivers).
 src/drivers/keyboard.c   bin/cykeybrd.drv
-src/drivers/pcsounddrv.c bin/cysound.drv
-# src/drivers/hdasound.c  bin/cyhda.drv
+src/drivers/mousedrv.c   bin/cykmouse.drv
+src/drivers/sounddrv.c   bin/cysound.drv
+src/drivers/pcsounddrv.c bin/cypcspk.drv ondemand
+src/drivers/hdasound.c   bin/cyhda.drv ondemand
 src/drivers/diskdrv.c    bin/cykdisk.drv
 src/drivers/displaydrv.c bin/cydisplay.drv
 src/drivers/usbdrv.c     bin/cykusb.drv

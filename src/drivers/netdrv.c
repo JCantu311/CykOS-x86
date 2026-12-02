@@ -53,8 +53,10 @@
 #define E1000_TX_CMD_IFCS   (1u << 1)
 #define E1000_TX_CMD_RS     (1u << 3)
 #define E1000_DESC_DD       0x01u
+#define E1000_RX_STATUS_EOP 0x02u
+#define E1000_RX_ERR_MASK   0x97u /* CE, SE, SEQ, CXE, RXE */
 
-#define E1000_RX_DESC_COUNT 32u
+#define E1000_RX_DESC_COUNT 128u /* holds a full 32 KiB TCP window between polls */
 #define E1000_TX_DESC_COUNT 16u
 #define E1000_PKT_BUF_SIZE  2048u
 
@@ -323,25 +325,25 @@ static int e1000_send_frame(const unsigned char* data, unsigned int len) {
 static int e1000_receive_frame(unsigned char* out_buf, unsigned int max_len) {
     if (!g_initialized || !out_buf || max_len == 0) return -1;
 
-    volatile e1000_rx_desc_t* desc = &g_rx_descs[g_rx_cur];
-    if (!(desc->status & E1000_DESC_DD)) {
-        return 0;
-    }
+    /* Skip frames the NIC flagged as bad so they do not end the caller's
+     * polling loop early; return the next good frame or 0 when none is left. */
+    for (unsigned int guard = 0; guard < E1000_RX_DESC_COUNT; guard++) {
+        volatile e1000_rx_desc_t* desc = &g_rx_descs[g_rx_cur];
+        if (!(desc->status & E1000_DESC_DD)) return 0;
 
-    unsigned int pkt_len = desc->length;
-    if (pkt_len > max_len) pkt_len = max_len;
-    if (pkt_len > 0 && !(desc->errors & 0x97u)) {
-        memcpy(out_buf, g_rx_bufs[g_rx_cur], pkt_len);
-    } else {
-        pkt_len = 0;
-    }
+        unsigned int pkt_len = desc->length;
+        int good = pkt_len > 0 && (desc->status & E1000_RX_STATUS_EOP) &&
+                   !(desc->errors & E1000_RX_ERR_MASK) && pkt_len <= max_len;
+        if (good) memcpy(out_buf, g_rx_bufs[g_rx_cur], pkt_len);
 
-    desc->status = 0;
-    desc->errors = 0;
-    unsigned int old_cur = g_rx_cur;
-    g_rx_cur = (g_rx_cur + 1u) % E1000_RX_DESC_COUNT;
-    e1000_write32(E1000_REG_RDT, old_cur);
-    return (int)pkt_len;
+        desc->status = 0;
+        desc->errors = 0;
+        unsigned int old_cur = g_rx_cur;
+        g_rx_cur = (g_rx_cur + 1u) % E1000_RX_DESC_COUNT;
+        e1000_write32(E1000_REG_RDT, old_cur);
+        if (good) return (int)pkt_len;
+    }
+    return 0;
 }
 
 static void e1000_get_mac(unsigned char out_mac[6]) {

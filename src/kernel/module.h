@@ -36,7 +36,28 @@ typedef struct {
     char (*get_char)(void);     // Blocking: wait for a printable ASCII keypress
     int (*try_get_char)(void);  // Non-blocking: ASCII/ETX byte, or -1 when no character is ready
     void (*reset_state)(void);  // Clear held-key/modifier state after an app exits
+    // Non-blocking key-down event: (modifiers << 8) | key, or -1 when none.
+    // key is ASCII (0x00-0x7F, control characters included) or KEY_* (0x80+);
+    // modifiers are the KBD_MOD_* bits held when the key was pressed.
+    int (*try_get_key)(void);
+    int (*get_modifiers)(void); // Current KBD_MOD_* state
 } cyk_keyboard_driver_t;
+
+#define KBD_MOD_LSHIFT  0x0001
+#define KBD_MOD_RSHIFT  0x0002
+#define KBD_MOD_LCTRL   0x0004
+#define KBD_MOD_RCTRL   0x0008
+#define KBD_MOD_LALT    0x0010
+#define KBD_MOD_RALT    0x0020  // AltGr on international layouts
+#define KBD_MOD_LGUI    0x0040
+#define KBD_MOD_RGUI    0x0080
+#define KBD_MOD_CAPS    0x0100  // Caps Lock on
+#define KBD_MOD_NUM     0x0200  // Num Lock on
+#define KBD_MOD_SCROLL  0x0400  // Scroll Lock on
+#define KBD_MOD_SHIFT   (KBD_MOD_LSHIFT | KBD_MOD_RSHIFT)
+#define KBD_MOD_CTRL    (KBD_MOD_LCTRL | KBD_MOD_RCTRL)
+#define KBD_MOD_ALT     (KBD_MOD_LALT | KBD_MOD_RALT)
+#define KBD_MOD_GUI     (KBD_MOD_LGUI | KBD_MOD_RGUI)
 
 /* USB host module interface. Kernel subsystems call through this table so
  * controller code remains loadable and replaceable as a Level 2 module. */
@@ -57,6 +78,8 @@ typedef struct {
 #define SOUND_CAP_SAMPLE   0x04   // Can play digitized audio samples (HDA, etc.)
 #define SOUND_CAP_MUSIC    0x08   // Can play background music / streaming audio
 #define SOUND_CAP_VOLUME   0x10   // Volume control supported (0-100)
+#define SOUND_CAP_STREAM   0x20   // PCM streaming (stream_* functions)
+#define SOUND_CAP_SPEAKER  0x40   // Non-blocking tone_set()
 #define SOUND_CAP_ALL      0xFF
 
 // Kernel IRQ1 keyboard queue consumed by the modular keyboard driver.
@@ -64,6 +87,10 @@ int keyboard_irq_has_scancode(void);
 int keyboard_irq_read_scancode(void);
 void keyboard_irq_reset_state(void);
 void keyboard_irq_inject_scancode(unsigned char scancode);
+void keyboard_irq_set_interrupt_key(int enabled);
+// Kernel IRQ12 queue of raw PS/2 mouse bytes, consumed by the mouse module.
+int mouse_irq_read_byte(void);
+void mouse_irq_inject_byte(unsigned char value);
 unsigned int idt_get_millis(void);
 
 // Level 2 Sound Driver Interface Table (standardized for game porting)
@@ -86,18 +113,31 @@ typedef struct {
 
     // Hardware identification string (e.g., "PC Speaker", "Intel HDA Audio")
     char hardware_name[32];
+
+    // PCM streaming (SOUND_CAP_STREAM). Format: signed 16-bit little-endian
+    // stereo frames. All calls are non-blocking.
+    int  (*stream_open)(unsigned int rate_hz);              // actual rate, or -1
+    int  (*stream_write)(const void* frames, unsigned int bytes); // bytes accepted
+    int  (*stream_queued)(void);                            // bytes not yet played
+    void (*stream_close)(void);
+
+    // Continuous PC-speaker style tone (SOUND_CAP_SPEAKER): start a square
+    // wave at frequency_hz and return immediately; 0 silences it.
+    void (*tone_set)(unsigned int frequency_hz);
 } cyk_sound_driver_t;
 
 // Display pixel formats used by the generic bitmap API.
 #define CYK_PIXEL_TEXT16       0
 #define CYK_PIXEL_INDEX8       1
 #define CYK_PIXEL_VGA_PLANAR4  2
+#define CYK_PIXEL_XRGB32       3  // 32-bit 0x00RRGGBB (bytes B, G, R, unused)
 
 #define CYK_BITMAP_INDEX8      1
 #define CYK_BITMAP_RGB332      2
 #define CYK_BITMAP_RGB24       3
 #define CYK_BITMAP_RGBA32      4
 #define CYK_BITMAP_INDEX8_OPAQUE 5
+#define CYK_BITMAP_XRGB32      6  // 32-bit 0x00RRGGBB, the high-resolution framebuffer format
 
 typedef struct {
     unsigned int width;
@@ -119,7 +159,10 @@ typedef struct {
 // Level 2 Display / Graphics Driver Interface Table
 typedef struct {
     cyk_module_header_t header;
-    int (*set_mode)(int mode); // 0=text, 1=VGA 640x480x16, 2=VGA 320x200x256; 3 aliases 1
+    // 0=text, 1=VGA 640x480x16, 2=VGA 320x200x256, 3 aliases 1;
+    // 4-8 = 640x480, 800x600, 1024x768, 1280x720, 1280x1024 with 32-bit colour
+    // (needs a Bochs VBE compatible adapter: QEMU -vga std, VirtualBox).
+    int (*set_mode)(int mode);
     int (*get_mode)(void);     // Returns active mode (0, 1, or 2)
     void (*put_pixel)(int x, int y, unsigned char color);
     void (*fill_rect)(int x, int y, int w, int h, unsigned char color);
@@ -130,6 +173,21 @@ typedef struct {
     int (*draw_bitmap_ex)(int x, int y, const cyk_bitmap_t* bitmap);
     int (*set_palette)(unsigned int first, unsigned int count, const unsigned char* rgb8);
 } cyk_display_driver_t;
+
+/* Pointer state reported by the mouse driver. */
+typedef struct {
+    int x, y;          // position, clamped to the bounds
+    int buttons;       // bit 0 left, bit 1 right, bit 2 middle
+    int wheel;         // wheel steps since the last poll (negative = up)
+} cyk_mouse_state_t;
+
+/* Level 2 Mouse Driver Interface Table */
+typedef struct {
+    cyk_module_header_t header;
+    int (*poll)(cyk_mouse_state_t* out);           // process input; 0 on success
+    void (*set_bounds)(int width, int height);     // position range (screen size)
+    char hardware_name[32];
+} cyk_mouse_driver_t;
 
 /* Level 2 Network Interface Controller (NIC) Driver Interface Table */
 typedef struct {

@@ -295,6 +295,109 @@ static void scroll_screen(void) {
     update_hardware_cursor();
 }
 
+/* ---------------------------------------------------------------------------
+ * Cell-level console primitives used by the shell's terminal emulator.
+ * Coordinates are text cells; attr is a VGA attribute (bg << 4 | fg).
+ * ------------------------------------------------------------------------- */
+static void framebuffer_draw_cell(int x, int y, unsigned char character, unsigned char attr) {
+    if (!g_uefi_framebuffer) return;
+    unsigned int left = framebuffer_text_x() + (unsigned int)x * 8u;
+    unsigned int top = framebuffer_text_y() + (unsigned int)y * 16u;
+    const unsigned char* glyph = framebuffer_glyph(character);
+    unsigned int fg = console_rgb(attr & 0x0Fu);
+    unsigned int bg = console_rgb((attr >> 4) & 0x07u);
+    for (unsigned int row = 0; row < 16u; ++row) {
+        volatile unsigned int* pixels = (volatile unsigned int*)((unsigned char*)g_uefi_framebuffer +
+            (top + row) * g_uefi_framebuffer_pitch) + left;
+        unsigned int glyph_row = row / 2u;
+        for (unsigned int column = 0; column < 8u; ++column) {
+            unsigned int on = column > 0 && column < 6 &&
+                (glyph[column - 1u] & (1u << glyph_row));
+            pixels[column] = on ? fg : bg;
+        }
+    }
+}
+
+void console_get_size(int* columns, int* rows) {
+    if (columns) *columns = VGA_WIDTH;
+    if (rows) *rows = VGA_HEIGHT;
+}
+
+void console_put_cell(int x, int y, unsigned char character, unsigned char attr) {
+    if (x < 0 || y < 0 || x >= VGA_WIDTH || y >= VGA_HEIGHT) return;
+    if (g_uefi_framebuffer) {
+        framebuffer_draw_cell(x, y, character, attr);
+        return;
+    }
+    volatile unsigned short* vga = (volatile unsigned short*)VGA_ADDRESS;
+    vga[y * VGA_WIDTH + x] = (unsigned short)(((unsigned short)attr << 8) | character);
+}
+
+/* Returns (attr << 8) | character for a cell. The UEFI framebuffer console
+ * keeps no text copy, so it reports blank cells. */
+unsigned int console_get_cell(int x, int y) {
+    if (x < 0 || y < 0 || x >= VGA_WIDTH || y >= VGA_HEIGHT || g_uefi_framebuffer)
+        return ((unsigned int)CONSOLE_COLOR << 8) | ' ';
+    volatile unsigned short* vga = (volatile unsigned short*)VGA_ADDRESS;
+    return vga[y * VGA_WIDTH + x];
+}
+
+/* Fills cells [x0, x1) of row y. */
+void console_fill_row(int y, int x0, int x1, unsigned char attr) {
+    if (y < 0 || y >= VGA_HEIGHT) return;
+    if (x0 < 0) x0 = 0;
+    if (x1 > VGA_WIDTH) x1 = VGA_WIDTH;
+    for (int x = x0; x < x1; x++) console_put_cell(x, y, ' ', attr);
+}
+
+/* Scrolls rows top..bottom (inclusive) by `lines`: positive moves the text up
+ * (new blank rows at the bottom), negative moves it down. */
+void console_scroll_rows(int top, int bottom, int lines, unsigned char attr) {
+    if (top < 0) top = 0;
+    if (bottom >= VGA_HEIGHT) bottom = VGA_HEIGHT - 1;
+    if (top > bottom || lines == 0) return;
+    int height = bottom - top + 1;
+    int count = lines < 0 ? -lines : lines;
+    if (count > height) count = height;
+    if (g_uefi_framebuffer) {
+        unsigned int pitch = g_uefi_framebuffer_pitch;
+        unsigned char* base = (unsigned char*)g_uefi_framebuffer +
+            framebuffer_text_y() * pitch;
+        unsigned int move_rows = (unsigned int)(height - count) * 16u;
+        if (lines > 0) {
+            for (unsigned int r = 0; r < move_rows; r++)
+                memmove(base + ((unsigned int)top * 16u + r) * pitch,
+                        base + ((unsigned int)(top + count) * 16u + r) * pitch, pitch);
+        } else {
+            for (unsigned int r = move_rows; r-- > 0;)
+                memmove(base + ((unsigned int)(top + count) * 16u + r) * pitch,
+                        base + ((unsigned int)top * 16u + r) * pitch, pitch);
+        }
+    } else {
+        volatile unsigned short* vga = (volatile unsigned short*)VGA_ADDRESS;
+        if (lines > 0) {
+            for (int y = top; y + count <= bottom; y++)
+                for (int x = 0; x < VGA_WIDTH; x++)
+                    vga[y * VGA_WIDTH + x] = vga[(y + count) * VGA_WIDTH + x];
+        } else {
+            for (int y = bottom; y - count >= top; y--)
+                for (int x = 0; x < VGA_WIDTH; x++)
+                    vga[y * VGA_WIDTH + x] = vga[(y - count) * VGA_WIDTH + x];
+        }
+    }
+    int first_blank = lines > 0 ? bottom - count + 1 : top;
+    for (int y = first_blank; y < first_blank + count; y++)
+        console_fill_row(y, 0, VGA_WIDTH, attr);
+}
+
+void console_set_cursor_visible(int visible) {
+    if (g_uefi_framebuffer) return;
+    outb(0x3D4, 0x0A);
+    unsigned char start = inb(0x3D5);
+    start = visible ? (unsigned char)(start & ~0x20u) : (unsigned char)(start | 0x20u);
+    outb(0x3D5, start);
+}
+
 void print_char(char c) {
     bootlog_append_char(c);
     unsigned short* vga = (unsigned short*)VGA_ADDRESS;
@@ -461,12 +564,22 @@ void rust_begin_unwind(void) {
 
 void msecwait(unsigned int milliseconds) {
     if (milliseconds == 0) return;
-    // Calibrated delay:
-    // Each inb(0x80) on QEMU/real hardware is fast (~sub-microsecond),
-    // and compiler loop overhead is minimal.
-    // 5,000 inb(0x80) reads reliably approximates 1-2 milliseconds
-    // without touching PIT channels (avoids interfering with channel 2
-    // used by the sound driver, and avoids PIT port I/O storms on QEMU TCG).
+    /* With interrupts enabled the 1 kHz PIT tick gives an exact delay. */
+    unsigned int flags;
+    asm volatile("pushfl; popl %0" : "=r"(flags));
+    if (flags & 0x200u) {
+        unsigned int start = idt_get_millis();
+        unsigned int spins = 0;
+        while ((unsigned int)(idt_get_millis() - start) < milliseconds) {
+            asm volatile("pause");
+            /* The timer is not running yet: fall back to the calibrated loop. */
+            if (++spins == 20000000u && idt_get_millis() == start) break;
+        }
+        if ((unsigned int)(idt_get_millis() - start) >= milliseconds) return;
+    }
+    // Calibrated delay used when interrupts are off:
+    // 5,000 inb(0x80) reads approximate 1-2 milliseconds without touching
+    // the PIT (channel 2 belongs to the PC speaker).
     for (unsigned int i = 0; i < milliseconds; i++) {
         for (unsigned int j = 0; j < 5000; j++) {
             asm volatile("inb $0x80, %%al" : : : "eax");
@@ -516,18 +629,42 @@ int has_key(void) {
     if (!kbd || !kbd->has_key) return KEYBOARD_ERROR;
     if (kbd->has_key()) return 1;
     usb_poll();
-    return kbd->has_key();
+    return kbd->has_key() ? 1 : 0;
 }
 
+/* Raw scancode access (legacy). It reads the kernel IRQ queue directly and
+ * must not be mixed with the decoded key/character API. */
 char get_scancode(void) {
     cyk_keyboard_driver_t* kbd = modload_get_keyboard_driver();
-    if (!kbd || !kbd->has_key || !kbd->get_scancode) return KEYBOARD_ERROR;
+    if (!kbd || !kbd->get_scancode) return KEYBOARD_ERROR;
     while (1) {
-        if (kbd->has_key()) return kbd->get_scancode();
+        if (keyboard_irq_has_scancode()) return kbd->get_scancode();
         usb_poll();
-        if (kbd->has_key()) return kbd->get_scancode();
+        if (keyboard_irq_has_scancode()) return kbd->get_scancode();
         asm volatile("pause");
     }
+}
+
+/* Next decoded key-down event ((modifiers << 8) | key), or -1. */
+int keyboard_try_get_key(void) {
+    cyk_keyboard_driver_t* kbd = modload_get_keyboard_driver();
+    if (!kbd) return -1;
+    if (!kbd->try_get_key) {
+        int c = kbd->try_get_char ? kbd->try_get_char() : -1;
+        if (c < 0) { usb_poll(); c = kbd->try_get_char ? kbd->try_get_char() : -1; }
+        return c;
+    }
+    int event = kbd->try_get_key();
+    if (event < 0) {
+        usb_poll();
+        event = kbd->try_get_key();
+    }
+    return event;
+}
+
+int keyboard_get_modifiers(void) {
+    cyk_keyboard_driver_t* kbd = modload_get_keyboard_driver();
+    return kbd && kbd->get_modifiers ? kbd->get_modifiers() : 0;
 }
 
 /* Legacy... */
@@ -594,20 +731,15 @@ char scancode_to_ascii(unsigned char scancode) {
 
 char get_char(void) {
     cyk_keyboard_driver_t* kbd = modload_get_keyboard_driver();
-    if (!kbd || !kbd->scancode_to_ascii) return KEYBOARD_ERROR;
+    if (!kbd || !kbd->try_get_char) return KEYBOARD_ERROR;
     while (1) {
-        char sc = get_scancode();
-        char ascii = kbd->scancode_to_ascii((unsigned char)sc);
-        if (ascii != 0) {
-            return ascii;
-        }
-        // If we got here, the scancode didn't produce ASCII (e.g., arrow keys,
-        // function keys, or release codes). Keep looping to try the next scancode.
-        // But we need to make sure we don't infinite-loop on stuck keys.
-        // Yield control briefly.
+        int c = kbd->try_get_char();
+        if (c > 0) return (char)c;
+        usb_poll();
+        c = kbd->try_get_char();
+        if (c > 0) return (char)c;
         asm volatile("pause");
     }
-    return KEYBOARD_ERROR;
 }
 
 

@@ -5,41 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-double floor(double value) {
-    if (value > (double)LONG_MAX || value < (double)LONG_MIN || value != value)
-        return value;
-    long whole = (long)value;
-    if ((double)whole > value) whole--;
-    return (double)whole;
-}
-
-double frexp(double value, int* exponent) {
-    if (!exponent) return value;
-    *exponent = 0;
-    if (value == 0.0 || value != value || value > DBL_MAX || value < -DBL_MAX)
-        return value;
-    double magnitude = value < 0.0 ? -value : value;
-    while (magnitude >= 1.0) {
-        magnitude *= 0.5;
-        value *= 0.5;
-        (*exponent)++;
-    }
-    while (magnitude < 0.5) {
-        magnitude *= 2.0;
-        value *= 2.0;
-        (*exponent)--;
-    }
-    return value;
-}
-
-double ldexp(double value, int exponent) {
-    if (value == 0.0 || value != value) return value;
-    if (exponent > 2048) return value < 0.0 ? -HUGE_VAL : HUGE_VAL;
-    if (exponent < -2048) return value < 0.0 ? -0.0 : 0.0;
-    while (exponent > 0) { value *= 2.0; exponent--; }
-    while (exponent < 0) { value *= 0.5; exponent++; }
-    return value;
-}
+/* floor, frexp and ldexp now come from the CykOS libc (exact IEEE 754
+ * implementations), replacing the approximations that used to be here. */
 
 double strtod(const char* text, char** endptr) {
     const char* p = text;

@@ -1,0 +1,4 @@
+libwebp 1.6.0 - WebP codec (Google).
+Source: https://github.com/webmproject/libwebp tag v1.6.0 (archive sha256 93a852c2b3efafee3723efd4636de855b46f9fe1efddd607e1f42f60fc8f2136).
+License: BSD (see COPYING; patent grant in PATENTS). Decoder sources (src/dec, src/dsp, src/utils, src/webp) only; unmodified.
+Built by make as bin/libwebp.a (portable C paths); used by Links graphics mode.

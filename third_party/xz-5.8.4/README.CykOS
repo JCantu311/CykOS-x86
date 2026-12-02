@@ -1,0 +1,5 @@
+XZ Utils 5.8.4 - liblzma (Lasse Collin and the Tukaani Project).
+Source: https://github.com/tukaani-project/xz tag v5.8.4 (archive sha256 b6b34c52e672e810d339db14e0c10b5b6f5f67a30d8d05cdac5d8cb4d82f78d5),
+the tagged source, not a release tarball; no build scripts from it are used.
+License: liblzma is 0BSD (see COPYING, COPYING.0BSD). Only src/liblzma and src/common are kept; unmodified.
+Built by make as bin/liblzma.a, decoders only, with the hand-written ports/xz/config.h; used by Links for .xz/.lzma content.

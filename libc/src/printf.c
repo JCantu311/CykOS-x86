@@ -115,17 +115,35 @@ int vsnprintf(char* str, size_t size, const char* format, va_list ap) {
 
         // Width
         int width = 0;
-        while (*p >= '0' && *p <= '9') {
-            width = width * 10 + (*p - '0');
+        if (*p == '*') {
+            /* A negative '*' width means left alignment with that width. */
+            width = va_arg(ap, int);
+            if (width < 0) {
+                left_align = 1;
+                pad_zero = 0;
+                width = -width;
+            }
             p++;
+        } else {
+            while (*p >= '0' && *p <= '9') {
+                width = width * 10 + (*p - '0');
+                p++;
+            }
         }
 
         if (*p == '.') {
             p++;
             precision = 0;
-            while (*p >= '0' && *p <= '9') {
-                precision = precision * 10 + (*p - '0');
+            if (*p == '*') {
+                /* A negative '*' precision is treated as if it were omitted. */
+                precision = va_arg(ap, int);
+                if (precision < 0) precision = -1;
                 p++;
+            } else {
+                while (*p >= '0' && *p <= '9') {
+                    precision = precision * 10 + (*p - '0');
+                    p++;
+                }
             }
         }
 

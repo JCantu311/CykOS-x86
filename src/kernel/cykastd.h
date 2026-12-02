@@ -30,6 +30,14 @@ void print_color_string(const char* str, unsigned char color);
 void update_hardware_cursor(void);
 void enable_hardware_cursor(void);
 void get_cursor_pos(int* x, int* y);
+int keyboard_try_get_key(void);
+int keyboard_get_modifiers(void);
+void console_get_size(int* columns, int* rows);
+void console_put_cell(int x, int y, unsigned char character, unsigned char attr);
+unsigned int console_get_cell(int x, int y);
+void console_fill_row(int y, int x0, int x1, unsigned char attr);
+void console_scroll_rows(int top, int bottom, int lines, unsigned char attr);
+void console_set_cursor_visible(int visible);
 void set_cursor_pos(int x, int y);
 
 // NEW: Hardware Port Communication Wrappers
@@ -54,6 +62,25 @@ void msecwait(unsigned int milliseconds);
 #define KEY_PAGEDOWN ((unsigned char)0x87)
 #define KEY_INSERT   ((unsigned char)0x88)
 #define KEY_DELETE   ((unsigned char)0x89)
+// 0x8A is reserved (internal shift event).
+#define KEY_F1       ((unsigned char)0x8B)
+#define KEY_F2       ((unsigned char)0x8C)
+#define KEY_F3       ((unsigned char)0x8D)
+#define KEY_F4       ((unsigned char)0x8E)
+#define KEY_F5       ((unsigned char)0x8F)
+#define KEY_F6       ((unsigned char)0x90)
+#define KEY_F7       ((unsigned char)0x91)
+#define KEY_F8       ((unsigned char)0x92)
+#define KEY_F9       ((unsigned char)0x93)
+#define KEY_F10      ((unsigned char)0x94)
+#define KEY_F11      ((unsigned char)0x95)
+#define KEY_F12      ((unsigned char)0x96)
+#define KEY_BACKTAB  ((unsigned char)0x97) // Shift+Tab
+#define KEY_MENU     ((unsigned char)0x98) // Application/Menu key
+#define KEY_KP5      ((unsigned char)0x99) // Keypad 5 with Num Lock off
+#define KEY_PRINT    ((unsigned char)0x9A)
+#define KEY_PAUSE    ((unsigned char)0x9B)
+#define KEY_LAST_SPECIAL KEY_PAUSE
 
 // NEW: Keyboard Engine
 char get_scancode(void);

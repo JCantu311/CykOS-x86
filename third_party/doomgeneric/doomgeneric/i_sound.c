@@ -18,7 +18,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-#if defined(FEATURE_SOUND) && !defined(__DJGPP__)
+#if defined(FEATURE_SOUND) && !defined(__DJGPP__) && !defined(CYKOS)
 #include <SDL_mixer.h>
 #endif
 
@@ -57,7 +57,11 @@ char *snd_musiccmd = "";
 static sound_module_t *sound_module = NULL;
 static music_module_t *music_module = NULL;
 
+#ifdef CYKOS
+int snd_musicdevice = SNDDEVICE_GENMIDI;  /* CykOS: SoundFont music by default */
+#else
 int snd_musicdevice = SNDDEVICE_SB;
+#endif
 int snd_sfxdevice = SNDDEVICE_SB;
 
 // DOS-specific options: These are unused but should be maintained

@@ -1,103 +1,156 @@
 #include "module.h"
+#include "modload.h"
 #include "cykastd.h"
+#include "pci.h"
 
-#define PIT_COMMAND  0x43
-#define PIT_CHANNEL2 0x42
+/*
+ * CykOS sound auto-detector ("cysound").
+ *
+ * This is the only sound module listed in MODULES.CFG. At boot it looks at the
+ * audio hardware that is actually present and loads the matching driver(s)
+ * from /BOOT/DRIVERS with modload_load_module(). The loaded drivers register
+ * as normal sound drivers and the kernel picks the most capable one.
+ *
+ *   PCI class 04/03 (Intel HD Audio)  -> CYHDA.DRV
+ *   PCI class 04/01 (AC'97 audio)     -> reported; no driver yet
+ *   port 0x61 (PC speaker)            -> CYPCSPK.DRV, unless an already-loaded
+ *                                        driver can play tones itself
+ *
+ * To support new hardware, add its driver to DRIVERS.LST with the "ondemand"
+ * flag and add a rule to the table below.
+ */
+
 #define SPEAKER_PORT 0x61
-#define PIT_CLOCK    1193182U
 
-// Audible PC-speaker range. Divisor = PIT_CLOCK / frequency.
-// 20 Hz  -> divisor 59659 (representable)   20 kHz -> divisor ~60 (representable)
-#define MIN_FREQ_HZ  20u
-#define MAX_FREQ_HZ  20000u
+#define HDA_DRIVER_PATH    "/BOOT/DRIVERS/CYHDA.DRV"
+#define PCSPK_DRIVER_PATH  "/BOOT/DRIVERS/CYPCSPK.DRV"
 
-// Reads the system control port B (0x61). On x86 this port is always implemented
-// by the chipset (and emulated by PC VMs), but a physical PC speaker may not be
-// wired to its output on modern x64 hardware, in which case the driver loads
-// cleanly yet produces no audible sound.
-static int detect_speaker_hardware(void) {
-    // Sample port 0x61 a few times: on real x86 chipsets and PC-emulating VMs
-    // it is always readable. A sustained 0xFF would indicate an unmapped bus.
-    unsigned char last_val = 0xFF;
+typedef struct {
+    unsigned char subclass;
+    const char* description;
+    const char* driver_path; /* NULL: recognised but no driver available */
+} sound_pci_rule_t;
+
+static const sound_pci_rule_t g_pci_rules[] = {
+    { PCI_SUBCLASS_HDA,   "Intel HD Audio controller", HDA_DRIVER_PATH },
+    { PCI_SUBCLASS_AUDIO, "AC'97 audio controller",    (const char*)0 },
+};
+#define PCI_RULE_COUNT (sizeof(g_pci_rules) / sizeof(g_pci_rules[0]))
+
+static void print_hex8(unsigned char value) {
+    static const char digits[] = "0123456789ABCDEF";
+    print_char(digits[(value >> 4) & 0xF]);
+    print_char(digits[value & 0xF]);
+}
+
+static void print_hex16(unsigned short value) {
+    print_hex8((unsigned char)(value >> 8));
+    print_hex8((unsigned char)value);
+}
+
+static int speaker_port_present(void) {
+    /* Port 0x61 is implemented by every PC chipset and emulator. A floating
+     * bus reads back as 0xFF. Whether a physical speaker is wired to it
+     * cannot be detected. */
     for (int i = 0; i < 4; i++) {
-        unsigned char val = inb(SPEAKER_PORT);
-        last_val = val;
-        if (val != 0xFF) return 1;
+        if (inb(SPEAKER_PORT) != 0xFF) return 1;
     }
-    print_color_string("[SOUND] Debug: port 0x61 read 0x", VGA_WHITE);
-    // print hex nibble
-    {
-        unsigned char hi = (last_val >> 4) & 0xF;
-        unsigned char lo = last_val & 0xF;
-        char c = (hi < 10) ? (char)('0' + hi) : (char)('A' + hi - 10);
-        print_char(c);
-        c = (lo < 10) ? (char)('0' + lo) : (char)('A' + lo - 10);
-        print_char(c);
-    }
-    print_char('\n');
     return 0;
 }
 
-static void speaker_enable(void) {
-    unsigned char prev = inb(SPEAKER_PORT);
-    outb(SPEAKER_PORT, (unsigned char)(prev | 0x03));  // bit 0: timer-2 gate, bit 1: speaker data
+static int driver_caps(const cyk_module_header_t* header) {
+    if (!header || header->type != MODULE_TYPE_SOUND) return SOUND_CAP_NONE;
+    const cyk_sound_driver_t* drv = (const cyk_sound_driver_t*)header;
+    return drv->get_caps ? drv->get_caps() : SOUND_CAP_NONE;
 }
 
-static void speaker_disable(void) {
-    outb(SPEAKER_PORT, (unsigned char)(inb(SPEAKER_PORT) & 0xFC));  // clear gate + speaker data
+/* Scans every PCI function for multimedia audio controllers and loads the
+ * driver for each kind found (once per kind). Returns the union of the
+ * capabilities of the drivers it loaded. */
+static int probe_pci_audio(void) {
+    int caps = SOUND_CAP_NONE;
+    int handled[PCI_RULE_COUNT];
+    for (unsigned int i = 0; i < PCI_RULE_COUNT; i++) handled[i] = 0;
+
+    for (unsigned int bus = 0; bus < 256u; bus++) {
+        for (unsigned char slot = 0; slot < 32u; slot++) {
+            unsigned char b = (unsigned char)bus;
+            unsigned short vendor0 = pci_read_config_word(b, slot, 0, PCI_VENDOR_ID);
+            if (vendor0 == 0xFFFFu || vendor0 == 0x0000u) continue;
+            unsigned char funcs =
+                (pci_read_config_byte(b, slot, 0, 0x0Eu) & 0x80u) ? 8u : 1u;
+            for (unsigned char func = 0; func < funcs; func++) {
+                unsigned short vendor = func == 0 ? vendor0 :
+                    pci_read_config_word(b, slot, func, PCI_VENDOR_ID);
+                if (vendor == 0xFFFFu || vendor == 0x0000u) continue;
+                if (pci_read_config_byte(b, slot, func, PCI_CLASS) != PCI_CLASS_MULTIMEDIA)
+                    continue;
+                unsigned char subclass = pci_read_config_byte(b, slot, func, PCI_SUBCLASS);
+                for (unsigned int r = 0; r < PCI_RULE_COUNT; r++) {
+                    if (g_pci_rules[r].subclass != subclass) continue;
+                    unsigned short device = pci_read_config_word(b, slot, func, PCI_DEVICE_ID);
+                    print_string("[SOUND] Found ");
+                    print_string(g_pci_rules[r].description);
+                    print_string(" ");
+                    print_hex16(vendor);
+                    print_char(':');
+                    print_hex16(device);
+                    print_string(" at PCI ");
+                    print_hex8(b);
+                    print_char(':');
+                    print_hex8(slot);
+                    print_char('.');
+                    print_char((char)('0' + func));
+                    print_char('\n');
+                    if (handled[r]) break;
+                    handled[r] = 1;
+                    if (!g_pci_rules[r].driver_path) {
+                        print_color_string("[SOUND]  -> No driver available for this controller yet.\n",
+                                           VGA_YELLOW);
+                        break;
+                    }
+                    caps |= driver_caps(modload_load_module(g_pci_rules[r].driver_path));
+                    break;
+                }
+            }
+        }
+    }
+    return caps;
 }
 
-static void sound_tone(unsigned int frequency, unsigned int milliseconds) {
-    if (frequency == 0 || milliseconds == 0) return;
+static int sound_detect_init(void) {
+    print_color_string("[SOUND] Detecting audio hardware...\n", VGA_WHITE);
 
-    // Clamp into the audible / representable range before computing the divisor.
-    if (frequency < MIN_FREQ_HZ)  frequency = MIN_FREQ_HZ;
-    if (frequency > MAX_FREQ_HZ)  frequency = MAX_FREQ_HZ;
+    int caps = probe_pci_audio();
 
-    unsigned int divisor = PIT_CLOCK / frequency;
-    if (divisor == 0)       divisor = 1;
-    if (divisor > 0xFFFF)   divisor = 0xFFFF;
-
-    // Program PIT channel 2: Mode 3 (square wave), 16-bit access, binary count
-    outb(PIT_COMMAND, 0xB6);
-    outb(PIT_CHANNEL2, (unsigned char)(divisor & 0xFF));
-    outb(PIT_CHANNEL2, (unsigned char)(divisor >> 8));
-
-    speaker_enable();
-    msecwait(milliseconds);
-    speaker_disable();
-}
-
-static void sound_chime(void) {
-    sound_tone(784, 180);   // G5
-    msecwait(60);
-    sound_tone(988, 240);   // B5
-}
-
-static int sound_init(void) {
-    // Always leave the speaker off at init time.
-    speaker_disable();
-
-    if (!detect_speaker_hardware()) {
-        print_color_string("[SOUND] Warning: Audio port 0x61 not responding.\n", VGA_RED);
-        return 0;
+    /* The PC speaker provides tones and beeps. Load it unless a PCI driver
+     * already provides them. */
+    if (!(caps & SOUND_CAP_TONE)) {
+        if (speaker_port_present()) {
+            cyk_module_header_t* pcspk = modload_load_module(PCSPK_DRIVER_PATH);
+            caps |= driver_caps(pcspk);
+            if (pcspk && (caps & SOUND_CAP_CHIME)) {
+                const cyk_sound_driver_t* drv = (const cyk_sound_driver_t*)pcspk;
+                if (drv->chime) drv->chime();
+            }
+        } else {
+            print_color_string("[SOUND] PC speaker port 0x61 not responding.\n", VGA_YELLOW);
+        }
     }
 
-    print_color_string("[SOUND] Audio driver initialized (PC speaker).\n", VGA_GREEN);
-    sound_chime();
+    if (caps == SOUND_CAP_NONE) {
+        print_color_string("[SOUND] No usable audio output; sound is disabled.\n", VGA_YELLOW);
+    }
+    /* Detection never fails the boot. */
     return 0;
 }
 
 __attribute__((section(".header"), used))
-const cyk_sound_driver_t cyk_sound_driver = {
-    .header = {
-        .magic = CYKOS_MODULE_MAGIC,
-        .name = "cysound",
-        .version = 0x00010000,
-        .type = MODULE_TYPE_SOUND,
-        .load_address = MODULE_LOAD_ADDRESS,
-        .init = sound_init,
-    },
-    .tone = sound_tone,
-    .chime = sound_chime,
+const cyk_module_header_t cyk_sound_detector = {
+    .magic = CYKOS_MODULE_MAGIC,
+    .name = "cysound",
+    .version = 0x00020000,
+    .type = MODULE_TYPE_UNKNOWN,
+    .load_address = MODULE_LOAD_ADDRESS,
+    .init = sound_detect_init,
 };

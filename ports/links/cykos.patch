@@ -1,0 +1,120 @@
+--- a/links-2.30/os_dep.h	2026-12-02 01:37:43.464765357 -0600
++++ b/links-2.30/os_dep.h	2026-12-02 01:37:43.519027445 -0600
+@@ -66,6 +66,17 @@
+ #endif
+ #define ASSOC_BLOCK
+ #define ASSOC_CONS_XWIN
++#ifdef __cykos__
++/* CykOS: DNS is resolved by a blocking kernel call and "threads" run
++ * synchronously (see start_thread in os_dep.c), as on DOS. */
++#define NO_ASYNC_LOOKUP
++#define NO_FORK_ON_EXIT
++#define DISABLE_SMB
++#undef SYSTEM_NAME
++#define SYSTEM_NAME "CykOS"
++#undef SHARED_CONFIG_DIR
++#define SHARED_CONFIG_DIR "/ETC/"
++#endif
+ 
+ #elif defined(OS2)
+ 
+--- a/links-2.30/os_dep.c	2026-12-02 01:37:43.469196324 -0600
++++ b/links-2.30/os_dep.c	2026-12-02 01:37:43.533455261 -0600
+@@ -2738,7 +2738,7 @@
+ 	return -1;
+ }
+ 
+-#elif defined(DOS)
++#elif defined(DOS) || defined(__cykos__)
+ 
+ int start_thread(void (*fn)(void *, int), void *ptr, int l, int counted)
+ {
+--- a/links-2.30/https.c	2026-12-02 01:37:43.464057480 -0600
++++ b/links-2.30/https.c	2026-12-02 01:37:43.515950694 -0600
+@@ -244,6 +244,16 @@
+ 	return size;
+ }
+ 
++#ifdef __cykos__
++/* See SSL_CTX_set_verify() in getSSL(). */
++static int cykos_accept_verify_result(int preverify_ok, X509_STORE_CTX *x509_ctx)
++{
++	(void)preverify_ok;
++	(void)x509_ctx;
++	return 1;
++}
++#endif
++
+ links_ssl *getSSL(void)
+ {
+ 	int idx;
+@@ -303,6 +313,13 @@
+ #define SSL_OP_NO_COMPRESSION	0
+ #endif
+ 		SSL_CTX_set_options(ctx, SSL_OP_ALL | SSL_OP_NO_COMPRESSION);
++#ifdef __cykos__
++		/* wolfSSL aborts the handshake on a bad certificate unless asked not
++		 * to, and with verification off it records no result at all. Verify,
++		 * accept every result, and let verify_ssl_certificate() warn the user
++		 * as it does with OpenSSL. */
++		SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, cykos_accept_verify_result);
++#endif
+ #ifdef SSL_MODE_ENABLE_PARTIAL_WRITE
+ 		SSL_CTX_set_mode(ctx, SSL_MODE_ENABLE_PARTIAL_WRITE);
+ #endif
+--- a/links-2.30/links.h	2026-12-02 01:37:43.466162463 -0600
++++ b/links-2.30/links.h	2026-12-02 01:37:43.529570773 -0600
+@@ -215,6 +215,11 @@
+ #define OPENSSL_NO_SHA512
+ #endif
+ 
++#if defined(__cykos__) && defined(G)
++/* wolfSSL's headers use G as a parameter name (ecc.h). */
++#undef G
++#define CYKOS_RESTORE_G
++#endif
+ #include <openssl/ssl.h>
+ #include <openssl/rand.h>
+ #ifdef HAVE_SSL_CERTIFICATES
+@@ -222,6 +227,10 @@
+ #endif
+ #include <openssl/err.h>
+ #include <openssl/crypto.h>
++#ifdef CYKOS_RESTORE_G
++#undef CYKOS_RESTORE_G
++#define G 1
++#endif
+ 
+ #ifdef HAVE_SSL_GET1_SESSION
+ #define SSL_SESSION_RESUME
+@@ -1832,7 +1841,7 @@
+ extern unsigned char term_seq_tw_mouse[];
+ extern unsigned char term_seq_xterm[];
+ 
+-#if defined(GRDRV_SVGALIB) || defined(GRDRV_FB) || defined(GRDRV_GRX)
++#if defined(GRDRV_SVGALIB) || defined(GRDRV_FB) || defined(GRDRV_GRX) || defined(GRDRV_CYKOS)
+ #define GRDRV_VIRTUAL_DEVICES
+ #endif
+ 
+--- a/links-2.30/drivers.c	2026-12-02 01:37:43.464801987 -0600
++++ b/links-2.30/drivers.c	2026-12-02 01:37:43.519321524 -0600
+@@ -37,6 +37,9 @@
+ #ifdef GRDRV_GRX
+ extern struct graphics_driver grx_driver;
+ #endif
++#ifdef GRDRV_CYKOS
++extern struct graphics_driver cykos_driver;
++#endif
+ #ifdef GRDRV_SDL
+ extern struct graphics_driver sdl_driver;
+ #endif
+@@ -48,6 +51,9 @@
+  */
+ 
+ static struct graphics_driver *graphics_drivers[] = {
++#ifdef GRDRV_CYKOS
++	&cykos_driver,
++#endif
+ #ifdef GRDRV_PMSHELL
+ 	&pmshell_driver,
+ #endif

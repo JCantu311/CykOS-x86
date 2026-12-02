@@ -1,0 +1,5 @@
+Zstandard 1.6.0 - zstd decompression library (Meta).
+Source: https://github.com/facebook/zstd tag v1.6.0 (archive sha256 289bb207935e5b4f241239f9832e665fa6b9636c3f87f479e125371e13842b8e).
+License: dual BSD (LICENSE) / GPL-2.0 (COPYING); used under the BSD license.
+Only lib/common, lib/decompress and the public headers are kept; unmodified.
+Built by make as bin/libzstd.a (C only: ZSTD_DISABLE_ASM, ZSTD_NO_INTRINSICS); used by Links.

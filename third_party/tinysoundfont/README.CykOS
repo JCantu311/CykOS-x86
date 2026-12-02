@@ -1,0 +1,10 @@
+TinySoundFont - SoundFont2 synthesizer library in a single C header
+Source: https://github.com/schellingb/TinySoundFont (tsf.h, main branch, 2026-12-01).
+Local change: cykos-short-samples.patch adds the TSF_SHORT_SAMPLES option (keep
+samples 16-bit, allocated with TSF_SAMPLE_MALLOC/TSF_SAMPLE_FREE) so large
+SoundFonts fit in memory. Everything else is upstream.
+License: MIT (see the header of tsf.h). Copyright (C) 2017-2025 Bernhard Schelling,
+based on SFZero, Copyright (C) 2012 Steve Folta.
+sha256: 70d55963c98f60ebb81518eaa1f25d46888d5180eb5f5289fd6b74ffc177d197  tsf.h (upstream, before the patch)
+
+Used by apps/doom/cykos_gm.c to play DOOM's music through a General MIDI SoundFont.

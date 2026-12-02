@@ -22,18 +22,20 @@ if [ -z "$DOOM_OBJECTS" ] || [[ "$DOOM_OBJECTS" != *doomgeneric_xlib.o* ]]; then
     echo "Could not find the upstream platform object in the DoomGeneric Makefile." >&2
     exit 1
 fi
-DOOM_OBJECTS="${DOOM_OBJECTS/doomgeneric_xlib.o/doomgeneric_cykos.o}"
+DOOM_OBJECTS="${DOOM_OBJECTS/doomgeneric_xlib.o/doomgeneric_cykos.o cykos_sound.o cykos_opl.o cykos_gm.o}"
 make -C "$DOOM_DIR" -f Makefile clean OBJDIR=build OUTPUT="$DOOM_OUTPUT" \
     SRC_DOOM="$DOOM_OBJECTS"
 
 DOOM_CFLAGS=(
     -m32 -ffreestanding -O2 -fno-builtin -fno-stack-protector -fno-pic -fno-pie
     -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
-    -DNORMALUNIX -D_DEFAULT_SOURCE -DCMAP256 -DCYKOS
+    -DNORMALUNIX -D_DEFAULT_SOURCE -DCMAP256 -DCYKOS -DFEATURE_SOUND
     -DDOOMGENERIC_RESX=320 -DDOOMGENERIC_RESY=200
-    -I../../../libc/include -I.
+    -I../../../libc/include -I../../../third_party/nuked-opl3 -I../../../third_party/tinysoundfont -I.
 )
 
+# DOOM is linked for the high user address space (toolchain/cykos-high.ld):
+# with music synthesis it no longer fits the 576 KB low application slot.
 # Keep the static ELF self-contained: resolving a function through kernel_syms
 # makes the linker emit a kernel text address that would fault at CPL3. The
 # platform code and CykOS libc provide the app-facing syscall implementation.
@@ -43,9 +45,9 @@ LIBS="../../../bin/libc.a -lgcc"
 echo "  -> Building and linking with DoomGeneric's stock Makefile"
 make -C "$DOOM_DIR" -f Makefile \
     CC="$CC" OBJDIR=build OUTPUT="$DOOM_OUTPUT" \
-    SRC_DOOM="$DOOM_OBJECTS" VPATH=../../../apps/doom \
+    SRC_DOOM="$DOOM_OBJECTS" VPATH=../../../apps/doom:../../../third_party/nuked-opl3 \
     CFLAGS="${DOOM_CFLAGS[*]}" \
-    LDFLAGS="-nostdlib -static -static-libgcc -no-pie -Wl,-m,elf_i386 -Wl,-T,../../../src/user/static_elf.ld -Wl,--gc-sections -Wl,--no-dynamic-linker -Wl,-u,main -Wl,-s" \
+    LDFLAGS="-nostdlib -static -static-libgcc -no-pie -Wl,-m,elf_i386 -Wl,-T,../../../toolchain/cykos-high.ld -Wl,--gc-sections -Wl,--no-dynamic-linker -Wl,-u,main -Wl,-s" \
     LIBS="$LIBS"
 
 APP_BYTES="$(wc -c < "$ROOT/bin/DOOM.BIN")"
@@ -56,4 +58,5 @@ fi
 
 mkdir -p "$ROOT/bin"
 cp "$ROOT/third_party/universal-doom/DOOM1.WAD" "$ROOT/bin/DOOM1.WAD"
+cp "$ROOT/third_party/soundfonts/GeneralUser-GS.sf2" "$ROOT/bin/GENERALUSER-GS.SF2"
 echo "  -> Created bin/DOOM.BIN (${APP_BYTES} bytes) and bundled shareware DOOM1.WAD"

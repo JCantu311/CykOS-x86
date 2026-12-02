@@ -92,6 +92,33 @@ char* strerror(int error_number) {
         case ENOSPC: return (char*)"No space left on device";
         case EROFS: return (char*)"Read-only file system";
         case ENOSYS: return (char*)"Function not implemented";
+        case ENOMEM: return (char*)"Out of memory";
+        case EAGAIN: return (char*)"Resource temporarily unavailable";
+        case EPIPE: return (char*)"Broken pipe";
+        case EFAULT: return (char*)"Bad address";
+        case EMFILE: return (char*)"Too many open files";
+        case ENOTSOCK: return (char*)"Socket operation on non-socket";
+        case EDESTADDRREQ: return (char*)"Destination address required";
+        case EMSGSIZE: return (char*)"Message too long";
+        case EPROTOTYPE: return (char*)"Protocol wrong type for socket";
+        case ENOPROTOOPT: return (char*)"Protocol not available";
+        case EPROTONOSUPPORT: return (char*)"Protocol not supported";
+        case EOPNOTSUPP: return (char*)"Operation not supported";
+        case EAFNOSUPPORT: return (char*)"Address family not supported by protocol";
+        case EADDRINUSE: return (char*)"Address already in use";
+        case EADDRNOTAVAIL: return (char*)"Cannot assign requested address";
+        case ENETDOWN: return (char*)"Network is down";
+        case ENETUNREACH: return (char*)"Network is unreachable";
+        case ECONNABORTED: return (char*)"Software caused connection abort";
+        case ECONNRESET: return (char*)"Connection reset by peer";
+        case ENOBUFS: return (char*)"No buffer space available";
+        case EISCONN: return (char*)"Transport endpoint is already connected";
+        case ENOTCONN: return (char*)"Transport endpoint is not connected";
+        case ETIMEDOUT: return (char*)"Connection timed out";
+        case ECONNREFUSED: return (char*)"Connection refused";
+        case EHOSTUNREACH: return (char*)"No route to host";
+        case EALREADY: return (char*)"Operation already in progress";
+        case EINPROGRESS: return (char*)"Operation now in progress";
         default: return (char*)"Unknown error";
     }
 }

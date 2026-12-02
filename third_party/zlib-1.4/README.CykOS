@@ -1,0 +1,4 @@
+zlib 1.4 - DEFLATE/gzip compression library (Jean-loup Gailly, Mark Adler).
+Source: https://github.com/madler/zlib tag v1.4 (archive sha256 4331355048e286908260fdbeaa0b8cf75ceaf2907c75855a093a6487c7032aaa).
+License: zlib license (see LICENSE). Library sources only; unmodified.
+Built by make as bin/libz.a; used by Links (gzip/deflate content) and libpng.
