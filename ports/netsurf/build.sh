@@ -72,6 +72,7 @@ write_pc zlib 1.4 "-I${T}/zlib-1.4" "${B}/libz.a"
 write_pc libpng 1.6.59 "-I${ROOT}/ports/libpng -I${T}/libpng-1.6.59" "${B}/libpng.a ${B}/libz.a"
 write_pc libjpeg 3.2.1 "-I${ROOT}/ports/libjpeg-turbo -I${T}/libjpeg-turbo-3.2.1/src" "${B}/libjpeg.a"
 write_pc libwebp 1.6.0 "-I${T}/libwebp-1.6.0/src" "${B}/libwebp.a"
+write_pc freetype2 2.15.0 "-I${T}/freetype-2.15.0/include" "${B}/libfreetype.a"
 write_pc expat 2.11.0 "-I${T}/expat-2.11.0/lib" "${B}/libexpat.a"
 write_pc libcurl 8.23.0 "-DCURL_STATICLIB -I${T}/curl-8.23.0/include" \
     "${B}/libcurl.a ${B}/libwolfssl.a ${B}/libz.a ${B}/libbrotlidec.a ${B}/libzstd.a"
@@ -99,7 +100,12 @@ update_file() {
     cmp -s "$1" "$2" || cp "$1" "$2"
 }
 update_file "${PORT}/surface_cykos.c" "${WORK}/src/libnsfb/src/surface/cykos.c"
-update_file "${PORT}/Makefile.config" "${WORK}/src/netsurf/Makefile.config"
+# NetSurf's makefiles do not track changed compiler flags: a changed
+# configuration rebuilds the browser (not the libraries) from scratch.
+if ! cmp -s "${PORT}/Makefile.config" "${WORK}/src/netsurf/Makefile.config"; then
+    rm -rf "${WORK}/src/netsurf/build"
+    cp "${PORT}/Makefile.config" "${WORK}/src/netsurf/Makefile.config"
+fi
 
 # ---- build ----------------------------------------------------------------
 # The top-level makefile installs each library into inst-framebuffer and then

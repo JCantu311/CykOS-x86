@@ -573,6 +573,14 @@ if __name__ == "__main__":
                 ensure_parent_dirs(dest)
                 with open(os.path.join(font_dir, fname), "rb") as ff:
                     sample_files[dest] = ff.read()
+    # DejaVu TrueType fonts, used by NetSurf through FreeType.
+    dejavu_dir = "third_party/dejavu-fonts-2.37"
+    if os.path.isdir(dejavu_dir):
+        for fname in sorted(os.listdir(dejavu_dir)):
+            dest = f"usr/share/fonts/dejavu/{fname}" if fname != "LICENSE" else "usr/share/fonts/dejavu/LICENSE.DEJAVU"
+            ensure_parent_dirs(dest)
+            with open(os.path.join(dejavu_dir, fname), "rb") as ff:
+                sample_files[dest] = ff.read()
     if os.path.isdir("tests/gfx"):
         for fname in sorted(os.listdir("tests/gfx")):
             if not fname.endswith(".py"):

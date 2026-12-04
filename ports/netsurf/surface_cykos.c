@@ -1,23 +1,35 @@
 /*
- * libnsfb surface for CykOS: NetSurf in a window of the CykOS window server
- * (cykws), through libcykwin.
+ * libnsfb surface for CykOS. NetSurf runs either
+ *
+ *  - in a window of the CykOS window server (cykws), through libcykwin,
+ *    when the desktop is running; or
+ *  - full screen, when it is not: the surface switches the display to a
+ *    graphics mode (libcykgfx gfx_screen_open) and reads the keyboard and
+ *    mouse from /dev/input. Ctrl+Q quits (there is no close button), and
+ *    Ctrl+Alt+Backspace ends the input grab, which quits too.
  *
  * NetSurf draws into a 32-bit XRGB back buffer (the format libcykgfx uses,
  * so no conversion is needed). update() collects the changed area, and the
  * next input() call - the frontend redraws after each event and then asks
- * for the next one - copies it into the window and presents it. The window
- * server draws the pointer; the frontend names the shape it wants through
- * the surface parameter "pointer=NAME".
+ * for the next one - copies it to the window or the screen. In a window the
+ * server draws the pointer, and the frontend names the shape it wants
+ * through the surface parameter "pointer=NAME"; full screen, the surface
+ * draws the frontend's pointer image over the screen copy itself.
  *
  * Part of the CykOS port of NetSurf (ports/netsurf); MIT licence, like
  * libnsfb.
  */
 
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
+#include <cykos/input.h>
 #include <cykwin.h>
 
 #include "libnsfb.h"
@@ -28,14 +40,23 @@
 #include "nsfb.h"
 #include "surface.h"
 #include "plot.h"
+#include "cursor.h"
 
 #define QUEUE_SIZE 16
 
 typedef struct {
+    /* In a window: */
     cykwin_conn_t *conn;
     cykwin_window_t *win;
-    nsfb_bbox_t dirty;          /* empty when x0 >= x1 */
     int cursor;                 /* CYKWIN_CURSOR_* in use */
+    /* Full screen: */
+    gfx_surface_t *screen;
+    int input_fd;
+    unsigned int modifiers;     /* CYK_MOD_* after the last event */
+    bool pointer_shown;         /* a pointer image is drawn on the screen */
+    nsfb_bbox_t pointer;        /* where it is (hotspot applied) */
+
+    nsfb_bbox_t dirty;          /* empty when x0 >= x1 */
     nsfb_event_t queue[QUEUE_SIZE];
     int queue_head, queue_len;
 } cykos_priv_t;
@@ -136,6 +157,173 @@ static void add_dirty(cykos_priv_t *p, const nsfb_bbox_t *box)
     }
 }
 
+/* ---- full screen --------------------------------------------------------- */
+
+static int alloc_buffer(nsfb_t *nsfb);
+
+/* The area of the frontend's pointer image, hotspot applied; empty without
+ * one. */
+static nsfb_bbox_t pointer_area(nsfb_t *nsfb)
+{
+    struct nsfb_cursor_s *c = nsfb->cursor;
+    nsfb_bbox_t box = { 0, 0, 0, 0 };
+
+    if (c == NULL || c->pixel == NULL) return box;
+    box.x0 = c->loc.x0 - c->hotspot_x;
+    box.y0 = c->loc.y0 - c->hotspot_y;
+    box.x1 = box.x0 + c->bmp_width;
+    box.y1 = box.y0 + c->bmp_height;
+    return box;
+}
+
+/* Copies the changed area of the back buffer to the screen, then draws the
+ * pointer image over the part of it inside that area. */
+static void present_screen(nsfb_t *nsfb)
+{
+    cykos_priv_t *p = nsfb->surface_priv;
+    gfx_surface_t *s = p->screen;
+    nsfb_bbox_t box = p->dirty;
+
+    if (box.x0 >= box.x1) return;
+    p->dirty.x0 = p->dirty.x1 = 0;
+    if (box.x0 < 0) box.x0 = 0;
+    if (box.y0 < 0) box.y0 = 0;
+    if (box.x1 > s->width) box.x1 = s->width;
+    if (box.y1 > s->height) box.y1 = s->height;
+    if (box.x0 >= box.x1 || box.y0 >= box.y1) return;
+
+    size_t bytes = (size_t)(box.x1 - box.x0) * 4;
+    for (int y = box.y0; y < box.y1; y++) {
+        memcpy(s->pixels + (size_t)y * s->stride + box.x0,
+               nsfb->ptr + (size_t)y * nsfb->linelen + (size_t)box.x0 * 4, bytes);
+    }
+
+    struct nsfb_cursor_s *c = nsfb->cursor;
+    nsfb_bbox_t pb = pointer_area(nsfb);
+    int x0 = pb.x0 > box.x0 ? pb.x0 : box.x0, x1 = pb.x1 < box.x1 ? pb.x1 : box.x1;
+    int y0 = pb.y0 > box.y0 ? pb.y0 : box.y0, y1 = pb.y1 < box.y1 ? pb.y1 : box.y1;
+    for (int y = y0; y < y1; y++) {
+        const nsfb_colour_t *src = c->pixel + (size_t)(y - pb.y0) * c->bmp_stride - pb.x0;
+        uint32_t *dst = s->pixels + (size_t)y * s->stride;
+        for (int x = x0; x < x1; x++) {
+            /* nsfb colours are 0xAABBGGRR; the screen is 0xXXRRGGBB. */
+            uint32_t c32 = src[x], a = c32 >> 24;
+            if (a == 0) continue;
+            uint32_t r = c32 & 0xff, g = (c32 >> 8) & 0xff, b = (c32 >> 16) & 0xff;
+            if (a < 255) {
+                uint32_t d = dst[x];
+                r = (r * a + ((d >> 16) & 0xff) * (255 - a)) / 255;
+                g = (g * a + ((d >> 8) & 0xff) * (255 - a)) / 255;
+                b = (b * a + (d & 0xff) * (255 - a)) / 255;
+            }
+            dst[x] = 0xff000000u | (r << 16) | (g << 8) | b;
+        }
+    }
+}
+
+static int screen_initialise(nsfb_t *nsfb, cykos_priv_t *p)
+{
+    p->input_fd = open(CYK_INPUT_DEVICE, O_RDONLY | O_NONBLOCK);
+    if (p->input_fd < 0) {
+        fprintf(stderr, "netsurf: cannot open %s: %s\n", CYK_INPUT_DEVICE, strerror(errno));
+        return -1;
+    }
+    p->screen = gfx_screen_open(0);
+    if (p->screen == NULL) {
+        fprintf(stderr, "netsurf: cannot open the screen: %s\n", strerror(errno));
+        close(p->input_fd);
+        return -1;
+    }
+    nsfb->width = p->screen->width;
+    nsfb->height = p->screen->height;
+    if (alloc_buffer(nsfb) != 0) {
+        gfx_screen_close(p->screen);
+        close(p->input_fd);
+        return -1;
+    }
+    return 0;
+}
+
+/* Reads the next /dev/input event within TIMEOUT ms (< 0: no limit).
+ * 1: got one; 0: none; -1: the input was taken away. */
+static int screen_next_event(cykos_priv_t *p, cyk_input_event_t *ev, int timeout)
+{
+    for (;;) {
+        ssize_t got = read(p->input_fd, ev, sizeof(*ev));
+        if (got == (ssize_t)sizeof(*ev)) return 1;
+        if (got < 0 && errno != EAGAIN && errno != EINTR) return -1;
+        if (timeout == 0) return 0;
+        struct pollfd pfd = { .fd = p->input_fd, .events = POLLIN, .revents = 0 };
+        int r = poll(&pfd, 1, timeout);
+        if (r == 0) return 0;
+        if (r < 0 && errno != EINTR) return -1;
+        if (r > 0 && (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) return -1;
+    }
+}
+
+static bool screen_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
+{
+    cykos_priv_t *p = nsfb->surface_priv;
+    cyk_input_event_t ev;
+
+    present_screen(nsfb);
+    for (;;) {
+        if (p->queue_len > 0) {
+            *event = p->queue[p->queue_head];
+            p->queue_head = (p->queue_head + 1) % QUEUE_SIZE;
+            p->queue_len--;
+            return true;
+        }
+
+        int r = screen_next_event(p, &ev, timeout);
+        if (r == 0) return false;
+        if (r < 0) {
+            event->type = NSFB_EVENT_CONTROL;
+            event->value.controlcode = NSFB_CONTROL_QUIT;
+            return true;
+        }
+        p->modifiers = ev.modifiers;
+
+        switch (ev.type) {
+        case CYK_EV_KEY:
+            if (ev.code == CYK_KEY_Q && ev.value == 1 && (ev.modifiers & CYK_MOD_CTRL)) {
+                event->type = NSFB_EVENT_CONTROL;
+                event->value.controlcode = NSFB_CONTROL_QUIT;
+                return true;
+            }
+            if (ev.code <= CYK_KEY_MAX && keymap[ev.code] != 0)
+                queue_event(p, ev.value == 0 ? NSFB_EVENT_KEY_UP : NSFB_EVENT_KEY_DOWN, keymap[ev.code]);
+            break;
+
+        case CYK_EV_MOTION:
+        case CYK_EV_BUTTON:
+        case CYK_EV_WHEEL:
+            event->type = NSFB_EVENT_MOVE_ABSOLUTE;
+            event->value.vector.x = ev.x;
+            event->value.vector.y = ev.y;
+            event->value.vector.z = 0;
+            if (ev.type == CYK_EV_BUTTON && ev.value != 2) {
+                int key = ev.code == CYK_BTN_LEFT ? NSFB_KEY_MOUSE_1
+                        : ev.code == CYK_BTN_MIDDLE ? NSFB_KEY_MOUSE_2
+                        : ev.code == CYK_BTN_RIGHT ? NSFB_KEY_MOUSE_3 : 0;
+                if (key) queue_event(p, ev.value ? NSFB_EVENT_KEY_DOWN : NSFB_EVENT_KEY_UP, key);
+            } else if (ev.type == CYK_EV_WHEEL) {
+                int key = ev.value < 0 ? NSFB_KEY_MOUSE_4 : NSFB_KEY_MOUSE_5;
+                int steps = ev.value < 0 ? -ev.value : ev.value;
+                for (int i = 0; i < steps && i < QUEUE_SIZE / 2 - 1; i++) {
+                    queue_event(p, NSFB_EVENT_KEY_DOWN, key);
+                    queue_event(p, NSFB_EVENT_KEY_UP, key);
+                }
+            }
+            return true;
+
+        default:
+            break;
+        }
+        if (p->queue_len == 0 && timeout != 0) timeout = 0;
+    }
+}
+
 static int cykos_defaults(nsfb_t *nsfb)
 {
     nsfb->width = 800;
@@ -170,11 +358,21 @@ static int cykos_initialise(nsfb_t *nsfb)
     p = calloc(1, sizeof(*p));
     if (p == NULL) return -1;
 
+    p->input_fd = -1;
     p->conn = cykwin_connect("netsurf");
     if (p->conn == NULL) {
-        fprintf(stderr, "netsurf: cannot reach the window server; start the desktop with startde\n");
-        free(p);
-        return -1;
+        /* No desktop: full screen. */
+        if (screen_initialise(nsfb, p) != 0) {
+            free(p);
+            return -1;
+        }
+        nsfb->surface_priv = p;
+        p->dirty.x0 = 0;
+        p->dirty.y0 = 0;
+        p->dirty.x1 = nsfb->width;
+        p->dirty.y1 = nsfb->height;
+        present_screen(nsfb);
+        return 0;
     }
     /* Keep the window on the screen. */
     int sw = cykwin_screen_width(p->conn), sh = cykwin_screen_height(p->conn);
@@ -215,6 +413,11 @@ static int cykos_set_geometry(nsfb_t *nsfb, int width, int height, enum nsfb_for
     select_plotters(nsfb);
 
     if (p == NULL) return 0;   /* before initialise: only the size is recorded */
+    if (p->screen != NULL) {   /* full screen: the size is the screen's */
+        nsfb->width = old_w;
+        nsfb->height = old_h;
+        return 0;
+    }
     if (nsfb->width == old_w && nsfb->height == old_h) return 0;
     if (alloc_buffer(nsfb) != 0 || cykwin_window_resize(p->win, nsfb->width, nsfb->height) != 0) {
         nsfb->width = old_w;
@@ -235,6 +438,8 @@ static int cykos_finalise(nsfb_t *nsfb)
     if (p != NULL) {
         if (p->win) cykwin_window_destroy(p->win);
         if (p->conn) cykwin_disconnect(p->conn);
+        if (p->screen) gfx_screen_close(p->screen);
+        if (p->input_fd >= 0) close(p->input_fd);
         free(p);
         nsfb->surface_priv = NULL;
     }
@@ -249,6 +454,7 @@ static bool cykos_input(nsfb_t *nsfb, nsfb_event_t *event, int timeout)
     cykwin_event_t ev;
 
     if (p == NULL) return false;
+    if (p->screen != NULL) return screen_input(nsfb, event, timeout);
     present(nsfb);
 
     for (;;) {
@@ -345,11 +551,18 @@ static int cykos_update(nsfb_t *nsfb, nsfb_bbox_t *box)
     return 0;
 }
 
-/* The pointer is drawn by the window server. */
+/* In a window the server draws the pointer. Full screen, the old and new
+ * pointer areas are redrawn at the next present. */
 static int cykos_cursor(nsfb_t *nsfb, struct nsfb_cursor_s *cursor)
 {
-    (void)nsfb;
+    cykos_priv_t *p = nsfb->surface_priv;
+
     (void)cursor;
+    if (p == NULL || p->screen == NULL) return true;
+    if (p->pointer_shown) add_dirty(p, &p->pointer);
+    p->pointer = pointer_area(nsfb);
+    p->pointer_shown = p->pointer.x0 < p->pointer.x1;
+    if (p->pointer_shown) add_dirty(p, &p->pointer);
     return true;
 }
 
@@ -359,7 +572,7 @@ static int cykos_parameters(nsfb_t *nsfb, const char *parameters)
     cykos_priv_t *p = nsfb->surface_priv;
     int cursor = CYKWIN_CURSOR_ARROW;
 
-    if (p == NULL || strncmp(parameters, "pointer=", 8) != 0) return 0;
+    if (p == NULL || p->win == NULL || strncmp(parameters, "pointer=", 8) != 0) return 0;
     if (strcmp(parameters + 8, "hand") == 0) cursor = CYKWIN_CURSOR_HAND;
     else if (strcmp(parameters + 8, "text") == 0) cursor = CYKWIN_CURSOR_TEXT;
     if (cursor != p->cursor) {

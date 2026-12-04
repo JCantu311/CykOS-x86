@@ -480,6 +480,15 @@ EXPAT_DIR := third_party/expat-2.11.0/lib
 EXPAT_SRCS := $(addprefix $(EXPAT_DIR)/,xmlparse.c xmltok.c xmlrole.c xcs.c random_getentropy.c random_getrandom.c)
 $(eval $(call PORT_LIB_RULE,expat,$(EXPAT_DIR),$(EXPAT_SRCS),-DHAVE_EXPAT_CONFIG_H -Iports/expat -I$(EXPAT_DIR)))
 
+# FreeType font engine (third_party/freetype-2.15.0): TrueType/OpenType
+# fonts for NetSurf. ports/freetype/ftmodule.h lists the modules built.
+FT_DIR := third_party/freetype-2.15.0/src
+FT_SRCS := $(addprefix $(FT_DIR)/,base/ftsystem.c base/ftinit.c base/ftdebug.c base/ftbase.c \
+	base/ftbbox.c base/ftglyph.c base/ftbitmap.c base/ftmm.c base/ftsynth.c \
+	autofit/autofit.c truetype/truetype.c cff/cff.c psaux/psaux.c psnames/psnames.c \
+	pshinter/pshinter.c sfnt/sfnt.c smooth/smooth.c cache/ftcache.c gzip/ftgzip.c)
+$(eval $(call PORT_LIB_RULE,freetype,$(FT_DIR),$(FT_SRCS),-DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' -Iports/freetype -Ithird_party/freetype-2.15.0/include))
+
 IMAGE_LIBS := bin/libpng.a bin/libjpeg.a bin/libwebp.a
 IMAGE_INCLUDES := -Iports/libpng -I$(PNG_DIR) -Iports/libjpeg-turbo -I$(JPEG_DIR) -I$(WEBP_DIR)
 
@@ -732,7 +741,7 @@ bin/MAKE.BIN: $(MAKE_OBJS) bin/libc.a toolchain/cykos-high.ld
 # ports/netsurf/build.sh, which also collects its resources in
 # bin/netsurf/res (installed as /usr/share/netsurf).
 NETSURF_PORT_FILES := $(wildcard ports/netsurf/*)
-NETSURF_LIBS := bin/libcurl.a bin/libwolfssl.a bin/libpng.a bin/libjpeg.a bin/libwebp.a bin/libexpat.a \
+NETSURF_LIBS := bin/libcurl.a bin/libwolfssl.a bin/libpng.a bin/libjpeg.a bin/libwebp.a bin/libexpat.a bin/libfreetype.a \
 	bin/libz.a bin/libbrotlidec.a bin/libzstd.a bin/libcykwin.a bin/libcykgfx.a bin/libc.a bin/libc_objs/crt0.o
 
 bin/NETSURF.BIN: $(NETSURF_PORT_FILES) $(NETSURF_LIBS) toolchain/cykos-high.ld toolchain/i686-cykos-gcc | bin/.dirs-ready
