@@ -45,6 +45,10 @@ SECTIONS
     _kernel_size = _kernel_end - _kernel_start;
     _kernel_sectors = (_kernel_size + 511) / 512;
 
+    /* BSS is not stored in the file. It lives in 0x100000-0x180000, which a
+     * BIOS boot leaves unused (the UEFI kernel is placed there instead; the
+     * app arena starts at 0x180000). boot.s enables A20 before zeroing it. */
+    . = 0x100000;
     .bss (NOLOAD) : {
         . = ALIGN(4);
         __bss_start = .;
@@ -55,7 +59,7 @@ SECTIONS
     }
 
     ASSERT(_kernel_end <= 0x90000, "Kernel image overlaps the driver arena")
-    ASSERT(__bss_end <= 0x90000, "Kernel and BSS overlap the driver arena")
+    ASSERT(__bss_end <= 0x180000, "Kernel BSS overlaps the app arena at 0x180000")
     ASSERT(init_32bit_protected == _kernel_start,
         "Kernel file must begin with the protected-mode entry")
 

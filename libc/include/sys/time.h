@@ -1,11 +1,12 @@
 #ifndef _SYS_TIME_H
 #define _SYS_TIME_H
 
+#include <sys/types.h>
 #include <time.h>
 
 struct timeval {
     time_t tv_sec;
-    long tv_usec;
+    suseconds_t tv_usec;
 };
 
 struct timezone {
@@ -14,5 +15,8 @@ struct timezone {
 };
 
 int gettimeofday(struct timeval* tv, struct timezone* tz);
+
+/* POSIX: <sys/time.h> also provides fd_set and select(). */
+#include <sys/select.h>
 
 #endif /* _SYS_TIME_H */

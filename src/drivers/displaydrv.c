@@ -321,7 +321,12 @@ static unsigned char blend_channel(unsigned char source, unsigned char destinati
 
 // ---------------------------------------------------------------------------
 // High-resolution 32-bit modes through the Bochs VBE "DISPI" interface
-// (QEMU -vga std / bochs-display, VirtualBox VBoxVGA and VBoxSVGA).
+// (QEMU -vga std / bochs-display, VirtualBox VBoxVGA and VBoxSVGA), or, on
+// UEFI machines without one, in the framebuffer the firmware (GOP) set up:
+// its resolution cannot change, so smaller modes are shown centred in it.
+// Mode 9 is the display's own size: the firmware framebuffer's, or with
+// DISPI the size the firmware chose (1024x768 when it chose none).
+// The framebuffer is mapped write-combining where the CPU has a PAT.
 // ---------------------------------------------------------------------------
 
 #define DISPI_INDEX_PORT   0x01CE
@@ -332,12 +337,16 @@ static unsigned char blend_channel(unsigned char source, unsigned char destinati
 #define DISPI_BPP          3
 #define DISPI_ENABLE       4
 #define DISPI_VIRT_WIDTH   6
+#define DISPI_VIRT_HEIGHT  7
+#define DISPI_X_OFFSET     8
+#define DISPI_Y_OFFSET     9
 #define DISPI_VIDEO_MEMORY_64K 0x0A
 #define DISPI_ENABLED      0x01
 #define DISPI_LFB_ENABLED  0x40
 
 #define HIRES_FIRST_MODE 4
-#define HIRES_LAST_MODE  8
+#define HIRES_LAST_MODE  9
+#define NATIVE_MODE      9
 static const unsigned short g_hires_sizes[][2] = {
     { 640, 480 }, { 800, 600 }, { 1024, 768 }, { 1280, 720 }, { 1280, 1024 }
 };
@@ -348,6 +357,13 @@ static unsigned int g_lfb_mapped;            /* bytes mapped so far */
 static unsigned int g_vram_bytes;
 static volatile unsigned char* g_lfb;
 static unsigned int g_hr_width, g_hr_height, g_hr_pitch;
+/* The firmware framebuffer, when there is no DISPI adapter. */
+static int g_fw_fb;
+static unsigned int g_fw_width, g_fw_height, g_fw_pitch;
+/* Linear mode the firmware left enabled (UEFI GOP on a Bochs adapter). Mode 0
+ * returns to it, because the kernel console then draws into that framebuffer. */
+static int g_boot_dispi_enabled;
+static unsigned short g_boot_dispi[6];   /* xres, yres, bpp, virt width, x/y offset */
 
 static inline void dispi_write(unsigned short index, unsigned short value) {
     __asm__ volatile("outw %0, %1" :: "a"(index), "Nd"((unsigned short)DISPI_INDEX_PORT));
@@ -363,6 +379,24 @@ static inline unsigned short dispi_read(unsigned short index) {
 
 static int is_hires(int mode) {
     return mode >= HIRES_FIRST_MODE && mode <= HIRES_LAST_MODE;
+}
+
+/* The size of a high-resolution mode on this display. */
+static int mode_size(int mode, unsigned int* width, unsigned int* height) {
+    if (mode != NATIVE_MODE) {
+        *width = g_hires_sizes[mode - HIRES_FIRST_MODE][0];
+        *height = g_hires_sizes[mode - HIRES_FIRST_MODE][1];
+    } else if (g_fw_fb) {
+        *width = g_fw_width;
+        *height = g_fw_height;
+    } else if (g_boot_dispi_enabled && g_boot_dispi[0] >= 640 && g_boot_dispi[1] >= 480) {
+        *width = g_boot_dispi[0];
+        *height = g_boot_dispi[1];
+    } else {
+        *width = 1024;
+        *height = 768;
+    }
+    return 0;
 }
 
 /* Finds the adapter's linear framebuffer (BAR0 of the PCI display device). */
@@ -385,16 +419,55 @@ static void dispi_detect(void) {
     g_vram_bytes = id >= 0xB0C5 ? (unsigned int)dispi_read(DISPI_VIDEO_MEMORY_64K) * 65536u : 0;
     if (g_vram_bytes == 0) g_vram_bytes = 8u * 1024u * 1024u;   /* older interface: assume 8 MiB */
     g_dispi_available = 1;
+    (void)paging_set_write_combining(g_lfb_physical, g_vram_bytes);
+    if (dispi_read(DISPI_ENABLE) & DISPI_ENABLED) {
+        g_boot_dispi[0] = dispi_read(DISPI_XRES);
+        g_boot_dispi[1] = dispi_read(DISPI_YRES);
+        g_boot_dispi[2] = dispi_read(DISPI_BPP);
+        g_boot_dispi[3] = dispi_read(DISPI_VIRT_WIDTH);
+        g_boot_dispi[4] = dispi_read(DISPI_X_OFFSET);
+        g_boot_dispi[5] = dispi_read(DISPI_Y_OFFSET);
+        g_boot_dispi_enabled = 1;
+    }
+}
+
+/* Re-enters the firmware's linear mode; the caller clears the screen. */
+static void dispi_restore_boot_mode(void) {
+    dispi_write(DISPI_ENABLE, 0);
+    dispi_write(DISPI_XRES, g_boot_dispi[0]);
+    dispi_write(DISPI_YRES, g_boot_dispi[1]);
+    dispi_write(DISPI_BPP, g_boot_dispi[2]);
+    dispi_write(DISPI_ENABLE, DISPI_ENABLED | DISPI_LFB_ENABLED);
+    dispi_write(DISPI_VIRT_WIDTH, g_boot_dispi[3]);
+    dispi_write(DISPI_X_OFFSET, g_boot_dispi[4]);
+    dispi_write(DISPI_Y_OFFSET, g_boot_dispi[5]);
 }
 
 static void dispi_disable(void) {
     if (g_dispi_available) dispi_write(DISPI_ENABLE, 0);
 }
 
+/* A mode in the firmware framebuffer: the screen is cleared and the mode's
+ * picture placed in the middle of it. */
+static int firmware_set_mode(int mode) {
+    unsigned int width, height;
+    if (mode_size(mode, &width, &height) != 0 || width > g_fw_width || height > g_fw_height) return -1;
+    for (unsigned int y = 0; y < g_fw_height; y++)
+        memset((void*)(g_lfb_physical + y * g_fw_pitch), 0, g_fw_width * 4u);
+    unsigned int left = (g_fw_width - width) / 2u, top = (g_fw_height - height) / 2u;
+    g_lfb = (volatile unsigned char*)(g_lfb_physical + top * g_fw_pitch + left * 4u);
+    g_hr_width = width;
+    g_hr_height = height;
+    g_hr_pitch = g_fw_pitch;
+    g_current_mode = mode;
+    return 0;
+}
+
 static int hires_set_mode(int mode) {
+    if (g_fw_fb) return firmware_set_mode(mode);
     if (!g_dispi_available) return -1;
-    unsigned int width = g_hires_sizes[mode - HIRES_FIRST_MODE][0];
-    unsigned int height = g_hires_sizes[mode - HIRES_FIRST_MODE][1];
+    unsigned int width, height;
+    if (mode_size(mode, &width, &height) != 0) return -1;
     unsigned int bytes = width * height * 4u;
     if (bytes > g_vram_bytes) return -1;
     if (bytes > g_lfb_mapped) {
@@ -637,7 +710,15 @@ static void gfx_clear(unsigned char color) {
 
 static int gfx_set_mode(int mode) {
     if (is_hires(mode)) return hires_set_mode(mode);
-    if (is_hires(g_current_mode)) dispi_disable();   /* back to VGA register control */
+    if (g_fw_fb) {
+        /* Only the firmware's mode exists: VGA register programming could
+         * switch a legacy-capable adapter away from it. */
+        if (mode != 0) return -1;
+        g_current_mode = 0;
+        clear_screen();
+        return 0;
+    }
+    if (is_hires(g_current_mode) && !(mode == 0 && g_boot_dispi_enabled)) dispi_disable();   /* back to VGA register control */
     if (mode == 1 || mode == 3) {
         // Standard VGA mode 12h: 640x480, 16 colors, four planar bitplanes.
         write_vga_registers(g_mode12_regs);
@@ -652,6 +733,12 @@ static int gfx_set_mode(int mode) {
         g_current_mode = 2;
         set_rgb332_palette();
         gfx_clear(0);
+        return 0;
+    }
+    if (mode == 0 && g_boot_dispi_enabled) {
+        if (is_hires(g_current_mode)) dispi_restore_boot_mode();
+        g_current_mode = 0;
+        clear_screen();
         return 0;
     }
     if (mode == 0) {
@@ -713,6 +800,16 @@ static unsigned char* gfx_get_framebuffer(void) {
     return g_current_mode == 2 ? (unsigned char*)VGA_GFX_ADDR : (unsigned char*)0;
 }
 
+/* Physical address and size of the video memory behind a 32-bit linear mode,
+ * for mapping into a display server. Fails in text and VGA modes. */
+static int gfx_get_linear_framebuffer(unsigned int* physical, unsigned int* size) {
+    if (!is_hires(g_current_mode) || !g_lfb_physical) return -1;
+    unsigned int base = g_lfb_physical & ~0xFFFu;
+    if (physical) *physical = base;
+    if (size) *size = (g_vram_bytes + (g_lfb_physical - base) + 0xFFFu) & ~0xFFFu;
+    return 0;
+}
+
 static int gfx_get_info(cyk_display_info_t* info) {
     if (!info) return -1;
     if (is_hires(g_current_mode)) {
@@ -748,10 +845,28 @@ static int gfx_get_info(cyk_display_info_t* info) {
 }
 
 static int gfx_init(void) {
-    capture_text_mode();
-    capture_text_font();
+    unsigned int fw_address, fw_pitch, fw_width, fw_height;
     dispi_detect();
-    if (g_dispi_available) {
+    if (!g_dispi_available &&
+        console_firmware_framebuffer(&fw_address, &fw_pitch, &fw_width, &fw_height) == 0 &&
+        fw_width >= 640 && fw_height >= 480) {
+        /* UEFI without a Bochs adapter: keep the firmware's mode. */
+        g_fw_fb = 1;
+        g_fw_width = fw_width;
+        g_fw_height = fw_height;
+        g_fw_pitch = fw_pitch;
+        g_lfb_physical = fw_address;
+        g_vram_bytes = fw_pitch * fw_height;
+        (void)paging_set_write_combining(fw_address, g_vram_bytes);
+        if (paging_map_mmio_range(fw_address, g_vram_bytes) != 0) g_fw_fb = 0, g_lfb_physical = 0;
+    }
+    if (!g_fw_fb) {
+        capture_text_mode();
+        capture_text_font();
+    }
+    if (g_fw_fb) {
+        print_string("[DISPLAY] High-resolution modes available (firmware framebuffer).\n");
+    } else if (g_dispi_available) {
         print_string("[DISPLAY] High-resolution modes available (Bochs VBE, ");
         print_char((char)('0' + g_vram_bytes / (1024u * 1024u) / 10u % 10u));
         print_char((char)('0' + g_vram_bytes / (1024u * 1024u) % 10u));
@@ -782,4 +897,5 @@ const cyk_display_driver_t cyk_display_driver = {
     .get_info = gfx_get_info,
     .draw_bitmap_ex = gfx_draw_bitmap_ex,
     .set_palette = gfx_set_palette,
+    .get_linear_framebuffer = gfx_get_linear_framebuffer,
 };

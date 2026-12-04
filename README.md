@@ -9,13 +9,14 @@ Build the bootable raw disk and, when conversion tools are installed, virtual di
 make
 ```
 
-The Makefile is the primary build entry point. `make.sh` is kept aligned as a
-compatibility wrapper while it is being deprecated. Use `make rebuild` for a
-clean rebuild; use `make toolchain` to build and stage the bundled native GCC
+The Makefile is the single build definition; `make.sh` is a thin wrapper that
+runs `make clean` followed by a parallel `make`. C objects record their header
+dependencies, so editing a header rebuilds everything that includes it. Use
+`make rebuild` for a clean rebuild; use `make toolchain` to build and stage the bundled native GCC
 and Binutils tools explicitly. Ordinary `make` builds the toolchain only when
 its inputs are newer than the staged compiler or the compiler is missing.
 
-The build places images under `bin/images`: `os_image.bin` and `cykos.img` are raw images; VDI, VMDK, and VHD are generated when `VBoxManage` or `qemu-img` is installed. BIOS boots `KERNEL.BIN` through the FAT16 loader. UEFI boots `EFI/BOOT/BOOTX64.EFI`, which starts the Multiboot2 ELF kernel. The kernel probes native AHCI SATA, NVMe namespace 1, then legacy IDE PIO for its root disk.
+The build places images under `bin/images`: `os_image.bin` and `cykos.img` are raw images; VDI, VMDK, and VHD are generated when `VBoxManage` or `qemu-img` is installed. BIOS boots `KERNEL.BIN` through the FAT16 loader. UEFI boots `EFI/BOOT/BOOTX64.EFI`, which starts the Multiboot2 ELF kernel. The kernel probes native AHCI SATA, NVMe namespace 1, then legacy IDE for its root disk; IDE disks use bus-master DMA when the PCI IDE controller supports it, otherwise PIO with READ/WRITE MULTIPLE.
 
 The bundled native GCC/Binutils toolchain is reused for normal builds. Rebuild
 it explicitly with `make toolchain` or `CYKOS_BUILD_TOOLCHAIN=1 make rebuild`.
@@ -89,7 +90,7 @@ For VirtualBox or VMware, create a 32-bit x86 virtual machine with BIOS/Legacy b
 
 QEMU remains available with `./run.sh qemu`.
 
-Startup reports usable RAM from the BIOS E820 map without writing to arbitrary physical addresses; the write test is skipped for firmware and emulator compatibility. The disk check reads and compares representative sectors; it does not write to the disk.
+Startup reports usable RAM from the BIOS E820 map (or the Multiboot2 memory map under UEFI, up to 64 entries) without writing to arbitrary physical addresses; the write test is skipped for firmware and emulator compatibility. The page allocator that backs process memory manages RAM from 48 MiB up to the highest usable address and skips every range the map reserves, such as the ACPI data UEFI firmware keeps at 8 MiB; the live session's RAM disk is reserved as well. The disk check reads and compares representative sectors; it does not write to the disk.
 
 The flat standalone shell has a reserved physical-memory window configured in `config/memory_layout.ld`. Both the shell linker script and kernel loader use linker symbols for the window's base and limit, and the linker rejects a shell image that exceeds it. The reservation is between the shell/app stacks and the dynamic-app arena, separate from the low-memory driver slots and fixed-address app image region.
 
@@ -101,7 +102,7 @@ CykShell's Tab completion resolves command names in the first token and file or 
 
 CykShell reads the optional `/ETC/AUTOEXEC.SHE` file after its startup banner and before showing the first prompt. It uses the existing `.SHE` script parser: one normal shell command per line, with `#` comments. The image builder installs the repository's `AUTOEXEC.SHE` template at that path; edit the template to select startup commands.
 
-CykShell supports up to eight commands in a pipeline (`cat file | grep text`), conditional command lists (`cmd && next` and `cmd || fallback`), and output redirection (`echo hello > file`, `cat file >> log`). `&&` and `||` use whether the command was found as their current success signal; built-in command failure statuses and application exit codes are not yet propagated. Added text tools include `echo`, `grep`, `head`, and `tail`; `grep` performs a literal, case-sensitive substring match, and `head`/`tail` show ten lines.
+CykShell supports up to eight commands in a pipeline (`cat file | grep text`), conditional command lists (`cmd && next` and `cmd || fallback`), and output redirection (`echo hello > file`, `cat file >> log`). `&&` and `||` use whether the command was found as their current success signal; built-in command failure statuses and application exit codes are not yet propagated. `ls` lists the current directory or the one given (`ls /usr/bin`). Added text tools include `echo`, `grep`, `head`, and `tail`; `grep` performs a literal, case-sensitive substring match, and `head`/`tail` show ten lines.
 
 The VFS probes registered filesystem drivers and mounts the first supported volume. The ext2 backend is registered before FAT16/FAT32 and probes MBR Linux partitions (type `0x83`); it supports 1 KiB blocks, ordinary ext2 directory entries, sparse-file reads, and direct, single-indirect, and double-indirect file blocks. It supports file creation, whole-file replacement, deletion, directory creation, and removal of empty directories. Whole-file replacement writes a new inode and switches the directory entry after the new contents are ready; failed cleanup places the mount into a write-protected state. This reduces exposure to interrupted rewrites and reports later writes as failures. It does not provide power-loss atomicity: ext2 metadata updates have no journal or recovery pass. The driver uses compatibility case-insensitive path lookup and rejects unsupported feature flags. The image builder creates an 80 MiB disk when no bundled toolchain is present, and a 256 MiB disk when it is bundled. The FAT16 BIOS boot partition contains the boot files, and the ext2 root partition contains the complete OS tree. The bootloader still loads the kernel from FAT16; after startup, ext2 provides `/`. FAT16 root mounting remains as a legacy fallback for older disk images. Triple-indirect files are unsupported. Building the image requires `mke2fs` and `debugfs` from e2fsprogs.
 
@@ -109,7 +110,7 @@ Filesystem code should implement the `vfs_driver_t` operations in `vfs.h` and re
 
 ## Syscalls
 
-The `int 0x80` table uses Linux i386 numbers for the implemented POSIX-style subset: `exit` (1), `read` (3), `write` (4), `open` (5), `close` (6), `wait` (7), `unlink` (10), `chmod` (15), `getpid` (20), `setuid` (23), `getuid` (24), `access` (33), `chdir` (12), `lseek` (19), `mkdir` (39), `rmdir` (40), `setgid` (46), `getgid` (47), `umask` (60), `brk` (45), `chown` (182), and `getcwd` (183). Ordinary static ELF applications run at ring 3 with a private 256 KiB stack and an app heap capped at 16 MiB, further limited by contiguous usable RAM reported by BIOS E820. High-address ELF tools such as the bundled GCC use a separate layout with a 1 MiB stack and heap space below their reserved mmap region. Kernel heap allocations, app `brk`/`sbrk` storage, and open file descriptors are tracked to the active process and reclaimed when it returns, calls `exit`, is interrupted with Ctrl+C, or faults. A small process record tracks its PID and exit status; the shell's `wait` command collects the most recent completed app's PID and status. CykOS currently runs one foreground application at a time and has no scheduler or concurrent processes. User memory is selectively enabled for the active ring 3 app and revoked during cleanup; this remains a shared identity-mapped address space rather than per-process virtual memory. UID/GID/umask state is inherited by the foreground app and restored to the shell when it exits. There is no login or multiuser session manager, and file permission records do not provide a security boundary against ring 0 compatibility applications. Legacy flat binaries and dynamic applications with kernel imports retain the ring 0 compatibility path. File descriptors are limited, file opens support a subset of access/create/truncate/append flags, and errors return `-1` without a full `errno` implementation. `brk` takes an absolute address; the old increment-based behavior remains as CykOS `sbrk` syscall 112. Legacy CykOS filesystem syscalls 105-111 remain for existing programs. This is not a complete POSIX environment. MS-DOS does not define a universal protected-mode syscall-number ABI, so DOS-specific compatibility is provided only through filesystem/path semantics where they naturally overlap.
+The `int 0x80` table uses Linux i386 numbers for the implemented POSIX-style subset: `exit` (1), `read` (3), `write` (4), `open` (5), `close` (6), `wait` (7), `unlink` (10), `chmod` (15), `getpid` (20), `setuid` (23), `getuid` (24), `access` (33), `chdir` (12), `lseek` (19), `mkdir` (39), `rmdir` (40), `setgid` (46), `getgid` (47), `umask` (60), `brk` (45), `sync` (36), `chown` (182), and `getcwd` (183); `fsync` is CykOS syscall 240. Ordinary static ELF applications run at ring 3 with a private 256 KiB stack and an app heap capped at 16 MiB, further limited by usable RAM reported by the memory map. High-address ELF tools such as the bundled GCC use a separate layout with a 1 MiB stack and heap space below their reserved mmap region. Kernel heap allocations, app `brk`/`sbrk` storage, and open file descriptors are tracked to the active process and reclaimed when it returns, calls `exit`, is interrupted with Ctrl+C, or faults. The kernel schedules up to 64 tasks preemptively in 10 ms time slices. Programs can `fork`, `execve`, `waitpid` and connect processes with pipes; a forked child gets its own address space holding a copy of its parent's user memory, and children left behind by an exiting parent are reaped by the system. A forked child that causes a CPU exception is stopped on its own; its parent collects exit status 128 plus the exception vector (142 for a page fault). Blocking `waitpid`, `poll`, pipe and `/dev/input` waits return `-EINTR` when Ctrl+C stops the foreground program. Kernel objects that can outlive the process that created them, such as task stacks, address spaces, pipes and sockets, are allocated with `kmalloc`/`kcalloc`, which are not reclaimed with the foreground process. The shell's `wait` command collects the most recent completed foreground app's PID and status. `system()` and `popen()` run commands through `/USR/BIN/SH.BIN`, a small POSIX-style `sh` (quoting, variables, pipelines, `&&`/`||`, redirections); CykShell remains the interactive shell. UID/GID/umask state is inherited by the foreground app and restored to the shell when it exits. There is no login or multiuser session manager, and file permission records do not provide a security boundary against ring 0 compatibility applications. Legacy flat binaries and dynamic applications with kernel imports retain the ring 0 compatibility path, which only root may use. Each process may have up to 64 open descriptors. File opens support the access, create, exclusive, truncate and append flags. Failing POSIX file calls return `-errno` (ENOENT, EACCES, EEXIST, ENOTDIR, EISDIR, ENOTEMPTY, EBADF, ...), and the C library stores it in `errno`. `rename` (38) moves files and directory trees in place and `truncate`/`ftruncate` (92/93) resize files. `brk` takes an absolute address; the old increment-based behavior remains as CykOS `sbrk` syscall 112. Legacy CykOS filesystem syscalls 105-107 and 118-121 remain for existing programs. The complete numbering is defined once in `libc/include/cykos/syscall.h`, which the kernel, the C library and C programs include (`#include <cykos/syscall.h>`); `tests/test_syscall_abi.py` checks the Rust copies in `apps/cykos.rs` and `src/user/syscall.rs` against it. File writes are cached by the filesystem and reach the disk on `close`, `fsync`, `sync`, `reboot` or `shutdown`. The C library's formatted I/O covers C99 `printf`/`scanf` conversions including exact, correctly rounded floating-point output (`%f %e %g %a`, also for x87 `long double` with `L`), `long long` and positional arguments (`%1$d`); `strtof`, `strtod` and `strtold` are correctly rounded and the integer `strto*` functions saturate with `ERANGE`. The math library implements C99 `<math.h>` (trigonometric, hyperbolic, exponential, logarithmic, rounding and classification functions, with `float` versions) to within one unit in the last place. `/dev/null` and `/dev/zero` are available, and `mv` renames files and directories. This is not a complete POSIX environment. MS-DOS does not define a universal protected-mode syscall-number ABI, so DOS-specific compatibility is provided only through filesystem/path semantics where they naturally overlap.
 
 ## File permissions
 
@@ -144,11 +145,11 @@ requires at least one execute bit.
 
 ## Driver Builds
 
-Add one source/output/load-address row to `DRIVERS.LST`, then run `./drivers/build.sh` after `make` has generated `bin/kernel_syms.ld`. The main build invokes the same manifest-driven tool. Driver load slots must be 16 KiB aligned within the reserved module region and must not overlap another driver.
+Add a `source output [ondemand]` row to `DRIVERS.LST` and run `make`. Each driver is built as a relocatable ELF module; the kernel loads it at a free address and resolves its imports from `src/kernel/exports.c`. Drivers marked `ondemand` are installed but loaded by another module rather than from `MODULES.CFG`.
 
 ## Application Linking
 
-Applications can use dynamic or static linking. Set each program's mode in `APP_LINKING.LST` (`APP_NAME dynamic|static`); bundled apps default to static, and `CYKOS_LINK_MODE=static|dynamic` can override the manifest for a build. The kernel identifies ELF `ET_DYN` and `ET_EXEC` files from their headers; existing flat static binaries remain supported. Dynamic ELF32 applications use i386 REL relocations and kernel imports from `src/kernel/exports.c`. Dependent shared libraries (`DT_NEEDED`) are not supported yet. Static Rust apps are linked against `bin/kernel_syms.ld` and emitted as `ET_EXEC`.
+Applications can use dynamic or static linking. Set each program's mode in `APP_LINKING.LST` (`APP_NAME dynamic|static`); bundled apps default to static, and `CYKOS_LINK_MODE=static|dynamic` can override the manifest for a build. The kernel identifies ELF `ET_DYN` and `ET_EXEC` files from their headers; existing flat static binaries remain supported. Dynamic ELF32 applications use i386 REL relocations; dependent shared libraries come from `DT_NEEDED`. An application that imports kernel functions from `src/kernel/exports.c` runs in ring 0 and is therefore refused unless the user is root. Static Rust apps are linked with `src/user/static_elf.ld` and emitted as `ET_EXEC`; they reach the kernel only through `int 0x80`.
 
 The initial Lua port builds the upstream Lua core as a CykOS command. It runs text scripts, supports `-e` and a small interactive prompt, and currently enables the base, coroutine, string, table, and UTF-8 libraries. See `ports/lua/README.md` for current library and runtime limitations.
 
@@ -226,7 +227,7 @@ Test and demonstration binaries are installed under `/USR/BIN/TESTS` and are not
 - **HDA Audio:** Detected via PCI but playback is not yet implemented. Full HDA sample playback (DMA buffers, codec init) is planned future work.
 
 The current hardware target is 32-bit x86 BIOS or GRUB Multiboot2 UEFI boot in
-QEMU and compatible PCs. Storage support is IDE PIO, polled AHCI, and NVMe
+QEMU and compatible PCs. Storage support is IDE (bus-master DMA or PIO), polled AHCI, and NVMe
 namespace 1 on the first discovered controller. USB support is limited to the
 documented UHCI/OHCI/EHCI/xHCI boot-keyboard and BOT mass-storage paths. HDA
 playback, USB hubs and hot-plug, UAS, USB boot, GPT, and native partition
@@ -242,6 +243,178 @@ The generic display driver uses standard VGA modes only: text mode (0), 640x480 
 
 Bitmap drawing accepts pitched `INDEX8`, `RGB332`, `RGB24`, and `RGBA32` data. `INDEX8` uses `0xFF` as transparent; `RGBA32` uses a zero alpha as transparent and blends partial alpha with the destination. Rows are top-to-bottom, pixels left-to-right, and stride is measured in bytes. The graphics syscalls for mode control, display information, bitmap drawing, and palette updates are 187 and 196–199.
 
+On a Bochs VBE compatible adapter (QEMU `-vga std`, VirtualBox) modes 4–8 select 640x480, 800x600, 1024x768, 1280x720 and 1280x1024 with 32-bit `0x00RRGGBB` pixels. Mode 9 is the display's own size: the resolution the UEFI firmware chose, or 1024x768 when it chose none.
+
+On a UEFI machine without such an adapter, such as real hardware, the same modes use the framebuffer the firmware's GOP set up, which GRUB passes on. Its resolution cannot change, so mode 9 fills it and modes 4–8 are shown centred on black; a mode larger than the framebuffer is refused. This needs a 32-bit `0x00RRGGBB` framebuffer, which is what UEFI firmware normally provides. VGA modes 1–3 are not available there.
+
+In one of these modes a ring-3 program can map the video memory with `SYS_GFX_MAP` (241). It returns the user address, at most 32 MiB of video memory starting with the visible screen, and stores the mapped size through its optional `unsigned*` argument. The caller then owns the screen. Other processes get `-EBUSY` from the mode, drawing and map syscalls; a forked child shares the mapping but not the ownership. `SYS_GFX_INFO` reports the mapping as the framebuffer pointer to the owner and a null pointer to everyone else. Ownership ends with `SYS_GFX_UNMAP` (242) or when the owner exits, is stopped with Ctrl+C, or faults; in the last three cases the screen returns to the text console. The video memory is mapped write-combining through the CPU's page attribute table (PAT), in the kernel and in the display server, which makes drawing to the screen several times faster than an uncached mapping; other device memory stays uncached. While any graphics mode is active the kernel console draws nothing: kernel messages are held and printed once text mode returns, as application output already was. On UEFI, returning to text re-enters the firmware's framebuffer mode instead of VGA text mode. `/USR/BIN/TESTS/FBTEST.BIN [MODE] [SECONDS]` checks the mapping and ownership rules, and `FBTEST.BIN crash` checks that a fault while holding the screen returns to the text console.
+
+## Input devices
+
+`/dev/input` delivers the keyboard and mouse to one program at a time, normally a display server; the records and key codes are defined in `libc/include/cykos/input.h` (`#include <cykos/input.h>`). Opening it grabs both devices: a second open gets `-EBUSY`, key presses stop reaching the console and the raw key and mouse syscalls (`SYS_TRY_KEY_EVENT` reports nothing, `SYS_MOUSE_POLL` returns `-EBUSY`), and Ctrl+C becomes an ordinary key. `read` returns whole 24-byte `cyk_input_event_t` records (`-EINVAL` for a smaller buffer) and blocks until one arrives, or returns `-EAGAIN` with `O_NONBLOCK`; `poll` reports `POLLIN` while events wait. Each event carries a millisecond timestamp, a type (key, motion, button or wheel), a Linux input code (`CYK_KEY_*`, `CYK_BTN_LEFT/RIGHT/MIDDLE`), a value (release 0, press 1, auto-repeat 2, or wheel steps with negative meaning up), the pointer position clamped to the screen, the motion delta with y growing downwards, and the modifier, lock and held-button state. Consecutive motion is merged and the oldest events are dropped once 256 are waiting. Forked children and `dup` share the descriptor, and the grab ends when the last copy is closed.
+
+Ctrl+Alt+Backspace is the emergency exit while input is grabbed: it ends the grab, returns the screen to the text console, stops the foreground program as Ctrl+C would, and ends every forked process with status 137. A descriptor whose grab was ended from outside reads `-EIO` and polls `POLLERR`. `/USR/BIN/TESTS/INPUTTEST.BIN` checks these rules, `INPUTTEST.BIN watch [SECONDS]` prints events until Esc, and `INPUTTEST.BIN hang [child] [nofb]` takes the screen and input and then spins so the emergency key can be tried.
+
+## Shared memory
+
+Processes share memory through POSIX shared memory objects, the way a display server and its clients exchange window buffers. `shm_open("/name", flags, mode)` opens or creates the object `/dev/shm/name` (names are case-insensitive, up to 31 characters), `ftruncate` sets its size (up to 64 MiB, new bytes read as zero), and `mmap(..., MAP_SHARED, fd, offset)` maps it; every mapping, in any process, sees the same memory. Objects keep their name until `shm_unlink` and their memory until the last descriptor and mapping are gone. `memfd_create` (356) makes a nameless object. `read`, `write` (which grows the object), `lseek` and `fstat` work on the descriptors as on files, and objects carry an owner and mode like files. `PROT_WRITE` mappings need a descriptor opened read-write; a mapping without `PROT_WRITE` is read-only and a write to it faults. Shrinking an object below a page that is still mapped fails with `EBUSY`, and mapping beyond its size fails with `ENXIO`.
+
+`mmap(MAP_SHARED | MAP_ANONYMOUS)` makes memory that forked children share with their parent; `MAP_PRIVATE` anonymous memory is still copied on fork. `MAP_PRIVATE` of an object is a private copy, `MAP_PRIVATE` of a regular file reads the file into private memory (in the C library), and `/dev/zero` maps as anonymous memory; `MAP_SHARED` of a regular file is not supported (`ENODEV`). Ordinary programs get shared mappings in a 192 MiB window at `0x50000000`; high-address programs such as GCC use their mmap window. The C library's `mmap` uses Linux `old_mmap` (90), which takes all six arguments; the four-argument anonymous `SYS_MMAP` (211) remains. `pread` and `pwrite` are also available. `/USR/BIN/TESTS/SHMTEST.BIN` checks these rules and that freed objects return their memory.
+
+## Local sockets
+
+AF_UNIX sockets connect processes on the machine (`#include <sys/un.h>`), as a display server and its clients do. `SOCK_STREAM`, `SOCK_DGRAM` and `SOCK_SEQPACKET` are supported, through `socket`, `bind`, `listen`, `accept`, `connect`, `socketpair` (360), `send`/`recv`, `sendto`/`recvfrom`, `sendmsg`/`recvmsg` (370/372), `read`/`write`, `shutdown`, `getsockname`/`getpeername` and `poll`. A name is a path, relative to the working directory and case-insensitive like file names, or an abstract name (`sun_path[0] == 0`). It exists only while a socket is bound to it: binding a name in use fails with `EADDRINUSE`, and `unlink` or closing the socket releases it; no file appears on disk. `connect` completes at once and waits in the listener's queue (up to 32) for `accept`; closing a listener ends the connections still waiting. Each socket can hold 64 KiB of unread data; a full queue blocks the sender, or gives `EAGAIN` without blocking. Datagrams and SEQPACKET records keep their boundaries (`MSG_TRUNC` reports a cut datagram), and `recvfrom` reports a datagram's sender. Closing one end of a connection gives the other end end-of-file, `POLLHUP` and `EPIPE` on writes.
+
+Messages carry descriptors with `SCM_RIGHTS` control messages (`CMSG_*` macros, up to 32 per message): any open descriptor can be passed, such as a `memfd_create` buffer, a pipe or another socket. The receiver gets new descriptor numbers for the same objects, each with its own file position. On a stream, descriptors arrive with the bytes they were sent with: a read stops before data that carries descriptors. Descriptors that do not fit in the receiver's control buffer are closed and `MSG_CTRUNC` is set, and those never received are closed with the socket. `getsockopt(SO_PEERCRED)` gives the process, user and group at the other end: the client for an accepted connection, the server for a connecting one. `sendmsg`/`recvmsg` also gather and scatter on TCP and UDP sockets. Limits: the console descriptors 0–2 cannot be passed, and a socket that is sent over itself and never received stays open. `/USR/BIN/TESTS/UNIXTEST.BIN` checks these rules.
+
+## Pseudo-terminals
+
+A pseudo-terminal lets a program, such as a terminal window, run others as if they were typing at a console. Opening `/dev/ptmx` creates one and returns its master side; `grantpt`, `unlockpt` and `ptsname` give the slave, `/dev/pts/N`, which the programs use as their terminal. `openpty`, `login_tty` and `forkpty` (`#include <pty.h>`) do these steps and start a child with the slave as its descriptors 0–2. Up to 16 ptys can be open at once.
+
+The slave has a Linux-style line discipline, set with `tcgetattr`/`tcsetattr`. In canonical mode, the default, input is delivered a line at a time and can be edited with erase, word erase and kill; `^D` ends a line or gives end-of-file. Input is echoed, CR becomes NL on input and NL becomes CR NL on output. `cfmakeraw` turns this off, and `VMIN`/`VTIME` then set how much a read waits for. The window size is set with `TIOCSWINSZ` on the master and read with `TIOCGWINSZ`; `FIONREAD`, `tcflush`, `TIOCGPTN` and `TIOCSPTLCK` are also supported.
+
+The first process to open the slave without `O_NOCTTY`, or one that calls `TIOCSCTTY` (as `login_tty` does), is the session leader. CykOS has no signals, so the interrupt keys stop processes instead: `^C` stops every other process using the slave with status 130 and `^\` with status 131, even one that never calls the kernel, while the leader (a shell) keeps running. Closing the last master descriptor hangs up the terminal: the processes on the slave are stopped with status 129 and its reads return end-of-file. Once every slave is closed, master reads fail with `EIO`. Limits: no job control (`^Z` is ignored), no process groups and no `/dev/tty`. `/USR/BIN/TESTS/PTYTEST.BIN` checks these rules, including a shell run through `forkpty`.
+
+Each process has its own working directory: `chdir` in a program changes only that program and the children it starts afterwards, and the shell's directory is unchanged when the program exits.
+
+## Graphics library
+
+`libcykgfx` (`libcykgfx/`, `#include <cykgfx.h>`) is the 2D drawing library that the desktop and graphical programs build on. It draws into surfaces of 32-bit premultiplied-alpha pixels, laid out like the framebuffer, so a surface can be in ordinary memory, in shared memory or on the screen itself (`gfx_screen_open`). It provides:
+
+- **Drawing:** clipping and sub-surface views, fills, gradients, alpha blending, copies (including overlapping ones, for scrolling) and nearest or bilinear scaling.
+- **Shapes:** one-pixel and antialiased lines, rectangle outlines, and rounded rectangles and circles with antialiased edges.
+- **Text:** PSF1 and PSF2 console fonts with their Unicode tables, UTF-8 text, and bold, underline and inverse styles. The Spleen 8x16 font is built in. All the Spleen sizes (5x8, 6x12, 8x16, 12x24, 16x32, 32x64; BSD licence) are installed in `/usr/share/fonts`.
+- **Images:** PNG, JPEG (including progressive and CMYK), WebP and BMP loading through the libpng, libjpeg-turbo and libwebp ports, and PNG saving.
+
+Colours given to drawing functions are ordinary `0xAARRGGBB` values. Functions that create something return `NULL` and set `errno`. Programs that use the library are linked for the high address layout (`toolchain/cykos-high.ld`, the default of the bundled GCC), because the image decoders do not fit in the 576 KiB of an ordinary app. On CykOS itself they build with `gcc prog.c -lcykgfx -lpng -ljpeg -lwebp -lz`; in this tree, add the program to `GFX_APP_SRCS` in the Makefile. `/USR/BIN/TESTS/GFXTEST.BIN` checks the library against exact pixel values and reference images (`tests/gfx/`, made by `make_assets.py`). `gfxtest demo [MODE] [SECONDS]` draws a sample desktop scene on the screen, and `gfxtest shot FILE.png` saves the same scene to a file.
+
+## Window server
+
+`cykws` (`desktop/server/`, installed as `/usr/bin/cykws.bin`) is the desktop's display server and window manager. It takes the screen and the keyboard and mouse (`/dev/input`), and draws the wallpaper, the window frames and a mouse pointer. It composes the desktop in an off-screen buffer and copies only the areas that changed to the framebuffer, so moving the pointer rewrites a few hundred pixels rather than the whole screen.
+
+`cykws [-m MODE] [-w WALLPAPER] [-e PROGRAM [ARGS...]] [-t SECONDS] [-v]` takes these options:
+- `-m`: the display mode, 4–9; the default is 6 (1024x768). If the display cannot show the mode, the server uses mode 9, the display's own size.
+- `-w`: the background image; the default is `/usr/share/wallpapers/default.jpg`, made by `data/wallpapers/make_default.py`. The image is scaled and cropped to fill the screen, and a gradient is used if it cannot be loaded.
+- `-e`: the session program. The server starts it once it is ready, with `CYKWS_SOCKET` set, and quits when it exits. If the program fails, the server reports its exit status once the text console is back. `startde` uses this.
+- `-t`: quit after that many seconds, for tests.
+- `-v`: print how much was redrawn.
+
+Ctrl+Alt+Q quits back to the text console, and Ctrl+Alt+Backspace stops the server from the kernel if it stops responding. `-q` makes the server quit when its last client disconnects, for tests.
+
+Programs open windows with `libcykwin` (`libcykwin/`, `#include <cykwin.h>`):
+
+```c
+cykwin_conn_t* c = cykwin_connect("hello");
+cykwin_window_t* w = cykwin_window_create(c, "Hello", CYKWIN_POS_AUTO, CYKWIN_POS_AUTO, 320, 200, 0);
+gfx_surface_t* s = cykwin_window_surface(w);    /* draw with libcykgfx */
+gfx_clear(s, GFX_RGB(255, 255, 255));
+cykwin_window_present(w, 0, 0);                  /* or just the rectangles that changed */
+cykwin_event_t ev;
+while (cykwin_next_event(c, &ev, -1) > 0) { /* keys, pointer, focus ... */ }
+```
+
+How it works:
+- **Connection:** a client connects to the server over an AF_UNIX `SOCK_SEQPACKET` socket, `/tmp/cykws.socket` (or `$CYKWS_SOCKET`). The messages are defined in `cykwin_protocol.h`.
+- **Drawing:** window contents live in memfd buffers that the server maps read-only, so pixels are never copied through the socket. Each window has two buffers. After `present()`, the next surface is the other buffer: the server has finished with it, and it already holds the last frame. A window may be translucent, and windows marked opaque are composed faster.
+- **Input:** the pointer goes to the window under it, or to the window holding it while a button is down. The keyboard goes to the focused window, and key events carry the character typed (US layout). Clicking a window focuses it and raises it.
+- **Clients that fail:** a client that sends a malformed request is disconnected, and a client that exits loses its windows.
+- **Screen capture:** `cykwin_capture()` copies an area of the screen.
+
+### Window management
+
+Windows have a title bar with minimise, maximise and close buttons, a thin border and a shadow:
+- **Moving and resizing:** drag the title bar to move a window, and drag its edges or corners to resize it. The pointer changes shape over the edges.
+- **Maximising:** double-clicking the title bar maximises a window or restores it. A maximised window fills the screen except for docks such as the taskbar.
+- **Keyboard:** Alt+Tab brings up the windows in turn, and Alt+F4 asks the focused window to close.
+- **Closing:** the close button only asks the program; the program decides when to close.
+
+The server decides a window's size. It sends a `CYKWIN_EVENT_CONFIGURE` event with the new size, and the program answers with `cykwin_window_resize()` and a `present()` at that size. The server has only one CONFIGURE outstanding per window, so a slow program does not fall behind a drag.
+
+Programs control their windows with these flags and calls:
+- **Window flags** (given to `cykwin_window_create`):
+  - `CYKWIN_WINDOW_OPAQUE`: the window has no transparency.
+  - `UNDECORATED`: no frame.
+  - `NO_FOCUS`: the window never takes the keyboard.
+  - `FIXED_SIZE`: the user cannot resize or maximise the window.
+  - `DOCK`: a panel, kept above normal windows and out of their maximised area.
+  - `POPUP`: a menu, on top of everything. It gets a CLOSE event when the user clicks outside it.
+- **Other calls:**
+  - `cykwin_window_set_size_limits`;
+  - `cykwin_window_set_cursor`, with the arrow, text, hand, four resize shapes, or hidden;
+  - `cykwin_window_set_state`, to maximise, minimise or restore.
+
+Taskbars call `cykwin_subscribe()` to receive a `CYKWIN_EVENT_WINDOW_INFO` event for every window: its serial number, title and state, and when it goes away. `cykwin_window_action()` then activates, minimises or closes a window by its serial number. `cykwin_set_wallpaper()` changes the background.
+
+Programs using it link with `-lcykwin -lcykgfx -lpng -ljpeg -lwebp -lz`. `/USR/BIN/TESTS/WINTEST.BIN` starts a private server and checks the protocol against captured pixels. `wintest input SECONDS` prints the input its two windows receive, `wintest wm SECONDS` prints the window-manager events of two decorated windows, and `wintest demo SECONDS` animates a few windows. Programs with the high address layout map memory between 0x40000000 and 0x5EFF0000; their heap ends there.
+
+## Desktop
+
+`startde` starts the desktop from the console; choose **Log out** in the Programs menu to return to it. To start the desktop at every login, set `start_at_boot = yes` in its settings: `AUTOEXEC.SHE` runs `startde --boot`, which does nothing otherwise.
+
+The settings are in `/etc/cykde/session.conf`, which the Settings program also edits:
+
+```ini
+mode = 6                                   # display mode 4-9 (see Graphics)
+wallpaper = /usr/share/wallpapers/default.jpg
+start_at_boot = no
+autostart = /usr/bin/cykterm.bin           # a program to start with the desktop; repeatable
+```
+
+### How a session runs
+
+1. `startde` runs `cykws -e startde --session`.
+2. The session part starts the `autostart` programs and then becomes the taskbar, `cykpanel`.
+3. **Log out** ends the panel. The server sees its session program end and quits, and the programs still open exit when their connection closes.
+
+CykOS has no signals, so the session ends through these exits rather than by killing anything.
+
+### Taskbar
+
+The taskbar is a dock along the bottom of the screen:
+- **Programs menu:** lists the programs in `/etc/cykde/launcher.conf`, one `Label = command arguments` line each.
+- **Window buttons:** one per window. Click a button to bring its window up, or click the active window's button to minimise it. The middle button closes the window.
+- **Clock** at the right.
+
+### Programs
+
+Each program is in `desktop/` and installed in `/usr/bin`:
+- **Terminal** (`cykterm [-g COLSxROWS] [-d DIR] [-e PROGRAM ARGS...]`): an xterm-compatible terminal (`TERM=xterm-256color`) on a pseudo-terminal, running `sh`.
+  - It supports 16, 256 and 24-bit colour, the alternate screen and window titles.
+  - Shift+PageUp/PageDown or the wheel scroll back through 1000 lines.
+  - Dragging copies text; the middle button, Shift+Insert or Ctrl+Shift+V pastes.
+  - CykShell drives the text console directly, so it cannot run in a terminal.
+- **Files** (`cykfiles [DIR]`): a file manager. Double-click or Enter opens an item:
+  - folders open in place;
+  - images open in the image viewer;
+  - `.bin` programs run;
+  - other files open in the text editor.
+
+  Its toolbar has Up, Home, New folder, Delete (press twice) and Terminal, which opens a terminal in the folder shown.
+- **Text Editor** (`cykedit [FILE]`): a UTF-8 editor with selection by mouse or Shift and the clipboard keys. Ctrl+Z undoes, Ctrl+S saves, and Ctrl+O and Ctrl+N open and start a file. Enter keeps the line's indentation. Closing with unsaved changes asks for a second press.
+- **Image Viewer** (`cykview [IMAGE]`): shows PNG, JPEG, WebP and BMP images, fitted to the window or zoomed with the wheel or + and -. Left and Right go through the other images in the folder, and dragging moves a zoomed image.
+- **Settings** (`cyksettings`): screen resolution, wallpaper (applied at once), whether the desktop starts at login, and whether a terminal opens with it.
+- **Graphics Demo** (`cykdemo`): an animated plasma, cube and balls, with the frame rate.
+- **Doom** (`cykdoom`): DoomGeneric in a window that can be resized or maximised (see DoomGeneric).
+- **Web Browser** (`links -g`): Links in graphics mode. With a desktop running, it opens in a window; on the text console, it takes the whole screen. `-driver cykwin` or `-driver cykos` chooses one.
+
+The terminal runs `sh` (`/usr/bin/sh.bin`), which shows the working directory in its prompt (or `$PS1`). These command-line programs are installed for it:
+- `ls [-a] [-l] [-1]`, `cat`, `head` and `tail` `[-n N]`;
+- `grep [-i] [-v] [-n] [-c] [-F] PATTERN`;
+- `rm [-r] [-f]`, `mkdir [-p]`, `rmdir`;
+- `sleep`, `date [+FORMAT]`, `uname [-a]`, `env` and `clear`.
+
+### Toolkit
+
+Desktop programs are built on `cykui` (`#include <cykui.h>`, part of `libcykwin`), a small widget toolkit in the standard look. It provides:
+- **Widgets:** labels, buttons, checkboxes, single-line text fields, lists with icons and a scrollbar, scrollbars, and canvases that the program draws and drives.
+- **Layout:** a program places its widgets in a layout callback, which runs again whenever the window is resized.
+- **Keyboard:** Tab moves between widgets.
+- **Other services:** timers, a clipboard shared between the windows of one program, and `ui_spawn` for starting other programs.
+
+`ui_run` serves all of a program's windows. To build a new desktop program in this tree, add it to `DESKTOP_PROGS` in the Makefile, with its directory in `DESKTOP_DIR_name`.
+
 ## DoomGeneric
 
-The `doom` command builds the stock DoomGeneric sources with its upstream Makefile, using a separate CykOS platform shim, the CykOS libc, and a static i386 link. Doom runs in ring 3 with its own stack and a bounded heap backed by contiguous RAM reported by BIOS E820. Its framebuffer output uses the bitmap syscall rather than a direct VGA pointer. The shareware `DOOM1.WAD` is bundled under `/USR/SHARE/GAMES/DOOM`; the CykOS platform shim supplies that path by default. Run `doom -iwad /path/to/game.wad` to select another compatible IWAD. The build is driven by `apps/doom/build.sh` and is also part of the Makefile.
+The `doom` command builds the stock DoomGeneric sources with its upstream Makefile, using a separate CykOS platform shim, the CykOS libc, and a static i386 link. Doom runs in ring 3 with its own stack and a bounded heap backed by contiguous RAM reported by BIOS E820. Its framebuffer output uses the bitmap syscall rather than a direct VGA pointer. The shareware `DOOM1.WAD` is bundled under `/USR/SHARE/GAMES/DOOM`; the CykOS platform shim supplies that path by default. Run `doom -iwad /path/to/game.wad` to select another compatible IWAD. The Makefile drives the build (`make bin/DOOM.BIN`).
+
+`cykdoom` (`apps/doom/doomgeneric_cykwin.c`, `make bin/CYKDOOM.BIN`) is the same game in a desktop window. It shares the sound code with `doom`. The 320x200 picture is scaled to the window at Doom's 4:3 shape, with black bars as needed; `-smooth` filters it. Keys held when the window loses focus are released, and closing the window quits the game.

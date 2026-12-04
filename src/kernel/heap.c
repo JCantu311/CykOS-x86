@@ -1,20 +1,9 @@
 #include "heap.h"
 #include "cykastd.h"
+#include "e820.h"
 
 #define HEAP_MAGIC 0xCAFE1234
 #define HEAP_ALIGNMENT 8u
-#define E820_COUNT_ADDRESS 0x04FC
-#define E820_MAP_ADDRESS   0x0500
-#define E820_ENTRY_LIMIT   20
-
-typedef struct __attribute__((packed)) {
-    unsigned int base_low;
-    unsigned int base_high;
-    unsigned int length_low;
-    unsigned int length_high;
-    unsigned int type;
-    unsigned int attributes;
-} heap_e820_entry_t;
 
 typedef struct heap_block {
     unsigned int magic;
@@ -63,12 +52,35 @@ static int heap_validate_block(const heap_block_t* block) {
     return 0;
 }
 
+/* Maps a payload pointer to its block in O(1) without trusting the pointer:
+ * the presumed header must lie inside the heap, validate, and be the block
+ * its neighbours link to. Only a real block satisfies prev->next == block
+ * (or is the list head), so stray pointers are rejected. */
+static heap_block_t* heap_find_block(void* ptr) {
+    unsigned int address = (unsigned int)ptr;
+    if (address < HEAP_START_ADDR + BLOCK_HEADER_SIZE) return (void*)0;
+    heap_block_t* block = (heap_block_t*)(address - BLOCK_HEADER_SIZE);
+    if (!heap_block_address_valid(block) || block->magic != HEAP_MAGIC ||
+        heap_validate_block(block) != 0) return (void*)0;
+    if (block->prev) {
+        if (!heap_block_address_valid(block->prev) || block->prev->next != block) return (void*)0;
+    } else if (g_head != block) {
+        return (void*)0;
+    }
+    if (block->next && block->next->prev != block) return (void*)0;
+    return block;
+}
+
 extern void* usercmd_app_sbrk(int increment);
 extern int usercmd_is_app_started(void);
 static void* heap_sbrk_raw(int increment);
 
 void heap_set_allocation_owner(unsigned int owner) {
     g_heap_allocation_owner = owner;
+}
+
+unsigned int heap_get_allocation_owner(void) {
+    return g_heap_allocation_owner;
 }
 
 void heap_free_allocations_by_owner(unsigned int owner) {
@@ -115,14 +127,13 @@ void heap_free_allocations_by_owner(unsigned int owner) {
     }
 }
 
-static unsigned int detect_contiguous_usable_end(unsigned int limit,
+/* End of the usable RAM that continues without a reserved gap from `from`,
+ * clipped to `limit`; `fallback` without a memory map. */
+static unsigned int detect_contiguous_usable_end(unsigned int from, unsigned int limit,
                                                  unsigned int fallback) {
-    volatile unsigned int* count_ptr = (volatile unsigned int*)E820_COUNT_ADDRESS;
-    heap_e820_entry_t* entries = (heap_e820_entry_t*)E820_MAP_ADDRESS;
-    unsigned int count = *count_ptr;
-    unsigned int covered = HEAP_START_ADDR;
-
-    if (count > E820_ENTRY_LIMIT) count = E820_ENTRY_LIMIT;
+    const e820_entry_t* entries = e820_entries();
+    unsigned int count = e820_count();
+    unsigned int covered = from;
     if (count == 0) return fallback;
 
     // Extend only across contiguous usable ranges. This avoids allocating
@@ -130,24 +141,45 @@ static unsigned int detect_contiguous_usable_end(unsigned int limit,
     for (unsigned int pass = 0; pass < count; pass++) {
         unsigned int previous = covered;
         for (unsigned int i = 0; i < count; i++) {
-            heap_e820_entry_t* entry = &entries[i];
-            if (entry->type != 1 || !(entry->attributes & 1) ||
-                entry->base_high != 0 || entry->length_low == 0) continue;
-
-            unsigned int start = entry->base_low;
-            unsigned int end;
-            if (entry->length_high != 0 || entry->length_low > 0xFFFFFFFFu - start)
-                end = limit;
-            else
-                end = start + entry->length_low;
-
+            unsigned int start, end;
+            if (entries[i].type != E820_TYPE_USABLE || !e820_entry_range(&entries[i], &start, &end))
+                continue;
             if (end > limit) end = limit;
             if (start <= covered && end > covered) covered = end;
         }
         if (covered == previous || covered >= limit) break;
     }
+    return covered > from ? covered : fallback;
+}
 
-    return covered > HEAP_START_ADDR ? covered : fallback;
+/* End of the highest usable RAM above 1 MiB, clipped to `limit`. Reserved
+ * holes below it (UEFI firmware keeps ACPI and runtime data at 8 MiB) are
+ * left out by the page allocator, which checks every range it manages. */
+static unsigned int detect_highest_usable_end(unsigned int limit, unsigned int fallback) {
+    const e820_entry_t* entries = e820_entries();
+    unsigned int count = e820_count();
+    unsigned int highest = 0;
+    for (unsigned int i = 0; i < count; i++) {
+        unsigned int start, end;
+        if (entries[i].type != E820_TYPE_USABLE || !e820_entry_range(&entries[i], &start, &end))
+            continue;
+        if (end > limit) end = limit;
+        if (end > 0x100000u && end > start && end > highest) highest = end;
+    }
+    return highest ? highest : fallback;
+}
+
+int e820_range_usable(unsigned int start, unsigned int end) {
+    if (end <= start) return 1;
+    const e820_entry_t* entries = e820_entries();
+    unsigned int count = e820_count();
+    if (count == 0) return end <= HEAP_FALLBACK_MAX_ADDR;
+    for (unsigned int i = 0; i < count; i++) {
+        unsigned int s, e;
+        if (entries[i].type != E820_TYPE_USABLE && e820_entry_range(&entries[i], &s, &e) &&
+            s < end && start < e) return 0;   /* overlaps a reserved entry */
+    }
+    return detect_contiguous_usable_end(start, end, start) >= end;
 }
 
 unsigned int heap_get_max_addr(void) {
@@ -165,8 +197,8 @@ void heap_init(void) {
         g_heap_corrupt = 1;
         return;
     }
-    g_usable_memory_end = detect_contiguous_usable_end(0x60000000u, 0x01000000u);
-    g_heap_max_addr = detect_contiguous_usable_end(HEAP_MAX_ADDR,
+    g_usable_memory_end = detect_highest_usable_end(0x60000000u, 0x01000000u);
+    g_heap_max_addr = detect_contiguous_usable_end(HEAP_START_ADDR, HEAP_MAX_ADDR,
                                                     HEAP_FALLBACK_MAX_ADDR);
     if (g_heap_max_addr > HEAP_MAX_ADDR) g_heap_max_addr = HEAP_MAX_ADDR;
     if (g_heap_max_addr < HEAP_START_ADDR + 65536)
@@ -253,39 +285,35 @@ void* malloc(size_t size) {
 
     // If no block found, expand the heap via sbrk
     if (!best) {
-        size_t needed = BLOCK_HEADER_SIZE + size;
-        if (needed < 65536) needed = 65536;
-        if (needed > 0x7FFFFFFFu) return (void*)0;
-
-        void* new_mem = heap_sbrk_raw(needed);
-        if (new_mem == (void*)-1) {
-            return (void*)0; // Out of memory
-        }
-
-        best = (heap_block_t*)new_mem;
-        best->magic = HEAP_MAGIC;
-        best->size = needed - BLOCK_HEADER_SIZE;
-        best->is_free = 1;
-        best->owner = 0;
-        best->next = (void*)0;
-
-        // Append to tail
-        heap_block_t* last = g_head;
-        while (last && last->next) {
-            if (heap_validate_block(last) != 0 ||
-                !heap_block_address_valid(last->next) ||
-                last->next->prev != last) {
-                g_heap_corrupt = 1;
+        heap_block_t* last = previous; /* the search walked the whole list */
+        if (last && last->is_free &&
+            (unsigned int)last + BLOCK_HEADER_SIZE + last->size == g_heap_break) {
+            /* The free tail block borders the break: grow it in place. */
+            size_t growth = size - last->size;
+            if (growth < 65536) growth = 65536;
+            if (growth > 0x7FFFFFFFu || heap_sbrk_raw((int)growth) == (void*)-1)
                 return (void*)0;
-            }
-            last = last->next;
-        }
-        if (last) {
-            last->next = best;
-            best->prev = last;
+            last->size += growth;
+            best = last;
         } else {
-            g_head = best;
-            best->prev = (void*)0;
+            size_t needed = BLOCK_HEADER_SIZE + size;
+            if (needed < 65536) needed = 65536;
+            if (needed > 0x7FFFFFFFu) return (void*)0;
+
+            void* new_mem = heap_sbrk_raw(needed);
+            if (new_mem == (void*)-1) {
+                return (void*)0; // Out of memory
+            }
+
+            best = (heap_block_t*)new_mem;
+            best->magic = HEAP_MAGIC;
+            best->size = needed - BLOCK_HEADER_SIZE;
+            best->is_free = 1;
+            best->owner = 0;
+            best->next = (void*)0;
+            best->prev = last;
+            if (last) last->next = best;
+            else g_head = best;
         }
     }
 
@@ -318,23 +346,7 @@ void* malloc(size_t size) {
 void free(void* ptr) {
     if (!ptr || g_heap_corrupt) return;
 
-    // Only accept an exact payload pointer found by walking validated blocks.
-    // Do not read a presumed header before an arbitrary caller-supplied pointer.
-    heap_block_t* block = g_head;
-    heap_block_t* previous = (void*)0;
-    while (block) {
-        if (heap_validate_block(block) != 0 || block->prev != previous) {
-            g_heap_corrupt = 1;
-            return;
-        }
-        if ((void*)((unsigned char*)block + BLOCK_HEADER_SIZE) == ptr) break;
-        previous = block;
-        if (block->next && !heap_block_address_valid(block->next)) {
-            g_heap_corrupt = 1;
-            return;
-        }
-        block = block->next;
-    }
+    heap_block_t* block = heap_find_block(ptr);
     if (!block || block->is_free) return;
 
     block->is_free = 1;
@@ -389,16 +401,8 @@ void* realloc(void* ptr, size_t size) {
     }
 
     if (g_heap_corrupt) return (void*)0;
-    heap_block_t* block = g_head;
-    while (block && (void*)((unsigned char*)block + BLOCK_HEADER_SIZE) != ptr) {
-        if (heap_validate_block(block) != 0) { g_heap_corrupt = 1; return (void*)0; }
-        if (block->next && !heap_block_address_valid(block->next)) {
-            g_heap_corrupt = 1;
-            return (void*)0;
-        }
-        block = block->next;
-    }
-    if (!block || heap_validate_block(block) != 0 || block->is_free) return (void*)0;
+    heap_block_t* block = heap_find_block(ptr);
+    if (!block || block->is_free) return (void*)0;
 
     if (block->size >= size) {
         return ptr; // Already large enough
@@ -446,4 +450,20 @@ size_t heap_get_free_bytes(void) {
         curr = curr->next;
     }
     return total;
+}
+
+void* kmalloc(size_t size) {
+    unsigned int owner = g_heap_allocation_owner;
+    g_heap_allocation_owner = 0;
+    void* p = malloc(size);
+    g_heap_allocation_owner = owner;
+    return p;
+}
+
+void* kcalloc(size_t count, size_t size) {
+    unsigned int owner = g_heap_allocation_owner;
+    g_heap_allocation_owner = 0;
+    void* p = calloc(count, size);
+    g_heap_allocation_owner = owner;
+    return p;
 }

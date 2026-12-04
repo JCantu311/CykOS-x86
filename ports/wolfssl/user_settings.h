@@ -84,5 +84,6 @@ int cykos_wolfssl_seed(unsigned char* output, unsigned int size);
 #define WOLFSSL_CERT_EXT
 #define SESSION_CERTS               /* keep the peer chain (SSL_get_peer_cert_chain) */
 #define KEEP_PEER_CERT
+#define HAVE_CRL                    /* certificate revocation lists (wget --crl-file, curl --crlfile) */
 
 #endif

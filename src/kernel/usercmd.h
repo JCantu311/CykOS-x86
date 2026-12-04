@@ -47,6 +47,14 @@ int usercmd_is_running(void);
 int usercmd_is_app_started(void);
 void usercmd_request_cancel(void);
 void usercmd_request_app_abort(void);
+/* A Ctrl+C style abort is waiting to be applied when the app returns to user mode. */
+int usercmd_app_abort_pending(void);
+/* Stops process `pid`: a forked task ends with `exit_status`; the
+ * foreground program is stopped as by Ctrl+C. */
+int usercmd_kill_process(unsigned int pid, int exit_status);
+/* True when a blocking wait in a system call should give up (-EINTR): the
+ * foreground program is being stopped, or the current task is being killed. */
+int usercmd_wait_interrupted(void);
 void usercmd_apply_pending_app_abort(registers_t* regs);
 int usercmd_redirect_user_irq(registers_t* regs);
 unsigned int usercmd_current_pid(void);
@@ -63,6 +71,9 @@ unsigned int usercmd_dlsym(int handle, const char* symbol);
 int usercmd_dlclose(int handle);
 int usercmd_execve(const char* path, char* const argv[], char* const envp[], registers_t* regs);
 unsigned int usercmd_mmap(unsigned int addr, unsigned int length, int prot, int flags);
+unsigned int usercmd_map_device(unsigned int physical, unsigned int length);
 int usercmd_munmap(unsigned int addr, unsigned int length);
+int usercmd_mmap_shared(unsigned int addr, unsigned int length, int flags, int id,
+                        unsigned int offset, int writable);
 
 #endif // USERCMD_H

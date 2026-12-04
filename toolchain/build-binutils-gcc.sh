@@ -222,14 +222,9 @@ if ! grep -q 'G.pagesize = 4096;' "${GGC_PAGE_SOURCE}"; then
     echo "[toolchain] Could not set GCC GGC page size to 4096 bytes" >&2
     exit 1
 fi
-if ! grep -q 'CykOS GGC runtime page size=' "${GGC_PAGE_SOURCE}"; then
-    sed -i '/G.pagesize = 4096;/a\  fprintf (stderr, "CykOS GGC runtime page size=%lu\\n", (unsigned long) G.pagesize);' \
-        "${GGC_PAGE_SOURCE}"
-fi
-if ! grep -q 'CykOS GGC allocation=' "${GGC_PAGE_SOURCE}"; then
-    sed -i '/allocation = XNEWVEC (char, alloc_size);/i\      if (alloc_size > 0x04000000) fprintf (stderr, "CykOS GGC allocation=%lu page=%lu entry=%lu\\n", (unsigned long) alloc_size, (unsigned long) G.pagesize, (unsigned long) entry_size);' \
-        "${GGC_PAGE_SOURCE}"
-fi
+# Earlier builds inserted diagnostic prints here; remove them from a cached
+# source tree so cc1 stays quiet.
+sed -i '/CykOS GGC runtime page size=/d; /CykOS GGC allocation=/d' "${GGC_PAGE_SOURCE}"
 XMALLOC_SOURCE="${SRC_DIR}/gcc-${GCC_VER}/libiberty/xmalloc.c"
 python3 - "${XMALLOC_SOURCE}" <<'PY'
 from pathlib import Path

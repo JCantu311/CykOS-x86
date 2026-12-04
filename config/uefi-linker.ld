@@ -33,18 +33,27 @@ SECTIONS
         *(.got.plt*)
     } :text
 
-    . = ALIGN(4096);
-    __bss_start = .;
+    . = ALIGN(4);
+    _kernel_end = .;
+
+    /* BSS has its own load segment in 0x10000-0x90000, where the BIOS kernel
+     * would sit; nothing else uses it on a UEFI boot. GRUB allocates and
+     * zeroes each PT_LOAD segment separately, so it also keeps the
+     * Multiboot2 information and modules out of this range. */
+    . = 0x00010000;
     .bss (NOLOAD) : {
+        __bss_start = .;
         *(.bss*)
         *(COMMON)
+        . = ALIGN(4);
+        __bss_end = .;
     } :data
-    __bss_end = .;
-    _kernel_end = .;
 
     /* _kernel_end is exclusive; equality leaves the fixed app region intact. */
     ASSERT(_kernel_end <= 0x00180000,
         "UEFI kernel overlaps the fixed user application image region")
+    ASSERT(__bss_end <= 0x00090000,
+        "UEFI kernel BSS overlaps the 0x90000 limit")
 
     /DISCARD/ : {
         *(.gcc_except_table*)

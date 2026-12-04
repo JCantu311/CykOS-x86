@@ -2,6 +2,7 @@
 #define _LIMITS_H
 
 #define CHAR_BIT   8
+#define MB_LEN_MAX 4    /* >= MB_CUR_MAX (1); room for UTF-8 */
 #define SCHAR_MIN  (-128)
 #define SCHAR_MAX  127
 #define UCHAR_MAX  255

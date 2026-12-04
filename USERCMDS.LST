@@ -19,3 +19,5 @@ readelf  /usr/bin/readelf
 strip    /usr/bin/strip
 size     /usr/bin/size
 ranlib   /usr/bin/ranlib
+startde  /usr/bin/startde.bin
+term     /usr/bin/cykterm.bin

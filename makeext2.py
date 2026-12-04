@@ -441,6 +441,11 @@ if __name__ == "__main__":
         with open(ca_bundle_path, "rb") as ca_file:
             sample_files["ETC/SSL/CA-CERTIFICATES.CRT"] = ca_file.read()
 
+    wgetrc_path = os.path.join("ports", "wget", "wgetrc")
+    if os.path.exists(wgetrc_path):
+        with open(wgetrc_path, "r", encoding="utf-8") as rc_file:
+            sample_files["ETC/wgetrc"] = rc_file.read()
+
     links_cfg_path = os.path.join("ports", "links", "links.cfg")
     if os.path.exists(links_cfg_path):
         with open(links_cfg_path, "r", encoding="utf-8") as cfg_file:
@@ -471,8 +476,8 @@ if __name__ == "__main__":
 
     # Keep diagnostics and demonstration programs separate from normal apps.
     test_binaries = {
-        "HELLO.BIN", "SYSDEMO.BIN", "POSIXTEST.BIN", "SOUNDTEST.BIN", "GFXDEMO.BIN", "NETTEST.BIN", "TERMTEST.BIN", "AUDIOTEST.BIN", "PIPETEST.BIN", "TIMETEST.BIN", "TLSTEST.BIN", "GFXHIRES.BIN", "MOUSETEST.BIN",
-        "IDPROBE.BIN"
+        "HELLO.BIN", "SYSDEMO.BIN", "POSIXTEST.BIN", "SOUNDTEST.BIN", "GFXDEMO.BIN", "NETTEST.BIN", "TERMTEST.BIN", "AUDIOTEST.BIN", "PIPETEST.BIN", "TIMETEST.BIN", "TLSTEST.BIN", "GFXHIRES.BIN", "MOUSETEST.BIN", "FBTEST.BIN", "INPUTTEST.BIN", "SHMTEST.BIN", "UNIXTEST.BIN", "PTYTEST.BIN", "GFXTEST.BIN", "WINTEST.BIN",
+        "IDPROBE.BIN", "SYSTEST.BIN"
     }
 
     # Automatically scan bin/ and apps/bin/ for all user binaries
@@ -532,6 +537,10 @@ if __name__ == "__main__":
                             else:
                                 print(f"[makeext2] Bundled Level 4 application: {target_name} ({len(content)} bytes)")
 
+    # POSIX programs (make, system(), scripts) run the shell as /bin/sh.
+    if "USR/BIN/SH.BIN" in sample_files:
+        sample_files["BIN/SH"] = sample_files["USR/BIN/SH.BIN"]
+
     directories = ["BIN", "BOOT/DRIVERS", "ETC", "ETC/SSL", "HOME/USER", "MNT", "TMP", "USR/BIN", "USR/BIN/TESTS", "USR/LIB", "USR/SHARE/DOC", "USR/SHARE/GAMES/DOOM", "USR/SHARE/SOUNDFONTS", "VAR/LOG", "usr", "usr/bin", "usr/include", "usr/lib", "usr/libexec", "tmp"]
     dir_set = set(directories)
 
@@ -555,7 +564,59 @@ if __name__ == "__main__":
                 with open(fpath, "rb") as hf:
                     sample_files[dest] = hf.read()
 
+    # Fonts (Spleen PSF files) and the reference images of gfxtest.
+    font_dir = "third_party/spleen-2.1.0"
+    if os.path.isdir(font_dir):
+        for fname in sorted(os.listdir(font_dir)):
+            if fname.endswith(".psfu") or fname == "LICENSE":
+                dest = f"usr/share/fonts/{fname}" if fname != "LICENSE" else "usr/share/fonts/LICENSE.SPLEEN"
+                ensure_parent_dirs(dest)
+                with open(os.path.join(font_dir, fname), "rb") as ff:
+                    sample_files[dest] = ff.read()
+    if os.path.isdir("tests/gfx"):
+        for fname in sorted(os.listdir("tests/gfx")):
+            if not fname.endswith(".py"):
+                dest = f"usr/share/tests/gfx/{fname}"
+                ensure_parent_dirs(dest)
+                with open(os.path.join("tests/gfx", fname), "rb") as af:
+                    sample_files[dest] = af.read()
+    # Desktop configuration (launcher menu, session settings).
+    if os.path.isdir("data/cykde"):
+        for fname in sorted(os.listdir("data/cykde")):
+            fpath = os.path.join("data/cykde", fname)
+            if os.path.isfile(fpath):
+                ensure_parent_dirs(f"ETC/cykde/{fname}")
+                with open(fpath, "rb") as cf:
+                    sample_files[f"ETC/cykde/{fname}"] = cf.read()
+    if os.path.isdir("data/wallpapers"):
+        for fname in sorted(os.listdir("data/wallpapers")):
+            if not fname.endswith(".py"):
+                dest = f"usr/share/wallpapers/{fname}"
+                ensure_parent_dirs(dest)
+                with open(os.path.join("data/wallpapers", fname), "rb") as wf:
+                    sample_files[dest] = wf.read()
+    # NetSurf's resources (Messages, stylesheets, Choices), collected by
+    # ports/netsurf/build.sh.
+    netsurf_res = os.path.join("bin", "netsurf", "res")
+    if os.path.isdir(netsurf_res):
+        for fname in sorted(os.listdir(netsurf_res)):
+            dest = f"usr/share/netsurf/{fname}"
+            ensure_parent_dirs(dest)
+            with open(os.path.join(netsurf_res, fname), "rb") as nf:
+                sample_files[dest] = nf.read()
+    for header in ("libcykgfx/include/cykgfx.h", "libcykwin/include/cykwin.h", "libcykwin/include/cykwin_protocol.h",
+                   "libcykwin/include/cykui.h"):
+        if os.path.isfile(header):
+            with open(header, "rb") as hf:
+                sample_files["usr/include/" + os.path.basename(header)] = hf.read()
+
     for src_path, dest_path in [
+        ("bin/libcykgfx.a", "usr/lib/libcykgfx.a"),
+        ("bin/libcykwin.a", "usr/lib/libcykwin.a"),
+        ("bin/libpng.a", "usr/lib/libpng.a"),
+        ("bin/libjpeg.a", "usr/lib/libjpeg.a"),
+        ("bin/libwebp.a", "usr/lib/libwebp.a"),
+        ("bin/libz.a", "usr/lib/libz.a"),
         ("bin/libc.a", "usr/lib/libc.a"),
         ("bin/libc_objs/crt0.o", "usr/lib/crt0.o"),
         ("toolchain/cykos-high.ld", "usr/lib/cykos-high.ld"),

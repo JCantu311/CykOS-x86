@@ -27,12 +27,7 @@
 #include "tsf.h"
 #include "m_argv.h"
 
-#define SYS_GET_TICKS_MS        201
-#define SYS_SOUND_STREAM_OPEN   234
-#define SYS_SOUND_STREAM_WRITE  235
-#define SYS_SOUND_STREAM_QUEUED 236
-#define SYS_SOUND_STREAM_CLOSE  237
-#define SYS_SOUND_SPEAKER       238
+#include <cykos/syscall.h>
 
 static int sys3(int n, int a, int b, int c) {
     int r;

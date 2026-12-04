@@ -2,6 +2,7 @@
 #include "permissions.h"
 #include "vfs.h"
 #include "cykastd.h"
+#include "random.h"
 
 #define ACCOUNT_LIMIT 32
 #define ACCOUNT_MAGIC 0x43594131u
@@ -20,7 +21,6 @@ typedef struct {
 
 static account_record_t g_accounts[ACCOUNT_LIMIT];
 static unsigned int g_count;
-static unsigned int g_salt_counter;
 
 /* Compact SHA-256 implementation used only for stored password verifiers. */
 static const unsigned int K[64] = {
@@ -77,8 +77,11 @@ static int persist_accounts(void) {
     /* Keep password verifiers readable only by root. */
     return permissions_chmod(ACCOUNT_DB, 0600u);
 }
+/* Callers must pass at most ACCOUNT_PASSWORD_MAX bytes (sized buffers below). */
 static void password_digest(const char* password,const unsigned char salt[16],unsigned char out[32]) {
-    unsigned char buffer[80], digest[32]; unsigned int length=(unsigned int)strlen(password);
+    unsigned char buffer[PASSWORD_SALT_SIZE + ACCOUNT_PASSWORD_MAX], digest[32];
+    unsigned int length=(unsigned int)strnlen(password, ACCOUNT_PASSWORD_MAX + 1u);
+    if (length > ACCOUNT_PASSWORD_MAX) length = ACCOUNT_PASSWORD_MAX;
     memcpy(buffer,salt,16);memcpy(buffer+16,password,length);sha256_password(buffer,16+length,digest);
     for(unsigned int i=1;i<PASSWORD_ROUNDS;i++){memcpy(buffer,salt,16);memcpy(buffer+16,digest,32);sha256_password(buffer,48,digest);}
     memcpy(out,digest,32);
@@ -99,6 +102,6 @@ int accounts_lookup(const char* name,unsigned int* uid,unsigned int* gid,unsigne
 int accounts_create(const char* name,unsigned int uid,unsigned int gid,unsigned int flags){if(permissions_uid()!=0||!valid_name(name)||uid==0||uid>0x7fffffffu||find_account(name)>=0||g_count>=ACCOUNT_LIMIT)return -1;for(unsigned int i=0;i<g_count;i++)if(g_accounts[i].uid==uid)return -1;account_record_t a;memset(&a,0,sizeof(a));memcpy(a.name,name,strlen(name)+1);a.uid=uid;a.gid=gid;a.flags=flags&ACCOUNT_FLAG_SUDO;g_accounts[g_count++]=a;if(persist_accounts()!=0){g_count--;memset(&g_accounts[g_count],0,sizeof(a));return -1;}return 0;}
 int accounts_delete(const char* name){if(permissions_uid()!=0)return -1;int i=find_account(name);if(i<0||g_accounts[i].uid==0)return -1;account_record_t removed=g_accounts[i];for(unsigned int j=(unsigned int)i+1;j<g_count;j++)g_accounts[j-1]=g_accounts[j];g_count--;memset(&g_accounts[g_count],0,sizeof(removed));if(persist_accounts()!=0){for(unsigned int j=g_count;j>(unsigned int)i;j--)g_accounts[j]=g_accounts[j-1];g_accounts[i]=removed;g_count++;return -1;}return 0;}
 int accounts_set_flags(const char* name,unsigned int flags){if(permissions_uid()!=0)return -1;int i=find_account(name);if(i<0||g_accounts[i].uid==0)return -1;unsigned int old=g_accounts[i].flags;g_accounts[i].flags=flags&ACCOUNT_FLAG_SUDO;if(persist_accounts()!=0){g_accounts[i].flags=old;return -1;}return 0;}
-int accounts_set_password(const char* name,const char* password){int i=find_account(name);if(i<0||!password)return -1;unsigned int len=(unsigned int)strlen(password);if(!len||len>ACCOUNT_PASSWORD_MAX)return -1;if(permissions_uid()!=0&&permissions_uid()!=g_accounts[i].uid)return -1;account_record_t old=g_accounts[i];unsigned int tsc_lo=0,tsc_hi=0;__asm__ volatile("rdtsc":"=a"(tsc_lo),"=d"(tsc_hi));unsigned int seed[4]={tsc_lo,tsc_hi,++g_salt_counter,g_accounts[i].uid};for(unsigned int j=0;j<16;j++)g_accounts[i].salt[j]=(unsigned char)(seed[j%4]>>(8*(j%4)));password_digest(password,g_accounts[i].salt,g_accounts[i].hash);g_accounts[i].has_password=1;if(persist_accounts()!=0){g_accounts[i]=old;return -1;}return 0;}
+int accounts_set_password(const char* name,const char* password){int i=find_account(name);if(i<0||!password)return -1;unsigned int len=(unsigned int)strlen(password);if(!len||len>ACCOUNT_PASSWORD_MAX)return -1;if(permissions_uid()!=0&&permissions_uid()!=g_accounts[i].uid)return -1;account_record_t old=g_accounts[i];random_get_bytes(g_accounts[i].salt,PASSWORD_SALT_SIZE);password_digest(password,g_accounts[i].salt,g_accounts[i].hash);g_accounts[i].has_password=1;if(persist_accounts()!=0){g_accounts[i]=old;return -1;}return 0;}
 int accounts_has_password(const char* name){int i=find_account(name);if(i<0)return -1;return g_accounts[i].has_password?1:0;}
-int accounts_authenticate(const char* name,const char* password){int i=find_account(name);if(i<0||!password||!g_accounts[i].has_password)return -1;unsigned char digest[32];password_digest(password,g_accounts[i].salt,digest);unsigned int diff=0;for(unsigned int j=0;j<32;j++)diff|=(unsigned int)(digest[j]^g_accounts[i].hash[j]);return diff? -1:0;}
+int accounts_authenticate(const char* name,const char* password){int i=find_account(name);if(i<0||!password||!g_accounts[i].has_password||strnlen(password,ACCOUNT_PASSWORD_MAX+1u)>ACCOUNT_PASSWORD_MAX)return -1;unsigned char digest[32];password_digest(password,g_accounts[i].salt,digest);unsigned int diff=0;for(unsigned int j=0;j<32;j++)diff|=(unsigned int)(digest[j]^g_accounts[i].hash[j]);return diff? -1:0;}

@@ -4,8 +4,6 @@
 #include <errno.h>
 #include "syscall.h"
 
-#define SYS_GETRANDOM 355
-
 ssize_t getrandom(void* buffer, size_t length, unsigned int flags) {
     unsigned char* p = buffer;
     size_t done = 0;

@@ -1,3 +1,7 @@
 # CykOS startup commands for CykShell.
 # Put one normal CykShell command on each line; lines beginning with # are ignored.
 # Commands run after the shell banner and before the first prompt.
+
+# Start the desktop at login when /etc/cykde/session.conf says
+# "start_at_boot = yes" (the Settings program can change it).
+startde --boot

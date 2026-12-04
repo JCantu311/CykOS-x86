@@ -89,7 +89,7 @@ static int ahci_dma_address(const void* pointer, unsigned int* address) {
 
 static int ahci_issue(unsigned char opcode, unsigned int lba,
                       unsigned short count, void* buffer, int write) {
-    if (!g_ahci_initialized || !count) return -1;
+    if (!g_ahci_initialized || (!count && buffer)) return -1;
     unsigned int byte_count = (unsigned int)count * AHCI_SECTOR_BYTES;
     unsigned int buffer_address = 0;
     if (buffer && ahci_dma_address(buffer, &buffer_address) != 0) return -1;
@@ -223,4 +223,10 @@ int ahci_write_sectors(unsigned int lba, unsigned char count,
         (unsigned int)count > g_ahci_sectors - lba) return -1;
     if (ahci_issue(0x35, lba, count, (void*)buffer, 1) != 0) return -1;
     return ahci_issue(0xEA, 0, 1, 0, 0); /* FLUSH CACHE EXT */
+}
+
+/* FLUSH CACHE: makes completed writes durable. */
+int ahci_flush(void) {
+    if (!g_ahci_initialized) return -1;
+    return ahci_issue(0xE7, 0, 0, (void*)0, 0);
 }

@@ -10,6 +10,9 @@
 #include "gdt.h"
 #include "permissions.h"
 #include "sched.h"
+#include "e820.h"
+#include "shm.h"
+#include "../../libc/include/cykos/errno.h"
 
 #define USERCMDS_FILE     "/ETC/USERCMDS.LST"
 #define USERCMDS_FALLBACK "/ETC/USERCMDS.TXT"
@@ -33,9 +36,16 @@
 #define USER_APP_HEAP_BASE 0x800000
 #define USER_MMAP_BASE     0x1800000u
 #define USER_MMAP_LIMIT    0x2000000u
+#define USER_DEVICE_MAP_BASE  0x40000000u /* framebuffer mappings of ordinary apps */
+#define USER_DEVICE_MAP_LIMIT 0x50000000u
+#define USER_SHM_MAP_BASE  0x50000000u /* shared memory mappings of ordinary apps */
+#define USER_SHM_MAP_LIMIT 0x5C000000u
 #define USER_HIGH_ELF_MIN  0x04000000u
 #define USER_HIGH_ELF_LIMIT 0x30000000u
-#define USER_HIGH_MMAP_BASE 0x5C000000u
+/* mmap, shared memory and framebuffer mappings of high-address programs
+ * (~496 MiB: a window server maps every client's buffers); their heap may
+ * grow from the end of the ELF up to here (~960 MiB). */
+#define USER_HIGH_MMAP_BASE 0x40000000u
 #define USER_HIGH_MMAP_LIMIT 0x5EFF0000u
 #define USER_HIGH_STACK_BASE 0x5F000000u
 #define USER_HIGH_STACK_SIZE 0x00100000u /* 1 MiB stack for large toolchains (GCC) */
@@ -775,7 +785,6 @@ static user_process_t* usercmd_active_process(void) {
 #define g_user_process (*usercmd_active_process())
 
 /* PID 1 is reserved for the kernel/shell; user applications start at 2. */
-static unsigned int g_next_user_pid = 2;
 static unsigned int g_usercmd_saved_esp = 0;
 static unsigned int g_usercmd_saved_ebp = 0;
 static unsigned int g_usercmd_saved_ebx = 0;
@@ -794,6 +803,7 @@ static registers_t* volatile g_usercmd_abort_regs;
 static unsigned int g_usercmd_image_base;
 static unsigned int g_usercmd_image_size;
 static void usercmd_print_hex(unsigned int value);
+static unsigned int usercmd_app_heap_capacity(void);
 static volatile unsigned int g_usercmd_user_entry;
 static volatile unsigned int g_usercmd_user_esp;
 static volatile unsigned int g_usercmd_user_exit_trampoline;
@@ -818,8 +828,27 @@ void usercmd_request_app_abort(void) {
         g_usercmd_abort_requested = 1;
 }
 
+int usercmd_kill_process(unsigned int pid, int exit_status) {
+    if (!pid) return -1;
+    if (g_usercmd_app_started && pid == g_user_process.pid && sched_current_pid() != pid) {
+        usercmd_request_app_abort();   /* the foreground program: stopped as Ctrl+C would */
+        return 0;
+    }
+    return sched_kill_task(pid, exit_status);
+}
+
+int usercmd_app_abort_pending(void) {
+    return g_usercmd_abort_requested;
+}
+
+int usercmd_wait_interrupted(void) {
+    if (sched_current_kill_requested()) return 1;
+    return sched_current_pid() <= 1u && g_usercmd_abort_requested;
+}
+
 void usercmd_apply_pending_app_abort(registers_t* regs) {
     if (!regs || (regs->cs & 3u) == 0 || !g_usercmd_abort_requested) return;
+    if (sched_current_pid() > 1u) return;   /* leave it for the foreground program */
     g_usercmd_abort_requested = 0;
     (void)usercmd_redirect_user_irq(regs);
 }
@@ -1101,6 +1130,9 @@ static __attribute__((naked, noreturn)) void usercmd_enter_user_mode(void) {
 int usercmd_redirect_user_irq(registers_t* regs) {
     if (!regs || !g_usercmd_user_mode_active || !g_usercmd_user_exit_trampoline)
         return 0;
+    /* Only the foreground program's frame may be redirected: a forked
+     * child interrupted here would be ended in its parent's place. */
+    if (sched_current_pid() > 1u) return 0;
     regs->eip = g_usercmd_user_exit_trampoline;
     regs->eax = 130;
     regs->eflags &= ~(1u << 9);
@@ -1281,18 +1313,18 @@ int exec_user_command(const char* cmd_name, const char* args) {
             }
             target_file[i] = '\0';
         } else {
-            char name_buf[16];
-            int i = 0;
-            while (cmd_name[i] && cmd_name[i] != '.' && i < 8) {
-                name_buf[i] = cmd_name[i];
-                i++;
-            }
-            name_buf[i] = '\0';
-
-            // Try <cmd>.BIN
-            char test_bin[16];
+            /* <cmd>.BIN, then <cmd>.COM, in the current directory, /USR/BIN
+             * and the legacy directory. Names are not limited to 8.3. */
+            char test_bin[64];
             int j = 0;
-            while (name_buf[j]) { test_bin[j] = name_buf[j]; j++; }
+            while (cmd_name[j] && cmd_name[j] != '.' && j < (int)sizeof(test_bin) - 5) {
+                test_bin[j] = cmd_name[j];
+                j++;
+            }
+            if (cmd_name[j] && cmd_name[j] != '.') {   /* name too long */
+                g_usercmd_active = 0;
+                return 0;
+            }
             test_bin[j++] = '.';
             test_bin[j++] = 'B';
             test_bin[j++] = 'I';
@@ -1506,12 +1538,35 @@ int exec_user_command(const char* cmd_name, const char* args) {
                 print_string("\n");
                 return 1;
             }
+            /* Importing kernel functions means running in ring 0 with full
+             * control of the machine, which only root may do. */
+            if (has_kernel_import && permissions_uid() != 0) {
+                usercmd_cleanup_vm_space();
+                free(staged_image);
+                staged_image = (unsigned char*)0;
+                g_usercmd_active = 0;
+                print_color_string("CykShell: only root may run programs that import kernel functions: ", VGA_RED);
+                print_string(target_file);
+                print_string("\n");
+                return 1;
+            }
             use_user_mode = elf_type == ELF_ET_EXEC ||
                             (elf_type == ELF_ET_DYN && !has_kernel_import);
             g_usercmd_image_base = (unsigned int)dest;
             g_usercmd_image_size = elf_type == ELF_ET_DYN
                 ? USER_DYNAMIC_APP_MAX_SIZE : USER_APP_MAX_SIZE;
         } else {
+            /* Flat binaries run in ring 0 like the shell; only root may. */
+            if (permissions_uid() != 0) {
+                usercmd_cleanup_vm_space();
+                free(staged_image);
+                staged_image = (unsigned char*)0;
+                g_usercmd_active = 0;
+                print_color_string("CykShell: only root may run flat (non-ELF) binaries: ", VGA_RED);
+                print_string(target_file);
+                print_string("\n");
+                return 1;
+            }
             if (app_entry.size > USER_APP_MAX_SIZE) {
                 usercmd_cleanup_vm_space();
                 free(staged_image);
@@ -1531,9 +1586,11 @@ int exec_user_command(const char* cmd_name, const char* args) {
         staged_image = (unsigned char*)0;
     }
 
-    // Tokenize arguments into standard (int argc, char** argv)
-    #define MAX_APP_ARGS 16
-    static char s_arg_buf[256];
+    /* Split the argument string into words like a POSIX shell: quotes may
+     * appear anywhere in a word ('it''s' and a"b c"d are one word each),
+     * backslash escapes the next character outside single quotes. */
+    #define MAX_APP_ARGS 64
+    static char s_arg_buf[1024];
     static char* s_argv[MAX_APP_ARGS + 1];
     int argc = 0;
 
@@ -1541,39 +1598,27 @@ int exec_user_command(const char* cmd_name, const char* args) {
     s_argv[argc++] = (char*)cmd_name;
 
     if (args && args[0] != '\0') {
-        int i = 0;
-        while (args[i] != '\0' && i < (int)sizeof(s_arg_buf) - 1) {
-            s_arg_buf[i] = args[i];
-            i++;
-        }
-        s_arg_buf[i] = '\0';
-
-        char* p = s_arg_buf;
-        while (*p != '\0' && argc < MAX_APP_ARGS) {
-            while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
-                *p = '\0';
-                p++;
+        const char* in = args;
+        unsigned int out = 0;
+        while (*in && argc < MAX_APP_ARGS) {
+            while (*in == ' ' || *in == '\t' || *in == '\r' || *in == '\n') in++;
+            if (!*in || out >= sizeof(s_arg_buf) - 1) break;
+            s_argv[argc++] = &s_arg_buf[out];
+            char quote = 0;
+            while (*in && (quote || (*in != ' ' && *in != '\t' && *in != '\r' && *in != '\n'))) {
+                char c = *in++;
+                if (quote) {
+                    if (c == quote) { quote = 0; continue; }
+                    if (quote == '"' && c == '\\' && (*in == '"' || *in == '\\' || *in == '$')) c = *in++;
+                } else if (c == '\'' || c == '"') {
+                    quote = c;
+                    continue;
+                } else if (c == '\\' && *in) {
+                    c = *in++;
+                }
+                if (out < sizeof(s_arg_buf) - 1) s_arg_buf[out++] = c;
             }
-            if (*p == '\0') break;
-
-            if (*p == '"' || *p == '\'') {
-                char quote = *p++;
-                s_argv[argc++] = p;
-                while (*p != '\0' && *p != quote) p++;
-                if (*p != '\0') {
-                    *p = '\0';
-                    p++;
-                }
-            } else {
-                s_argv[argc++] = p;
-                while (*p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
-                    p++;
-                }
-                if (*p != '\0') {
-                    *p = '\0';
-                    p++;
-                }
-            }
+            s_arg_buf[out++] = '\0';   /* out <= sizeof - 1 here */
         }
     }
     s_argv[argc] = (void*)0; // NULL termination
@@ -1592,8 +1637,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
     // Execute as standard 32-bit function: int main(int argc, char** argv)
     typedef int (*app_main_fn)(int, char**);
     void* app_stack = (void*)active_stack_base;
-    g_user_process.pid = g_next_user_pid++;
-    if (g_next_user_pid == 0) g_next_user_pid = 1;
+    g_user_process.pid = sched_alloc_pid();
     g_user_process.state = USER_PROCESS_RUNNING;
     g_user_process.exit_code = 0;
     g_user_process.parent_uid = permissions_uid();
@@ -1606,11 +1650,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
             ? (USER_HIGH_MMAP_BASE - high_heap_base) : 0;
     } else {
         g_user_process.heap_arena = (void*)USER_APP_HEAP_BASE;
-        unsigned int available = heap_get_usable_memory_end() > USER_APP_HEAP_BASE
-            ? heap_get_usable_memory_end() - USER_APP_HEAP_BASE : 0;
-        available &= ~0xFFFu;
-        g_user_process.heap_capacity = available < USER_APP_HEAP_MAX_SIZE
-            ? available : USER_APP_HEAP_MAX_SIZE;
+        g_user_process.heap_capacity = usercmd_app_heap_capacity();
     }
     g_user_process.heap_break = 0;
     heap_set_allocation_owner(g_user_process.pid);
@@ -1658,6 +1698,9 @@ int exec_user_command(const char* cmd_name, const char* args) {
     }
 
     asm volatile("usercmd_return_label:\n");
+    /* An app ended inside a system call (exit, Ctrl+C): the shell task is no
+     * longer in one. */
+    sched_syscall_leave();
     if (g_usercmd_user_mapping_active) {
         (void)usercmd_set_app_memory_access(0);
         g_usercmd_user_mapping_active = 0;
@@ -1672,6 +1715,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
     heap_set_allocation_owner(0);
     syscall_close_process_fds(g_user_process.pid);
     heap_free_allocations_by_owner(g_user_process.pid);
+    sched_orphan_children(g_user_process.pid);
     g_user_process.stack = (void*)0;
     g_user_process.heap_arena = (void*)0;
     g_user_process.heap_capacity = 0;
@@ -1680,8 +1724,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
         free(staged_image);
         staged_image = (unsigned char*)0;
     }
-    cyk_display_driver_t* dpy = modload_get_display_driver();
-    if (dpy && dpy->get_mode && dpy->get_mode() != 0) dpy->set_mode(0);
+    syscall_restore_console();
     syscall_flush_deferred_console();
     (void)app_ret;
 
@@ -1697,10 +1740,7 @@ void usercmd_terminate(int exit_code) {
     g_user_process.state = USER_PROCESS_EXITED;
 
     // If a graphics mode was left active, reset back to text mode (Mode 03h)
-    cyk_display_driver_t* dpy = modload_get_display_driver();
-    if (dpy && dpy->get_mode && dpy->get_mode() != 0) {
-        dpy->set_mode(0);
-    }
+    syscall_restore_console();
     syscall_flush_deferred_console();
     usercmd_reset_keyboard_state();
 
@@ -1732,10 +1772,7 @@ static __attribute__((noreturn, used)) void usercmd_abort_from_irq_impl(void) {
         g_user_process.state = USER_PROCESS_EXITED;
         g_usercmd_app_started = 0;
     }
-    cyk_display_driver_t* dpy = modload_get_display_driver();
-    if (dpy && dpy->get_mode && dpy->get_mode() != 0) {
-        dpy->set_mode(0);
-    }
+    syscall_restore_console();
     syscall_flush_deferred_console();
     usercmd_reset_keyboard_state();
     print_string("^C\n");
@@ -1789,8 +1826,7 @@ static __attribute__((noreturn, used)) void usercmd_abort_from_exception_impl(vo
         g_user_process.state = USER_PROCESS_EXITED;
         g_usercmd_app_started = 0;
     }
-    cyk_display_driver_t* dpy = modload_get_display_driver();
-    if (dpy && dpy->get_mode && dpy->get_mode() != 0) dpy->set_mode(0);
+    syscall_restore_console();
     syscall_flush_deferred_console();
     usercmd_reset_keyboard_state();
     print_color_string("Application stopped after CPU exception: vector ", VGA_RED);
@@ -1894,13 +1930,13 @@ void usercmd_clone_task_context(unsigned int child_pid, paging_space_t* child_sp
             available = context;
             break;
         }
+        /* Orphaned children are reaped without waitpid(); drop their state. */
+        if (context->used && !sched_pid_alive(context->pid))
+            usercmd_forget_task_context(context->pid);
         if (!context->used && !available) available = context;
     }
     if (!available) return;
-    unsigned int owner = usercmd_current_pid();
-    heap_set_allocation_owner(0);
-    user_process_t* child_process = (user_process_t*)malloc(sizeof(user_process_t));
-    heap_set_allocation_owner(owner);
+    user_process_t* child_process = (user_process_t*)kmalloc(sizeof(user_process_t));
     if (!child_process) return;
     *child_process = g_user_process;
     child_process->pid = child_pid;
@@ -1914,10 +1950,8 @@ void usercmd_forget_task_context(unsigned int pid) {
     for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
         usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
         if (context->used && context->pid == pid) {
-            heap_set_allocation_owner(0);
             free(context->process);
             memset(context, 0, sizeof(*context));
-            heap_set_allocation_owner(usercmd_current_pid());
             return;
         }
     }
@@ -2151,9 +2185,49 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     return 0;
 }
 
+#define USER_MAP_FIXED 0x10u
+
+/* Heap size for an ordinary app. With its own address space the pages come
+ * from the page allocator; a ring-0 app without one uses the physical memory
+ * at USER_APP_HEAP_BASE, which must then be usable RAM (UEFI firmware keeps
+ * ACPI data at 8 MiB). */
+static unsigned int usercmd_app_heap_capacity(void) {
+    unsigned int end = heap_get_usable_memory_end();
+    unsigned int available = end > USER_APP_HEAP_BASE ? end - USER_APP_HEAP_BASE : 0;
+    available &= ~0xFFFu;
+    if (available > USER_APP_HEAP_MAX_SIZE) available = USER_APP_HEAP_MAX_SIZE;
+    if (!g_user_process.vm_space) {
+        while (available && !e820_range_usable(USER_APP_HEAP_BASE, USER_APP_HEAP_BASE + available))
+            available = available > 0x100000u ? (available - 0x100000u) & ~0xFFFFFu : 0;
+    }
+    return available;
+}
+
+/* First address in [from, to) that starts `length` unmapped bytes, or 0. */
+static unsigned int usercmd_scan_mmap_hole(paging_space_t* space, unsigned int from,
+                                           unsigned int to, unsigned int length) {
+    unsigned int candidate = from;
+    while (candidate < to && to - candidate >= length) {
+        unsigned int used = paging_first_user_page(space, candidate, length);
+        if (!used) return candidate;
+        candidate = used + 4096u;
+    }
+    return 0;
+}
+
+/* Finds `length` unmapped bytes in [base, limit), preferring addresses after
+ * the previous mapping so freed holes are reused only once the window fills. */
+static unsigned int usercmd_find_mmap_hole(paging_space_t* space, unsigned int base,
+                                           unsigned int limit, unsigned int start,
+                                           unsigned int length) {
+    if (start < base || start >= limit) start = base;
+    unsigned int found = usercmd_scan_mmap_hole(space, start, limit, length);
+    if (!found && start > base) found = usercmd_scan_mmap_hole(space, base, limit, length);
+    return found;
+}
+
 unsigned int usercmd_mmap(unsigned int addr, unsigned int length, int prot, int flags) {
     (void)prot;
-    (void)flags;
     if (!length) return (unsigned int)-1;
 
     paging_space_t* space = sched_get_current_vm_space();
@@ -2165,29 +2239,74 @@ unsigned int usercmd_mmap(unsigned int addr, unsigned int length, int prot, int 
 
     unsigned int mmap_base = g_user_process.is_high_process ? USER_HIGH_MMAP_BASE : USER_MMAP_BASE;
     unsigned int mmap_limit = g_user_process.is_high_process ? USER_HIGH_MMAP_LIMIT : USER_MMAP_LIMIT;
+    if (aligned_len > mmap_limit - mmap_base) return (unsigned int)-1;
 
-    unsigned int target = addr ? (addr & ~4095u) : 0;
-    if (target == 0) {
-        if (g_user_process.mmap_next < mmap_base ||
-            g_user_process.mmap_next >= mmap_limit) {
-            g_user_process.mmap_next = mmap_base;
-        }
-        if (aligned_len > mmap_limit - g_user_process.mmap_next) {
-            return (unsigned int)-1;
-        }
-        target = g_user_process.mmap_next;
-        g_user_process.mmap_next += aligned_len;
-    } else {
-        if (target < mmap_base || target >= mmap_limit ||
-            aligned_len > mmap_limit - target) {
-            return (unsigned int)-1;
-        }
+    unsigned int target = addr & ~4095u;
+    int in_window = addr && target >= mmap_base && target < mmap_limit &&
+                    aligned_len <= mmap_limit - target;
+    if ((unsigned int)flags & USER_MAP_FIXED) {
+        /* MAP_FIXED replaces whatever is mapped there with fresh pages. */
+        if (!in_window || (addr & 4095u)) return (unsigned int)-1;
+        (void)paging_free_user_range(space, target, aligned_len);
+    } else if (!in_window || paging_first_user_page(space, target, aligned_len)) {
+        /* Without MAP_FIXED the address is only a hint. */
+        target = usercmd_find_mmap_hole(space, mmap_base, mmap_limit,
+                                        g_user_process.mmap_next, aligned_len);
+        if (!target) return (unsigned int)-1;
     }
 
     if (paging_alloc_user_range(space, target, aligned_len) != 0) {
+        (void)paging_free_user_range(space, target, aligned_len);
         return (unsigned int)-1;
     }
+    if (target + aligned_len > g_user_process.mmap_next || g_user_process.mmap_next >= mmap_limit)
+        g_user_process.mmap_next = target + aligned_len;
     return target;
+}
+
+/* Maps `length` bytes of device memory at `physical` into the current process
+ * and returns the user address, or 0. Ordinary apps get a window of their own
+ * above 32 MiB; high-address programs use their mmap window, since their heap
+ * may grow up to it. */
+unsigned int usercmd_map_device(unsigned int physical, unsigned int length) {
+    if (!length || (physical & 4095u)) return 0;
+    paging_space_t* space = sched_get_current_vm_space();
+    if (!space) space = paging_get_active_address_space();
+    if (!space) return 0;
+    unsigned int aligned_len = (length + 4095u) & ~4095u;
+    if (aligned_len < length) return 0;
+    unsigned int base = g_user_process.is_high_process ? USER_HIGH_MMAP_BASE : USER_DEVICE_MAP_BASE;
+    unsigned int limit = g_user_process.is_high_process ? USER_HIGH_MMAP_LIMIT : USER_DEVICE_MAP_LIMIT;
+    if (aligned_len > limit - base) return 0;
+    unsigned int target = usercmd_find_mmap_hole(space, base, limit, base, aligned_len);
+    if (!target || paging_map_user_device(space, target, physical, aligned_len) != 0) return 0;
+    return target;
+}
+
+/* Maps `length` bytes of shared memory object `id` from `offset`. Ordinary
+ * apps get a window of their own above the framebuffer window; high-address
+ * programs use their mmap window. Returns the address or -errno. */
+int usercmd_mmap_shared(unsigned int addr, unsigned int length, int flags, int id,
+                        unsigned int offset, int writable) {
+    paging_space_t* space = sched_get_current_vm_space();
+    if (!space) space = paging_get_active_address_space();
+    if (!space) return -ENODEV;   /* ring-0 compatibility apps have no address space */
+    unsigned int aligned_len = (length + 4095u) & ~4095u;
+    if (!length || aligned_len < length) return -EINVAL;
+    unsigned int base = g_user_process.is_high_process ? USER_HIGH_MMAP_BASE : USER_SHM_MAP_BASE;
+    unsigned int limit = g_user_process.is_high_process ? USER_HIGH_MMAP_LIMIT : USER_SHM_MAP_LIMIT;
+    if (aligned_len > limit - base) return -ENOMEM;
+    unsigned int target = addr & ~4095u;
+    int in_window = addr && target >= base && target < limit && aligned_len <= limit - target;
+    if ((unsigned int)flags & USER_MAP_FIXED) {
+        if (!in_window || (addr & 4095u)) return -EINVAL;
+        (void)paging_free_user_range(space, target, aligned_len);
+    } else if (!in_window || paging_first_user_page(space, target, aligned_len)) {
+        target = usercmd_find_mmap_hole(space, base, limit, base, aligned_len);
+        if (!target) return -ENOMEM;
+    }
+    int r = shm_map(space, id, target, offset, aligned_len, writable);
+    return r < 0 ? r : (int)target;
 }
 
 int usercmd_munmap(unsigned int addr, unsigned int length) {
@@ -2197,8 +2316,10 @@ int usercmd_munmap(unsigned int addr, unsigned int length) {
     if (!space) return -1;
     unsigned int mmap_base = g_user_process.is_high_process ? USER_HIGH_MMAP_BASE : USER_MMAP_BASE;
     unsigned int mmap_limit = g_user_process.is_high_process ? USER_HIGH_MMAP_LIMIT : USER_MMAP_LIMIT;
-    if (addr < mmap_base || addr >= mmap_limit ||
-        length > mmap_limit - addr) return -1;
+    int in_mmap = addr >= mmap_base && addr < mmap_limit && length <= mmap_limit - addr;
+    int in_shm = !g_user_process.is_high_process && addr >= USER_SHM_MAP_BASE &&
+                 addr < USER_SHM_MAP_LIMIT && length <= USER_SHM_MAP_LIMIT - addr;
+    if (!in_mmap && !in_shm) return -1;
     return paging_free_user_range(space, addr, length);
 }
 
@@ -2206,10 +2327,7 @@ static int usercmd_ensure_app_heap(unsigned int minimum_capacity) {
     if (g_user_process.heap_arena) {
         return minimum_capacity <= g_user_process.heap_capacity ? 0 : -1;
     }
-    unsigned int available = heap_get_usable_memory_end() > USER_APP_HEAP_BASE
-        ? heap_get_usable_memory_end() - USER_APP_HEAP_BASE : 0;
-    available &= ~0xFFFu;
-    if (available > USER_APP_HEAP_MAX_SIZE) available = USER_APP_HEAP_MAX_SIZE;
+    unsigned int available = usercmd_app_heap_capacity();
     if (minimum_capacity > available) return -1;
     g_user_process.heap_arena = (void*)USER_APP_HEAP_BASE;
     g_user_process.heap_capacity = available;

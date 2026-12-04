@@ -1,0 +1,35 @@
+--- a/wget-1.25.0/src/openssl.c	2026-12-03 12:09:37.448590465 -0600
++++ b/wget-1.25.0/src/openssl.c	2026-12-03 12:09:37.449698771 -0600
+@@ -170,6 +170,16 @@
+ /* SSL has been initialized */
+ static int ssl_true_initialized = 0;
+ 
++#ifdef __cykos__
++static int
++cykos_accept_verify_result (int preverify_ok, X509_STORE_CTX *ctx)
++{
++  (void) preverify_ok;
++  (void) ctx;
++  return 1;
++}
++#endif
++
+ /* Create an SSL Context and set default paths etc.  Called the first
+    time an HTTP download is attempted.
+ 
+@@ -392,7 +402,15 @@
+      certificate is invalid.  We verify the certificate separately in
+      ssl_check_certificate, which provides much better diagnostics
+      than examining the error stack after a failed SSL_connect.  */
++#ifdef __cykos__
++  /* CykOS: wolfSSL does not verify the chain at all under SSL_VERIFY_NONE,
++     so SSL_get_verify_result would always report success.  Verify, but
++     accept every result: the handshake completes as with OpenSSL, and
++     ssl_check_certificate decides as usual.  */
++  SSL_CTX_set_verify (ssl_ctx, SSL_VERIFY_PEER, cykos_accept_verify_result);
++#else
+   SSL_CTX_set_verify (ssl_ctx, SSL_VERIFY_NONE, NULL);
++#endif
+ 
+   /* Use the private key from the cert file unless otherwise specified. */
+   if (opt.cert_file && !opt.private_key)

@@ -1,4 +1,5 @@
 #include "cykastd.h"
+#include "heap.h"
 #include "modload.h"
 #include "vfs.h"
 #include "usb.h"
@@ -40,10 +41,59 @@ int bootlog_flush(const char* filepath) {
 
 static int cursor_x = 0;
 static int cursor_y = 0;
+
+/* RAM copy of the VGA text screen. Reading text VRAM is slow (uncached video
+ * memory; under virtualization every read is a trap), so scrolling and cell
+ * queries read the copy and every write goes to both. Code that changes VRAM
+ * behind the console's back (mode switches, ring-0 programs) calls
+ * console_text_changed(), and the copy is reloaded on next use. */
+static unsigned short g_text_shadow[VGA_WIDTH * VGA_HEIGHT] __attribute__((aligned(4)));
+static int g_text_shadow_valid;
+static int g_hw_cursor_pos = -1;
+
+static unsigned short* text_shadow(void) {
+    if (!g_text_shadow_valid) {
+        const volatile unsigned short* vga = (const volatile unsigned short*)VGA_ADDRESS;
+        for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++) g_text_shadow[i] = vga[i];
+        g_text_shadow_valid = 1;
+    }
+    return g_text_shadow;
+}
+
+static inline void text_write(int index, unsigned short value) {
+    text_shadow()[index] = value;
+    ((volatile unsigned short*)VGA_ADDRESS)[index] = value;
+}
+
+void console_text_changed(void) {
+    g_text_shadow_valid = 0;
+    g_hw_cursor_pos = -1;
+}
+
+/* While a graphics mode owns the screen the console must not touch video
+ * memory: text VRAM aliases the start of a Bochs framebuffer, and the UEFI
+ * console draws into it directly. Output is held (with its colour) and
+ * written out by console_flush_held() once text is back. */
+#define CONSOLE_HELD_CAPACITY 2048u
+typedef struct { char character; unsigned char color; } console_held_t;
+static int g_console_suspended;
+static console_held_t* g_console_held;
+static unsigned int g_console_held_length;
+
+void console_set_suspended(int suspended) {
+    if (suspended && !g_console_held)
+        g_console_held = (console_held_t*)kmalloc(CONSOLE_HELD_CAPACITY * sizeof(console_held_t));
+    g_console_suspended = suspended ? 1 : 0;
+}
+
+int console_is_suspended(void) {
+    return g_console_suspended;
+}
 static volatile unsigned int* g_uefi_framebuffer;
 static unsigned int g_uefi_framebuffer_pitch;
 static unsigned int g_uefi_framebuffer_width;
 static unsigned int g_uefi_framebuffer_height;
+static int g_uefi_framebuffer_xrgb;   /* pixels are 0x00RRGGBB */
 /* The BIOS image has no Multiboot2 handoff object. Keep a zero default there;
  * the UEFI entry object provides the strong definition used by its image. */
 __attribute__((weak)) unsigned int multiboot_info_pointer = 0;
@@ -107,6 +157,12 @@ void uefi_console_init(void) {
             unsigned int length = pitch * height;
             if (address > 0xFFFFFFFFu - length ||
                 paging_map_mmio_range(address, length) != 0) return;
+            /* A framebuffer in RAM (ramfb, some laptops) must never be
+             * handed out by the page allocator. */
+            paging_reserve_physical(address, length);
+            /* Direct RGB with red at bit 16, green at 8 and blue at 0. */
+            g_uefi_framebuffer_xrgb = size >= 38u && bytes[29] == 1 && bytes[32] == 16 && bytes[33] == 8 &&
+                                      bytes[34] == 8 && bytes[35] == 8 && bytes[36] == 0 && bytes[37] == 8;
             g_uefi_framebuffer = (volatile unsigned int*)address;
             g_uefi_framebuffer_pitch = pitch;
             g_uefi_framebuffer_width = width;
@@ -115,6 +171,16 @@ void uefi_console_init(void) {
         }
         cursor += (size + 7u) & ~7u;
     }
+}
+
+int console_firmware_framebuffer(unsigned int* address, unsigned int* pitch, unsigned int* width,
+                                 unsigned int* height) {
+    if (!g_uefi_framebuffer || !g_uefi_framebuffer_xrgb) return -1;
+    if (address) *address = (unsigned int)g_uefi_framebuffer;
+    if (pitch) *pitch = g_uefi_framebuffer_pitch;
+    if (width) *width = g_uefi_framebuffer_width;
+    if (height) *height = g_uefi_framebuffer_height;
+    return 0;
 }
 
 static unsigned int framebuffer_text_x(void) {
@@ -186,8 +252,10 @@ static void framebuffer_clear(void) {
 }
 
 void update_hardware_cursor(void) {
-    if (g_uefi_framebuffer) return;
+    if (g_uefi_framebuffer || g_console_suspended) return;
     unsigned short pos = (cursor_y * VGA_WIDTH) + cursor_x;
+    if ((int)pos == g_hw_cursor_pos) return;   /* port writes are slow */
+    g_hw_cursor_pos = pos;
 
     outb(0x3D4, 0x0F);
     outb(0x3D5, (unsigned char)(pos & 0xFF));
@@ -196,8 +264,9 @@ void update_hardware_cursor(void) {
 }
 
 void enable_hardware_cursor(void) {
-    if (g_uefi_framebuffer) return;
+    if (g_uefi_framebuffer || g_console_suspended) return;
     // Enable standard underline cursor (scanlines 14 to 15 in 16-line font)
+    g_hw_cursor_pos = -1;
     outb(0x3D4, 0x0A);
     outb(0x3D5, (inb(0x3D5) & 0xC0) | 14);
 
@@ -223,18 +292,16 @@ void set_cursor_pos(int x, int y) {
 }
 
 void clear_screen(void) {
+    if (g_console_suspended) return;
     if (g_uefi_framebuffer) {
         framebuffer_clear();
         cursor_x = 0;
         cursor_y = 0;
         return;
     }
-    unsigned short* vga = (unsigned short*)VGA_ADDRESS;
     unsigned short blank = (CONSOLE_COLOR << 8) | ' ';
-    
-    for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++) {
-        vga[i] = blank;
-    }
+    g_text_shadow_valid = 1;   /* fully rewritten below */
+    for (int i = 0; i < VGA_WIDTH * VGA_HEIGHT; i++) text_write(i, blank);
     
     cursor_x = 0;
     cursor_y = 0;
@@ -245,6 +312,7 @@ void clear_screen(void) {
 // The shell uses this after graphics applications that may have changed the
 // VGA palette while leaving the driver in an inconsistent mode state.
 void console_clear(void) {
+    if (g_console_suspended) return;   /* a graphics program owns the screen */
     if (g_uefi_framebuffer) {
         clear_screen();
         return;
@@ -252,6 +320,7 @@ void console_clear(void) {
     cyk_display_driver_t* display = modload_get_display_driver();
     if (display && display->set_mode) {
         display->set_mode(0);
+        console_text_changed();
         return; // set_mode(0) also clears the text screen
     }
     clear_screen();
@@ -276,20 +345,7 @@ static void scroll_screen(void) {
         cursor_y = VGA_HEIGHT - 1;
         return;
     }
-    unsigned short* vga = (unsigned short*)VGA_ADDRESS;
-    unsigned short blank = (CONSOLE_COLOR << 8) | ' ';
-
-    // Move rows 1-24 up to rows 0-23
-    for (int y = 1; y < VGA_HEIGHT; y++) {
-        for (int x = 0; x < VGA_WIDTH; x++) {
-            vga[(y - 1) * VGA_WIDTH + x] = vga[y * VGA_WIDTH + x];
-        }
-    }
-
-    // Clear the bottom boundary row
-    for (int x = 0; x < VGA_WIDTH; x++) {
-        vga[(VGA_HEIGHT - 1) * VGA_WIDTH + x] = blank;
-    }
+    console_scroll_rows(0, VGA_HEIGHT - 1, 1, CONSOLE_COLOR);
 
     cursor_y = VGA_HEIGHT - 1;
     update_hardware_cursor();
@@ -324,22 +380,21 @@ void console_get_size(int* columns, int* rows) {
 }
 
 void console_put_cell(int x, int y, unsigned char character, unsigned char attr) {
-    if (x < 0 || y < 0 || x >= VGA_WIDTH || y >= VGA_HEIGHT) return;
+    if (x < 0 || y < 0 || x >= VGA_WIDTH || y >= VGA_HEIGHT || g_console_suspended) return;
     if (g_uefi_framebuffer) {
         framebuffer_draw_cell(x, y, character, attr);
         return;
     }
-    volatile unsigned short* vga = (volatile unsigned short*)VGA_ADDRESS;
-    vga[y * VGA_WIDTH + x] = (unsigned short)(((unsigned short)attr << 8) | character);
+    text_write(y * VGA_WIDTH + x, (unsigned short)(((unsigned short)attr << 8) | character));
 }
 
 /* Returns (attr << 8) | character for a cell. The UEFI framebuffer console
  * keeps no text copy, so it reports blank cells. */
 unsigned int console_get_cell(int x, int y) {
-    if (x < 0 || y < 0 || x >= VGA_WIDTH || y >= VGA_HEIGHT || g_uefi_framebuffer)
+    if (x < 0 || y < 0 || x >= VGA_WIDTH || y >= VGA_HEIGHT || g_uefi_framebuffer ||
+        g_console_suspended)
         return ((unsigned int)CONSOLE_COLOR << 8) | ' ';
-    volatile unsigned short* vga = (volatile unsigned short*)VGA_ADDRESS;
-    return vga[y * VGA_WIDTH + x];
+    return text_shadow()[y * VGA_WIDTH + x];
 }
 
 /* Fills cells [x0, x1) of row y. */
@@ -355,7 +410,7 @@ void console_fill_row(int y, int x0, int x1, unsigned char attr) {
 void console_scroll_rows(int top, int bottom, int lines, unsigned char attr) {
     if (top < 0) top = 0;
     if (bottom >= VGA_HEIGHT) bottom = VGA_HEIGHT - 1;
-    if (top > bottom || lines == 0) return;
+    if (top > bottom || lines == 0 || g_console_suspended) return;
     int height = bottom - top + 1;
     int count = lines < 0 ? -lines : lines;
     if (count > height) count = height;
@@ -374,16 +429,21 @@ void console_scroll_rows(int top, int bottom, int lines, unsigned char attr) {
                         base + ((unsigned int)top * 16u + r) * pitch, pitch);
         }
     } else {
-        volatile unsigned short* vga = (volatile unsigned short*)VGA_ADDRESS;
+        /* Read the RAM copy, write both: no reads from video memory. */
+        unsigned short* shadow = text_shadow();
+        volatile unsigned int* vga = (volatile unsigned int*)VGA_ADDRESS;
         if (lines > 0) {
-            for (int y = top; y + count <= bottom; y++)
-                for (int x = 0; x < VGA_WIDTH; x++)
-                    vga[y * VGA_WIDTH + x] = vga[(y + count) * VGA_WIDTH + x];
+            memmove(shadow + top * VGA_WIDTH, shadow + (top + count) * VGA_WIDTH,
+                    (unsigned int)(height - count) * VGA_WIDTH * 2u);
         } else {
-            for (int y = bottom; y - count >= top; y--)
-                for (int x = 0; x < VGA_WIDTH; x++)
-                    vga[y * VGA_WIDTH + x] = vga[(y - count) * VGA_WIDTH + x];
+            memmove(shadow + (top + count) * VGA_WIDTH, shadow + top * VGA_WIDTH,
+                    (unsigned int)(height - count) * VGA_WIDTH * 2u);
         }
+        /* Rows that received moved text; the vacated rows are blanked below. */
+        int first = lines > 0 ? top : top + count;
+        int last = lines > 0 ? bottom - count : bottom;
+        const unsigned int* cells = (const unsigned int*)shadow;
+        for (int i = first * VGA_WIDTH / 2; i < (last + 1) * VGA_WIDTH / 2; i++) vga[i] = cells[i];
     }
     int first_blank = lines > 0 ? bottom - count + 1 : top;
     for (int y = first_blank; y < first_blank + count; y++)
@@ -391,16 +451,23 @@ void console_scroll_rows(int top, int bottom, int lines, unsigned char attr) {
 }
 
 void console_set_cursor_visible(int visible) {
-    if (g_uefi_framebuffer) return;
+    if (g_uefi_framebuffer || g_console_suspended) return;
     outb(0x3D4, 0x0A);
     unsigned char start = inb(0x3D5);
     start = visible ? (unsigned char)(start & ~0x20u) : (unsigned char)(start | 0x20u);
     outb(0x3D5, start);
 }
 
-void print_char(char c) {
-    bootlog_append_char(c);
-    unsigned short* vga = (unsigned short*)VGA_ADDRESS;
+/* Writes one character in `color` without moving the hardware cursor. */
+static void console_emit(char c, unsigned char color) {
+    if (g_console_suspended) {
+        if (g_console_held && g_console_held_length < CONSOLE_HELD_CAPACITY) {
+            g_console_held[g_console_held_length].character = c;
+            g_console_held[g_console_held_length].color = color;
+            g_console_held_length++;
+        }
+        return;
+    }
 
     if (c == '\n') {
         cursor_x = 0;
@@ -409,13 +476,13 @@ void print_char(char c) {
         if (cursor_x > 0) {
             cursor_x--;
             int index = (cursor_y * VGA_WIDTH) + cursor_x;
-            if (g_uefi_framebuffer) framebuffer_draw_char(' ', CONSOLE_COLOR);
-            else vga[index] = (CONSOLE_COLOR << 8) | ' ';
+            if (g_uefi_framebuffer) framebuffer_draw_char(' ', color);
+            else text_write(index, (unsigned short)((color << 8) | ' '));
         }
     } else {
         int index = (cursor_y * VGA_WIDTH) + cursor_x;
-        if (g_uefi_framebuffer) framebuffer_draw_char(c, CONSOLE_COLOR);
-        else vga[index] = (CONSOLE_COLOR << 8) | (unsigned char)c;
+        if (g_uefi_framebuffer) framebuffer_draw_char(c, color);
+        else text_write(index, (unsigned short)((color << 8) | (unsigned char)c));
         cursor_x++;
     }
 
@@ -427,47 +494,44 @@ void print_char(char c) {
     if (cursor_y >= VGA_HEIGHT) {
         scroll_screen();
     }
+}
 
+static void put_char_raw(char c) {
+    bootlog_append_char(c);
+    console_emit(c, CONSOLE_COLOR);
+}
+
+/* Writes the output held while the console was suspended. */
+void console_flush_held(void) {
+    if (g_console_suspended || !g_console_held_length) return;
+    unsigned int length = g_console_held_length;
+    g_console_held_length = 0;
+    for (unsigned int i = 0; i < length; i++)
+        console_emit(g_console_held[i].character, g_console_held[i].color);
+    update_hardware_cursor();
+}
+
+void print_char(char c) {
+    put_char_raw(c);
     update_hardware_cursor();
 }
 
 void print_string(const char* str) {
     if (!str) return;
-    for (int i = 0; str[i] != '\0'; i++) {
-        print_char(str[i]);
-    }
+    for (int i = 0; str[i] != '\0'; i++) put_char_raw(str[i]);
+    update_hardware_cursor();
 }
 
 void print_color_string(const char* str, unsigned char txt_color) {
     if (!str) return;
     bootlog_append_string(str);
-    unsigned short* vga = (unsigned short*)VGA_ADDRESS;
-    unsigned short full_char = (unsigned short)txt_color << 8;
-    const char* p = str;
-
-    while (*p != '\0') {
-        if (*p == '\n') {
-            cursor_x = 0;
-            cursor_y++;
-        } else {
-            int index = (cursor_y * VGA_WIDTH) + cursor_x;
-            if (g_uefi_framebuffer) framebuffer_draw_char(*p, txt_color);
-            else vga[index] = full_char | (unsigned char)*p;
-            cursor_x++;
-        }
-
-        if (cursor_x >= VGA_WIDTH) {
-            cursor_x = 0;
-            cursor_y++;
-        }
-
-        if (cursor_y >= VGA_HEIGHT) {
-            scroll_screen();
-        }
-        p++;
-    }
-
+    for (const char* p = str; *p != '\0'; p++) console_emit(*p, txt_color);
     update_hardware_cursor();
+}
+
+int strcmp(const char* a, const char* b) {
+    while (*a && *a == *b) { a++; b++; }
+    return (unsigned char)*a - (unsigned char)*b;
 }
 
 int strncmp(const char* str1, const char* str2, size_t n) {
@@ -487,6 +551,12 @@ size_t strlen(const char* str) {
     while (str && str[len] != '\0') {
         len++;
     }
+    return len;
+}
+
+size_t strnlen(const char* str, size_t max_len) {
+    size_t len = 0;
+    while (str && len < max_len && str[len] != '\0') len++;
     return len;
 }
 
@@ -523,18 +593,23 @@ void* memset(void* dest, int val, size_t n) {
     return result;
 }
 
+typedef unsigned int __attribute__((may_alias)) word_alias_t;
+
 void* memmove(void* dest, const void* src, size_t n) {
     unsigned char* d = (unsigned char*)dest;
     const unsigned char* s = (const unsigned char*)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) {
-            d[i] = s[i];
-        }
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) {
-            d[i - 1] = s[i - 1];
-        }
+    /* A forward copy is safe unless the destination starts inside the source. */
+    if (d <= s || d >= s + n) return memcpy(dest, src, n);
+    /* Copy backwards, a word at a time once the destination is aligned. Each
+     * word is loaded before it is stored, so overlaps of any distance work. */
+    d += n;
+    s += n;
+    while (n && ((unsigned int)d & 3u)) { *--d = *--s; n--; }
+    while (n >= 4u) {
+        d -= 4; s -= 4; n -= 4u;
+        *(word_alias_t*)d = *(const word_alias_t*)s;
     }
+    while (n--) *--d = *--s;
     return dest;
 }
 

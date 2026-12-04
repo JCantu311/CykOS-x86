@@ -166,6 +166,28 @@ static void test_udp(void) {
     check("udp sendto/recvfrom", w == (ssize_t)strlen(m) && r == w && memcmp(buf, m, (size_t)r) == 0 &&
           from.sin_port == sa.sin_port, 0);
 
+    /* sendmsg/recvmsg gather and scatter through iovecs. */
+    struct iovec out[2] = { { (void*)"scatter-", 8 }, { (void*)"gather", 6 } };
+    struct msghdr mo;
+    memset(&mo, 0, sizeof(mo));
+    mo.msg_name = &sb;
+    mo.msg_namelen = sizeof(sb);
+    mo.msg_iov = out;
+    mo.msg_iovlen = 2;
+    char p1[5], p2[16];
+    memset(p2, 0, sizeof(p2));
+    struct iovec in[2] = { { p1, sizeof(p1) }, { p2, sizeof(p2) - 1 } };
+    struct msghdr mi;
+    memset(&mi, 0, sizeof(mi));
+    mi.msg_name = &from;
+    mi.msg_namelen = sizeof(from);
+    mi.msg_iov = in;
+    mi.msg_iovlen = 2;
+    w = sendmsg(a, &mo, 0);
+    r = recvmsg(b, &mi, 0);
+    check("udp sendmsg/recvmsg with iovecs", w == 14 && r == 14 && memcmp(p1, "scatt", 5) == 0 &&
+          strcmp(p2, "er-gather") == 0 && from.sin_port == sa.sin_port, 0);
+
     /* select() sees a pending datagram. */
     sendto(a, m, 3, 0, (struct sockaddr*)&sb, sizeof(sb));
     fd_set rf;

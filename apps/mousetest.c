@@ -4,7 +4,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_MOUSE_POLL 239
+#include <cykos/syscall.h>
+
 typedef struct { int x, y, buttons, wheel; } mouse_t;
 
 static int poll_mouse(mouse_t* m) {

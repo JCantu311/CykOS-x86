@@ -25,5 +25,6 @@ typedef unsigned int   dev_t;
 typedef unsigned int   ino_t;
 typedef unsigned int   nlink_t;
 typedef int            time_t;
+typedef long           suseconds_t;
 
 #endif

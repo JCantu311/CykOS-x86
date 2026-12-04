@@ -24,7 +24,7 @@ extern __bss_end
 %define MULTIBOOT_MODE_MAGIC  0x49464555
 %define E820_COUNT_ADDR       0x000004FC
 %define E820_MAP_ADDR         0x00000500
-%define E820_LIMIT            20
+%define E820_LIMIT            64 ; E820_ENTRY_LIMIT in src/kernel/e820.h
 
 multiboot_entry:
     cli
@@ -44,6 +44,14 @@ multiboot_entry:
     mov gs, ax
     mov ss, ax
     mov esp, 0x00400000
+
+    ; GRUB zeroes the BSS segment already; clear it here too so the kernel
+    ; does not depend on that (it lives in its own segment at 0x10000).
+    mov edi, __bss_start
+    mov ecx, __bss_end
+    sub ecx, edi
+    xor eax, eax
+    rep stosb
 
     call mb_copy_memory_map
     call mb_find_image_module
@@ -70,6 +78,9 @@ mb_copy_memory_map:
     mov esi, [multiboot_info_pointer]
     test esi, esi
     jz .done
+    ; The table must not overwrite the information it is copied from.
+    cmp esi, E820_MAP_ADDR + E820_LIMIT * 24
+    jb .done
     mov eax, [esi]
     cmp eax, 16
     jb .done

@@ -32,6 +32,40 @@ struct msghdr {
     int           msg_flags;
 };
 
+/* Control messages (msg_control): on AF_UNIX sockets SCM_RIGHTS passes
+ * descriptors, at most 32 per message. */
+struct cmsghdr {
+    socklen_t cmsg_len;      /* header and data */
+    int       cmsg_level;    /* SOL_SOCKET */
+    int       cmsg_type;     /* SCM_RIGHTS */
+};
+
+#define SCM_RIGHTS 1
+
+#define CMSG_ALIGN(len)  (((len) + sizeof(size_t) - 1) & ~(sizeof(size_t) - 1))
+#define CMSG_DATA(cmsg)  ((unsigned char*)((struct cmsghdr*)(cmsg) + 1))
+#define CMSG_SPACE(len)  (CMSG_ALIGN(sizeof(struct cmsghdr)) + CMSG_ALIGN(len))
+#define CMSG_LEN(len)    (CMSG_ALIGN(sizeof(struct cmsghdr)) + (len))
+#define CMSG_FIRSTHDR(mhdr) \
+    ((size_t)(mhdr)->msg_controllen >= sizeof(struct cmsghdr) ? \
+     (struct cmsghdr*)(mhdr)->msg_control : (struct cmsghdr*)0)
+#define CMSG_NXTHDR(mhdr, cmsg) __cmsg_nxthdr((mhdr), (cmsg))
+
+static inline struct cmsghdr* __cmsg_nxthdr(struct msghdr* mhdr, struct cmsghdr* cmsg) {
+    unsigned char* next = (unsigned char*)cmsg + CMSG_ALIGN(cmsg->cmsg_len);
+    unsigned char* end = (unsigned char*)mhdr->msg_control + mhdr->msg_controllen;
+    if (cmsg->cmsg_len < sizeof(struct cmsghdr) || next + sizeof(struct cmsghdr) > end)
+        return (struct cmsghdr*)0;
+    return (struct cmsghdr*)next;
+}
+
+/* SO_PEERCRED: the process at the other end of an AF_UNIX connection. */
+struct ucred {
+    pid_t pid;
+    uid_t uid;
+    gid_t gid;
+};
+
 #define AF_UNSPEC   0
 #define AF_UNIX     1
 #define AF_LOCAL    AF_UNIX
@@ -45,6 +79,7 @@ struct msghdr {
 #define SOCK_STREAM    1
 #define SOCK_DGRAM     2
 #define SOCK_RAW       3
+#define SOCK_SEQPACKET 5
 #define SOCK_NONBLOCK  0x800
 #define SOCK_CLOEXEC   0x80000
 
@@ -64,10 +99,15 @@ struct msghdr {
 #define SO_SNDLOWAT    19
 #define SO_RCVTIMEO    20
 #define SO_SNDTIMEO    21
+#define SO_PASSCRED    16
+#define SO_PEERCRED    17
 
 #define MSG_OOB        0x01
 #define MSG_PEEK       0x02
 #define MSG_DONTROUTE  0x04
+#define MSG_CTRUNC     0x08
+#define MSG_TRUNC      0x20
+#define MSG_CMSG_CLOEXEC 0x40000000
 #define MSG_WAITALL    0x100
 #define MSG_DONTWAIT   0x40
 #define MSG_NOSIGNAL   0x4000

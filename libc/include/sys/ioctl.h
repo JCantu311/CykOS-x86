@@ -2,7 +2,7 @@
 #define _SYS_IOCTL_H
 
 /* ioctl() with the Linux i386 request numbers. Terminal requests work on the
- * console descriptors 0-2. */
+ * console descriptors 0-2 and on pseudo-terminals (<pty.h>). */
 
 #ifdef __cplusplus
 extern "C" {
@@ -29,6 +29,10 @@ struct winsize {
 #define FIONREAD    0x541B
 #define TIOCINQ     FIONREAD
 #define FIONBIO     0x5421 /* emulated with fcntl(F_SETFL, O_NONBLOCK) */
+#define TIOCSCTTY   0x540E /* make a pty slave the caller's terminal (session leader) */
+#define TIOCNOTTY   0x5422
+#define TIOCGPTN    0x80045430 /* pty master: the number N of /dev/pts/N */
+#define TIOCSPTLCK  0x40045431 /* pty master: lock (1) or unlock (0) the slave */
 
 int ioctl(int fd, unsigned long request, ...);
 

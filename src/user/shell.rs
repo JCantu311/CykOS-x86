@@ -29,6 +29,9 @@ extern "C" {
     fn get_char() -> u8;
     fn has_key() -> i32;
     fn secwait(seconds: u32);
+    /// Flushes file data still in the disk's write cache.
+    fn vfs_sync() -> i32;
+    fn console_put_cell(x: i32, y: i32, character: u8, attr: u8);
     fn outb(port: u16, data: u8);
     fn outw(port: u16, data: u16);
     fn get_cursor_pos(x: *mut i32, y: *mut i32);
@@ -84,11 +87,13 @@ extern "C" {
     fn calloc(count: usize, size: usize) -> *mut u8;
 }
 
-// Large shell work buffers live on the kernel heap: the BIOS kernel image and
-// its BSS must fit below the driver arena at 0x90000. They are allocated
+// Large shell work buffers live on the kernel heap to keep the kernel's BSS
+// (0x100000-0x180000 on BIOS boots) and the UEFI kernel small. They are allocated
 // (zeroed) on first use; each name expands to the corresponding field.
 #[repr(C)]
 struct ShellBuffers {
+    line: [u8; LINE_MAX],
+    history: [[u8; LINE_MAX]; MAX_HISTORY],
     file: [u8; 32768],
     script: [u8; 32768],
     pipe: [[u8; 32768]; 2],
@@ -107,6 +112,8 @@ unsafe fn shell_buffers() -> *mut ShellBuffers {
     SHELL_BUFFERS
 }
 macro_rules! SHELL_FILE_BUF { () => { (&mut (*shell_buffers()).file) } }
+macro_rules! LINE_BUF { () => { (&mut (*shell_buffers()).line) } }
+macro_rules! HISTORY { () => { (&mut (*shell_buffers()).history) } }
 macro_rules! SCRIPT_BUF { () => { (&mut (*shell_buffers()).script) } }
 macro_rules! PIPE_BUFFERS { () => { (&mut (*shell_buffers()).pipe) } }
 macro_rules! LESS_LINE_STARTS { () => { (&mut (*shell_buffers()).less_lines) } }
@@ -353,6 +360,7 @@ fn cmd_dir(_args: &[u8]) {
 fn cmd_reboot(_args: &[u8]) {
     puts(b"\nRebooting CykOS...\n");
     unsafe {
+        vfs_sync();
         secwait(1);
 
         // 1. Standard 8042 PS/2 controller CPU RESET pulse
@@ -372,6 +380,7 @@ fn cmd_reboot(_args: &[u8]) {
 fn cmd_shutdown(_args: &[u8]) {
     puts(b"\nShutting down CykOS...\n");
     unsafe {
+        vfs_sync();
         secwait(3);
 
         // 1. QEMU ACPI poweroff port
@@ -864,11 +873,19 @@ extern "C" fn ls_entry_callback(name_ptr: *const u8, _size: u32, is_dir: u8) {
     }
 }
 
-fn cmd_ls(_args: &[u8]) {
+fn cmd_ls(args: &[u8]) {
+    let target = trim_slice(args);
+    let mut path_buf = [0u8; 128];
+    if target.len() >= path_buf.len() {
+        puts(b"ls: path too long\n");
+        return;
+    }
+    path_buf[..target.len()].copy_from_slice(target);
+    let path = if target.is_empty() { core::ptr::null() } else { path_buf.as_ptr() };
     unsafe {
         LS_COL_OFFSET = 0;
-        if vfs_list_directory(core::ptr::null(), ls_entry_callback) < 0 {
-            puts(b"ls: directory read failed\n");
+        if vfs_list_directory(path, ls_entry_callback) < 0 {
+            puts(b"ls: cannot read directory\n");
         } else if LS_COL_OFFSET > 0 {
             print_char(b'\n');
         }
@@ -879,16 +896,12 @@ fn cmd_ls(_args: &[u8]) {
 // Built-in Command: less (Full-screen file pager)
 // =========================================================================
 
-// VGA direct-write helper for status bar rendering
+// Cell write for the pager's screen (goes through the kernel console so its
+// copy of the screen stays in sync)
 #[inline(always)]
 fn vga_write(col: usize, row: usize, ch: u8, attr: u8) {
     if col < 80 && row < 25 {
-        let offset = (row * 80 + col) * 2;
-        unsafe {
-            let ptr = 0xB8000 as *mut u8;
-            *ptr.add(offset) = ch;
-            *ptr.add(offset + 1) = attr;
-        }
+        unsafe { console_put_cell(col as i32, row as i32, ch, attr); }
     }
 }
 
@@ -1270,9 +1283,45 @@ fn cmd_cat(args: &[u8]) {
     }
 }
 
+/// echo [-n] words...: prints the words separated by single spaces, with
+/// quotes removed and backslash escapes applied as a POSIX shell would.
 fn cmd_echo(args: &[u8]) {
-    puts(args);
-    print_char(b'\n');
+    let mut i = 0usize;
+    let mut newline = true;
+    let a = trim_slice(args);
+    if a.len() >= 2 && a[0] == b'-' && a[1] == b'n' && (a.len() == 2 || a[2] == b' ' || a[2] == b'\t') {
+        newline = false;
+        i = 2;
+    }
+    let mut first = true;
+    while i < a.len() {
+        while i < a.len() && (a[i] == b' ' || a[i] == b'\t') { i += 1; }
+        if i >= a.len() { break; }
+        if !first { print_char(b' '); }
+        first = false;
+        let mut quote = 0u8;
+        while i < a.len() && (quote != 0 || (a[i] != b' ' && a[i] != b'\t')) {
+            let c = a[i];
+            i += 1;
+            if quote != 0 {
+                if c == quote { quote = 0; continue; }
+                if quote == b'"' && c == b'\\' && i < a.len() && (a[i] == b'"' || a[i] == b'\\' || a[i] == b'$') {
+                    print_char(a[i]);
+                    i += 1;
+                    continue;
+                }
+                print_char(c);
+            } else if c == b'\'' || c == b'"' {
+                quote = c;
+            } else if c == b'\\' && i < a.len() {
+                print_char(a[i]);
+                i += 1;
+            } else {
+                print_char(c);
+            }
+        }
+    }
+    if newline { print_char(b'\n'); }
 }
 
 fn split_word(input: &[u8]) -> (&[u8], &[u8]) {
@@ -1472,7 +1521,7 @@ fn cmd_runas(args: &[u8]) {
     }
     let uid = match parse_number(uid_text, 10) { Some(v) => v, None => { puts(b"runas: invalid uid/gid\n"); return; } };
     let gid = match parse_number(gid_text, 10) { Some(v) => v, None => { puts(b"runas: invalid uid/gid\n"); return; } };
-    if command.len() >= 128 || app_args.len() >= 128 { puts(b"runas: command line is too long\n"); return; }
+    if command.len() >= 128 || app_args.len() >= LINE_MAX { puts(b"runas: command line is too long\n"); return; }
     unsafe {
         let old_uid = permissions_uid();
         let old_gid = permissions_gid();
@@ -1482,7 +1531,7 @@ fn cmd_runas(args: &[u8]) {
             puts(b"runas: unable to set identity\n"); return;
         }
         let mut command_buf = [0u8; 128];
-        let mut args_buf = [0u8; 128];
+        let mut args_buf = [0u8; LINE_MAX];
         command_buf[..command.len()].copy_from_slice(command);
         args_buf[..app_args.len()].copy_from_slice(app_args);
         set_program_environment();
@@ -2579,7 +2628,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: b"ls",
-        description: b"List files (compact Linux-style listing)",
+        description: b"List files in the current or a given directory (ls /usr/bin)",
         handler: cmd_ls,
     },
     Command {
@@ -2810,8 +2859,12 @@ fn dispatch_single_command(raw_line: &[u8]) -> bool {
         cmd_buf[cmd_len] = 0;
 
         // Build null-terminated args string on the stack
-        let mut args_buf = [0u8; 128];
-        let args_len = if args.len() < 127 { args.len() } else { 127 };
+        let mut args_buf = [0u8; LINE_MAX];
+        if args.len() >= LINE_MAX {
+            puts(b"CykShell: argument list is too long\n");
+            return false;
+        }
+        let args_len = args.len();
         i = 0;
         while i < args_len {
             args_buf[i] = args[i];
@@ -2861,6 +2914,10 @@ fn dispatch_pipeline(raw_line: &[u8]) -> bool {
         }
 
         let byte = trimmed[index];
+        if quote != b'\'' && byte == b'\\' && index + 1 < trimmed.len() {
+            index += 2;   /* escaped character */
+            continue;
+        }
         if quote != 0 {
             if byte == quote {
                 quote = 0;
@@ -2940,7 +2997,10 @@ fn dispatch_pipeline(raw_line: &[u8]) -> bool {
                     out_len += copy;
                 }
             }
-            if vfs_write_file(REDIRECT_PATH.as_ptr(), out, out_len as u32) != 0 { puts(b"shell: redirection write failed\n"); }
+            let target = &REDIRECT_PATH[..REDIRECT_PATH.iter().position(|&b| b == 0).unwrap_or(0)];
+            let discard = target.len() == 9 && target.iter().zip(b"/DEV/NULL".iter())
+                .all(|(&a, &b)| a.to_ascii_uppercase() == b);
+            if !discard && vfs_write_file(REDIRECT_PATH.as_ptr(), out, out_len as u32) != 0 { puts(b"shell: redirection write failed\n"); }
             REDIRECT_ACTIVE = false;
             REDIRECT_APPEND = false;
         }
@@ -2948,7 +3008,33 @@ fn dispatch_pipeline(raw_line: &[u8]) -> bool {
     command_ok
 }
 
+/// Runs a command line: `#` starts a comment (at the start of a word, outside
+/// quotes) and `;` separates commands that run one after another.
 fn dispatch_command(raw_line: &[u8]) {
+    let mut quote = 0u8;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < raw_line.len() {
+        let c = raw_line[i];
+        if quote != 0 {
+            if c == quote { quote = 0; }
+        } else if c == b'\\' {
+            i += 1;   /* the escaped character is literal */
+        } else if c == b'\'' || c == b'"' {
+            quote = c;
+        } else if c == b'#' && (i == 0 || raw_line[i - 1] == b' ' || raw_line[i - 1] == b'\t') {
+            break;
+        } else if c == b';' {
+            if !trim_slice(&raw_line[start..i]).is_empty() { dispatch_and_or(&raw_line[start..i]); }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let end = if i < raw_line.len() { i } else { raw_line.len() };
+    if start < end && !trim_slice(&raw_line[start..end]).is_empty() { dispatch_and_or(&raw_line[start..end]); }
+}
+
+fn dispatch_and_or(raw_line: &[u8]) {
     let line = trim_slice(raw_line);
     let mut start = 0usize;
     let mut quote = 0u8;
@@ -2959,6 +3045,7 @@ fn dispatch_command(raw_line: &[u8]) {
         let end = i == line.len();
         let op = if end { 0 } else if quote == 0 && line[i] == b'&' && i+1 < line.len() && line[i+1] == b'&' { b'&' }
                  else if quote == 0 && line[i] == b'|' && i+1 < line.len() && line[i+1] == b'|' { b'|' } else { 0 };
+        if !end && quote != b'\'' && line[i] == b'\\' && i + 1 < line.len() { i += 2; continue; }
         if !end && quote == 0 && (line[i] == b'\'' || line[i] == b'"') { quote = line[i]; }
         else if !end && quote != 0 && line[i] == quote { quote = 0; }
         if end || op != 0 {
@@ -2966,7 +3053,7 @@ fn dispatch_command(raw_line: &[u8]) {
             let should_run = next_condition == 0 || (next_condition == b'&' && previous_ok) || (next_condition == b'|' && !previous_ok);
             if segment.is_empty() { puts(b"CykShell: missing command near conditional operator\n"); return; }
             let mut redirect_pos = None; let mut q = 0u8; let mut k=0;
-            while k<segment.len() { let c=segment[k]; if q!=0 { if c==q {q=0;} } else if c==b'\''||c==b'"' {q=c;} else if c==b'>' { redirect_pos=Some((k, k+1<segment.len() && segment[k+1]==b'>')); break; } k+=1; }
+            while k<segment.len() { let c=segment[k]; if q!=b'\'' && c==b'\\' { k+=2; continue; } if q!=0 { if c==q {q=0;} } else if c==b'\''||c==b'"' {q=c;} else if c==b'>' { redirect_pos=Some((k, k+1<segment.len() && segment[k+1]==b'>')); break; } k+=1; }
             if should_run { if let Some((pos, append)) = redirect_pos {
                 let mut name_start=pos+if append {2} else {1};
                 let command=trim_slice(&segment[..pos]);
@@ -2990,12 +3077,50 @@ fn dispatch_command(raw_line: &[u8]) {
 // Main Interactive Shell Loop (Level 3 Entry Point)
 // =========================================================================
 
-// Static line buffer in .bss (avoids runtime stack allocations/zeroing)
-static mut LINE_BUF: [u8; 128] = [0; 128];
-
-// Command History (Up to 12 commands)
+// The input line and the command history live in the heap buffers (LINE_BUF!,
+// HISTORY!): the kernel image's BSS is limited.
+const LINE_MAX: usize = 1024;
 const MAX_HISTORY: usize = 12;
-static mut HISTORY: [[u8; 128]; MAX_HISTORY] = [[0; 128]; MAX_HISTORY];
+const SCREEN_COLS: i32 = 80;
+const SCREEN_ROWS: i32 = 25;
+
+/// Moves the cursor to `offset` characters after the start of the input line,
+/// following wraps; scrolls (and moves the line start up) if that position is
+/// below the screen.
+fn place(start_x: i32, start_y: &mut i32, offset: usize) {
+    let pos = start_x + offset as i32;
+    let mut row = *start_y + pos / SCREEN_COLS;
+    unsafe {
+        while row >= SCREEN_ROWS {
+            set_cursor_pos(SCREEN_COLS - 1, SCREEN_ROWS - 1);
+            print_char(b'\n');
+            *start_y -= 1;
+            row -= 1;
+        }
+        set_cursor_pos(pos % SCREEN_COLS, row);
+    }
+}
+
+/// After `printed` characters were written from the line start, accounts for
+/// the screen having scrolled.
+fn fix_scroll(start_x: i32, start_y: &mut i32, printed: usize) {
+    if printed == 0 { return; }
+    let last_row = *start_y + (start_x + printed as i32 - 1) / SCREEN_COLS;
+    if last_row >= SCREEN_ROWS { *start_y -= last_row - (SCREEN_ROWS - 1); }
+}
+
+/// Redraws the input line from its start, blanking `old_len - len` trailing
+/// cells, and leaves the cursor at `cursor`.
+fn redraw(start_x: i32, start_y: &mut i32, len: usize, old_len: usize, cursor: usize) {
+    unsafe {
+        place(start_x, start_y, 0);
+        for i in 0..len { print_char(LINE_BUF!()[i]); }
+        let mut printed = len;
+        while printed < old_len { print_char(b' '); printed += 1; }
+        fix_scroll(start_x, start_y, printed);
+    }
+    place(start_x, start_y, cursor);
+}
 static mut HISTORY_LENS: [usize; MAX_HISTORY] = [0; MAX_HISTORY];
 static mut HISTORY_COUNT: usize = 0;
 
@@ -3217,7 +3342,7 @@ pub extern "C" fn shell_main() -> ! {
         let mut line_len: usize = 0;
         let mut cursor_pos: usize = 0;
         let mut history_browse = unsafe { HISTORY_COUNT };
-        let mut saved_scratch = [0u8; 128];
+        let mut saved_scratch = [0u8; LINE_MAX];
         let mut saved_scratch_len = 0;
 
         loop {
@@ -3241,20 +3366,17 @@ pub extern "C" fn shell_main() -> ! {
                         (0, cursor_pos)
                     } else {
                         let mut start = cursor_pos;
-                        while start > 0 && LINE_BUF[start - 1] == b' ' { start -= 1; }
-                        while start > 0 && LINE_BUF[start - 1] != b' ' { start -= 1; }
+                        while start > 0 && LINE_BUF!()[start - 1] == b' ' { start -= 1; }
+                        while start > 0 && LINE_BUF!()[start - 1] != b' ' { start -= 1; }
                         (start, cursor_pos)
                     };
                     if to > from {
                         let removed = to - from;
-                        for i in from..(line_len - removed) { LINE_BUF[i] = LINE_BUF[i + removed]; }
+                        for i in from..(line_len - removed) { LINE_BUF!()[i] = LINE_BUF!()[i + removed]; }
                         let old_len = line_len;
                         line_len -= removed;
                         cursor_pos = from;
-                        set_cursor_pos(start_x, start_y);
-                        for i in 0..line_len { print_char(LINE_BUF[i]); }
-                        for _ in line_len..old_len { print_char(b' '); }
-                        set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                        redraw(start_x, &mut start_y, line_len, old_len, cursor_pos);
                     }
                 }
                 continue;
@@ -3270,8 +3392,7 @@ pub extern "C" fn shell_main() -> ! {
                 print_shell_prompt();
                 unsafe {
                     get_cursor_pos(&mut start_x, &mut start_y);
-                    for i in 0..line_len { print_char(LINE_BUF[i]); }
-                    set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                    redraw(start_x, &mut start_y, line_len, line_len, cursor_pos);
                 }
             } else if c == b'\n' || c == b'\r' {
                 unsafe { print_char(b'\n'); }
@@ -3279,19 +3400,19 @@ pub extern "C" fn shell_main() -> ! {
             } else if c == KEY_LEFT {
                 if cursor_pos > 0 {
                     cursor_pos -= 1;
-                    unsafe { set_cursor_pos(start_x + cursor_pos as i32, start_y); }
+                    place(start_x, &mut start_y, cursor_pos);
                 }
             } else if c == KEY_RIGHT {
                 if cursor_pos < line_len {
                     cursor_pos += 1;
-                    unsafe { set_cursor_pos(start_x + cursor_pos as i32, start_y); }
+                    place(start_x, &mut start_y, cursor_pos);
                 }
             } else if c == KEY_HOME {
                 cursor_pos = 0;
-                unsafe { set_cursor_pos(start_x, start_y); }
+                place(start_x, &mut start_y, 0);
             } else if c == KEY_END {
                 cursor_pos = line_len;
-                unsafe { set_cursor_pos(start_x + line_len as i32, start_y); }
+                place(start_x, &mut start_y, line_len);
             } else if c == KEY_UP {
                 // Browse back in history
                 unsafe {
@@ -3301,22 +3422,17 @@ pub extern "C" fn shell_main() -> ! {
                         if history_browse > min_allowed {
                             if history_browse == HISTORY_COUNT {
                                 // Save current typed line
-                                for i in 0..line_len { saved_scratch[i] = LINE_BUF[i]; }
+                                for i in 0..line_len { saved_scratch[i] = LINE_BUF!()[i]; }
                                 saved_scratch_len = line_len;
                             }
                             history_browse -= 1;
                             let slot = history_browse % MAX_HISTORY;
                             let new_len = HISTORY_LENS[slot];
-                            for i in 0..new_len { LINE_BUF[i] = HISTORY[slot][i]; }
+                            for i in 0..new_len { LINE_BUF!()[i] = HISTORY!()[slot][i]; }
 
-                            // Redraw line
-                            set_cursor_pos(start_x, start_y);
-                            for i in 0..new_len { print_char(LINE_BUF[i]); }
-                            let mut cur = new_len;
-                            while cur < line_len { print_char(b' '); cur += 1; }
+                            redraw(start_x, &mut start_y, new_len, line_len, new_len);
                             line_len = new_len;
                             cursor_pos = new_len;
-                            set_cursor_pos(start_x + cursor_pos as i32, start_y);
                         }
                     }
                 }
@@ -3326,23 +3442,18 @@ pub extern "C" fn shell_main() -> ! {
                     if history_browse < HISTORY_COUNT {
                         history_browse += 1;
                         let new_len = if history_browse == HISTORY_COUNT {
-                            for i in 0..saved_scratch_len { LINE_BUF[i] = saved_scratch[i]; }
+                            for i in 0..saved_scratch_len { LINE_BUF!()[i] = saved_scratch[i]; }
                             saved_scratch_len
                         } else {
                             let slot = history_browse % MAX_HISTORY;
                             let hlen = HISTORY_LENS[slot];
-                            for i in 0..hlen { LINE_BUF[i] = HISTORY[slot][i]; }
+                            for i in 0..hlen { LINE_BUF!()[i] = HISTORY!()[slot][i]; }
                             hlen
                         };
 
-                        // Redraw line
-                        set_cursor_pos(start_x, start_y);
-                        for i in 0..new_len { print_char(LINE_BUF[i]); }
-                        let mut cur = new_len;
-                        while cur < line_len { print_char(b' '); cur += 1; }
+                        redraw(start_x, &mut start_y, new_len, line_len, new_len);
                         line_len = new_len;
                         cursor_pos = new_len;
-                        set_cursor_pos(start_x + cursor_pos as i32, start_y);
                     }
                 }
             } else if c == b'\t' {
@@ -3351,31 +3462,28 @@ pub extern "C" fn shell_main() -> ! {
                 if line_len > 0 && cursor_pos == line_len {
                     unsafe {
                         let mut token_start = line_len;
-                        while token_start > 0 && LINE_BUF[token_start - 1] != b' ' &&
-                              LINE_BUF[token_start - 1] != b'\t' {
+                        while token_start > 0 && LINE_BUF!()[token_start - 1] != b' ' &&
+                              LINE_BUF!()[token_start - 1] != b'\t' {
                             token_start -= 1;
                         }
-                        let token = &LINE_BUF[token_start..line_len];
+                        let token = &LINE_BUF!()[token_start..line_len];
                         let explicit_path = token.iter().any(|&b| b == b'/' || b == b'\\');
 
                         if token_start > 0 || explicit_path {
                             let mut completed = [0u8; 128];
                             if let Some(completed_len) = complete_path_token(token, &mut completed) {
-                                if completed_len > token.len() {
+                                if completed_len > token.len() && token_start + completed_len < LINE_MAX - 1 {
                                     let old_len = line_len;
                                     for i in 0..completed_len {
-                                        LINE_BUF[token_start + i] = completed[i];
+                                        LINE_BUF!()[token_start + i] = completed[i];
                                     }
                                     line_len = token_start + completed_len;
                                     cursor_pos = line_len;
-                                    set_cursor_pos(start_x, start_y);
-                                    for i in 0..line_len { print_char(LINE_BUF[i]); }
-                                    for _ in line_len..old_len { print_char(b' '); }
-                                    set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                                    redraw(start_x, &mut start_y, line_len, old_len, cursor_pos);
                                 }
                             }
                         } else {
-                            let prefix = &LINE_BUF[..line_len];
+                            let prefix = &LINE_BUF!()[..line_len];
                             let mut match_candidate: Option<&[u8]> = None;
                             let mut match_count = 0;
 
@@ -3388,15 +3496,13 @@ pub extern "C" fn shell_main() -> ! {
 
                             if match_count == 1 {
                                 if let Some(cand) = match_candidate {
-                                    for i in 0..cand.len() { LINE_BUF[i] = cand[i]; }
-                                    LINE_BUF[cand.len()] = b' ';
+                                    for i in 0..cand.len() { LINE_BUF!()[i] = cand[i]; }
+                                    LINE_BUF!()[cand.len()] = b' ';
                                     let new_len = cand.len() + 1;
 
-                                    set_cursor_pos(start_x, start_y);
-                                    for i in 0..new_len { print_char(LINE_BUF[i]); }
+                                    redraw(start_x, &mut start_y, new_len, line_len, new_len);
                                     line_len = new_len;
                                     cursor_pos = new_len;
-                                    set_cursor_pos(start_x + cursor_pos as i32, start_y);
                                 }
                             }
                         }
@@ -3407,16 +3513,12 @@ pub extern "C" fn shell_main() -> ! {
                     if cursor_pos > 0 {
                         let mut i = cursor_pos - 1;
                         while i + 1 < line_len {
-                            LINE_BUF[i] = LINE_BUF[i + 1];
+                            LINE_BUF!()[i] = LINE_BUF!()[i + 1];
                             i += 1;
                         }
                         line_len -= 1;
                         cursor_pos -= 1;
-
-                        set_cursor_pos(start_x, start_y);
-                        for j in 0..line_len { print_char(LINE_BUF[j]); }
-                        print_char(b' ');
-                        set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                        redraw(start_x, &mut start_y, line_len, line_len + 1, cursor_pos);
                     }
                 }
             } else if c == KEY_DELETE { // Delete
@@ -3424,38 +3526,32 @@ pub extern "C" fn shell_main() -> ! {
                     if cursor_pos < line_len {
                         let mut i = cursor_pos;
                         while i + 1 < line_len {
-                            LINE_BUF[i] = LINE_BUF[i + 1];
+                            LINE_BUF!()[i] = LINE_BUF!()[i + 1];
                             i += 1;
                         }
                         line_len -= 1;
-
-                        set_cursor_pos(start_x, start_y);
-                        for j in 0..line_len { print_char(LINE_BUF[j]); }
-                        print_char(b' ');
-                        set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                        redraw(start_x, &mut start_y, line_len, line_len + 1, cursor_pos);
                     }
                 }
             } else if c >= 32 && c <= 126 { // Printable ASCII range
                 unsafe {
-                    if line_len < LINE_BUF.len() - 1 {
+                    if line_len < LINE_BUF!().len() - 1 {
                         if cursor_pos == line_len {
-                            LINE_BUF[line_len] = c;
+                            LINE_BUF!()[line_len] = c;
                             line_len += 1;
                             cursor_pos += 1;
                             print_char(c);
+                            fix_scroll(start_x, &mut start_y, line_len);
                         } else {
                             let mut i = line_len;
                             while i > cursor_pos {
-                                LINE_BUF[i] = LINE_BUF[i - 1];
+                                LINE_BUF!()[i] = LINE_BUF!()[i - 1];
                                 i -= 1;
                             }
-                            LINE_BUF[cursor_pos] = c;
+                            LINE_BUF!()[cursor_pos] = c;
                             line_len += 1;
                             cursor_pos += 1;
-
-                            set_cursor_pos(start_x, start_y);
-                            for j in 0..line_len { print_char(LINE_BUF[j]); }
-                            set_cursor_pos(start_x + cursor_pos as i32, start_y);
+                            redraw(start_x, &mut start_y, line_len, line_len, cursor_pos);
                         }
                     }
                 }
@@ -3467,12 +3563,12 @@ pub extern "C" fn shell_main() -> ! {
             unsafe {
                 let is_dup = HISTORY_COUNT > 0 &&
                     HISTORY_LENS[(HISTORY_COUNT - 1) % MAX_HISTORY] == line_len &&
-                    bytes_eq(&HISTORY[(HISTORY_COUNT - 1) % MAX_HISTORY][..line_len], &LINE_BUF[..line_len]);
+                    bytes_eq(&HISTORY!()[(HISTORY_COUNT - 1) % MAX_HISTORY][..line_len], &LINE_BUF!()[..line_len]);
 
                 if !is_dup {
                     let slot = HISTORY_COUNT % MAX_HISTORY;
                     for i in 0..line_len {
-                        HISTORY[slot][i] = LINE_BUF[i];
+                        HISTORY!()[slot][i] = LINE_BUF!()[i];
                     }
                     HISTORY_LENS[slot] = line_len;
                     HISTORY_COUNT += 1;
@@ -3481,7 +3577,7 @@ pub extern "C" fn shell_main() -> ! {
         }
 
         unsafe {
-            dispatch_command(&LINE_BUF[..line_len]);
+            dispatch_command(&LINE_BUF!()[..line_len]);
         }
     }
 }

@@ -45,5 +45,7 @@ char* asctime(const struct tm* tm);
 char* ctime(const time_t* timep);
 time_t mktime(struct tm* tm);
 size_t strftime(char* s, size_t max, const char* format, const struct tm* tm);
+char*  strptime(const char* s, const char* format, struct tm* tm);
+time_t timegm(struct tm* tm);
 
 #endif /* _TIME_H */

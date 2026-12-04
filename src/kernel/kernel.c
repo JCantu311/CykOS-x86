@@ -21,18 +21,7 @@
 // Level 3 CykShell Entry Point (implemented in shell.rs)
 extern void shell_main(void);
 
-#define E820_COUNT_ADDRESS 0x04FC
-#define E820_MAP_ADDRESS   0x0500
-#define E820_ENTRY_LIMIT   20
-
-typedef struct __attribute__((packed)) {
-    unsigned int base_low;
-    unsigned int base_high;
-    unsigned int length_low;
-    unsigned int length_high;
-    unsigned int type;
-    unsigned int attributes;
-} e820_entry_t;
+#include "e820.h"
 
 static void print_unsigned(unsigned int value) {
     char digits[11];
@@ -45,12 +34,10 @@ static void print_unsigned(unsigned int value) {
 }
 
 static void run_memory_test(void) {
-    volatile unsigned int* map_count = (volatile unsigned int*)E820_COUNT_ADDRESS;
-    e820_entry_t* entries = (e820_entry_t*)E820_MAP_ADDRESS;
-    unsigned int count = *map_count;
+    const e820_entry_t* entries = e820_entries();
+    unsigned int count = e820_count();
     unsigned int usable_mb = 0;
 
-    if (count > E820_ENTRY_LIMIT) count = E820_ENTRY_LIMIT;
     if (count == 0) {
         print_color_string("[MEM] BIOS memory map unavailable; test skipped.\n", VGA_RED);
         return;
@@ -58,7 +45,7 @@ static void run_memory_test(void) {
 
     print_string("[MEM] Reading BIOS-reported usable RAM map...\n");
     for (unsigned int i = 0; i < count; i++) {
-        e820_entry_t* entry = &entries[i];
+        const e820_entry_t* entry = &entries[i];
         if (entry->type != 1 || !(entry->attributes & 1) ||
             entry->base_high != 0 || entry->length_low == 0) continue;
 

@@ -1,0 +1,5 @@
+homepage_url:about:welcome
+window_width:900
+window_height:640
+enable_javascript:1
+ca_bundle:/ETC/SSL/CA-CERTIFICATES.CRT

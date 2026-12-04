@@ -3,6 +3,7 @@
 #include "cykastd.h"
 #include "paging.h"
 #include "heap.h"
+#include "e820.h"
 
 #define EXT2_MAGIC 0xEF53u
 #define EXT2_BLOCK_SIZE 1024u
@@ -15,13 +16,6 @@
 #define LIVE_RAMDISK_BASE 0x02000000u
 #define MULTIBOOT_DISK_INFO 0x04E0u
 #define MULTIBOOT_DISK_MAGIC 0x554B5943u
-#define E820_COUNT_ADDR 0x04FCu
-#define E820_MAP_ADDR 0x0500u
-#define E820_MAX_ENTRIES 20u
-
-typedef struct __attribute__((packed)) {
-    unsigned int base_low, base_high, length_low, length_high, type, attributes;
-} ext2_e820_entry_t;
 
 typedef struct __attribute__((packed)) {
     unsigned short mode, uid;
@@ -64,11 +58,34 @@ static unsigned short g_ext2_indirect2[EXT2_BLOCK_SIZE / 2] __attribute__((align
 static unsigned short g_ext2_dir_block[EXT2_BLOCK_SIZE / 2];
 static unsigned short g_ext2_bitmap[EXT2_BLOCK_SIZE / 2];
 static unsigned short g_ext2_cd_block[2048 / 2] __attribute__((aligned(4)));
+/* Partial-block buffer for ext2_write_at; the other scratch buffers are
+ * clobbered by block mapping and allocation. */
+static unsigned short g_ext2_rw_block[EXT2_BLOCK_SIZE / 2] __attribute__((aligned(4)));
+/* Group the last block allocation succeeded in; new searches start there. */
+static unsigned int g_ext2_alloc_group;
 
-#define EXT2_CACHE_SLOTS 64u
-static unsigned char* g_ext2_cache_data;
+/* Block cache: fully associative with least-recently-used replacement.
+ * (A direct-mapped cache let a block bitmap and the superblock evict each
+ * other on every allocation, forcing a write-back per block.) */
+#define EXT2_CACHE_SLOTS 128u
+#define EXT2_WRITE_RUN   32u   /* blocks per multi-block write-back command */
+static unsigned char* g_ext2_cache_data;       /* slots, then a run staging area */
 static unsigned int g_ext2_cache_tag[EXT2_CACHE_SLOTS];
 static unsigned char g_ext2_cache_valid[EXT2_CACHE_SLOTS];
+static unsigned int g_ext2_cache_age[EXT2_CACHE_SLOTS];
+static unsigned int g_ext2_cache_clock;
+/* Inside an update (ext2_begin_update .. ext2_end_update) block writes to a
+ * disk stay in the cache and are written back once, at the end: a bitmap,
+ * group descriptor or indirect block changed for every allocated block then
+ * costs one disk write per operation instead of one per block. */
+static unsigned char g_ext2_cache_dirty[EXT2_CACHE_SLOTS];
+static int g_ext2_update_depth;
+/* write_at leaves data in the drive's cache; ext2_sync flushes it. */
+static int g_ext2_flush_pending;
+/* Streaming writes (write_at) leave their blocks dirty in the block cache
+ * between calls; they are written back when the cache fills, by the next
+ * metadata operation, or by ext2_sync (close, fsync, sync, shutdown). */
+static int g_ext2_writeback_pending;
 
 int ext2_live_status(void) {
     if (!g_ext2.live_cd) return 0;
@@ -76,27 +93,7 @@ int ext2_live_status(void) {
 }
 
 static int ext2_memory_range_usable(unsigned int start, unsigned int end) {
-    volatile unsigned int* count_ptr = (volatile unsigned int*)E820_COUNT_ADDR;
-    ext2_e820_entry_t* entries = (ext2_e820_entry_t*)E820_MAP_ADDR;
-    unsigned int count = *count_ptr;
-    unsigned int covered = start;
-    if (count > E820_MAX_ENTRIES) count = E820_MAX_ENTRIES;
-    for (unsigned int pass = 0; pass < count && covered < end; pass++) {
-        unsigned int previous = covered;
-        for (unsigned int i = 0; i < count; i++) {
-            ext2_e820_entry_t* entry = &entries[i];
-            if (entry->type != 1 || !(entry->attributes & 1u) || entry->base_high != 0 ||
-                entry->length_low == 0 || entry->base_low > covered) continue;
-            unsigned int range_end;
-            if (entry->length_high || entry->length_low > 0xFFFFFFFFu - entry->base_low)
-                range_end = 0xFFFFFFFFu;
-            else
-                range_end = entry->base_low + entry->length_low;
-            if (range_end > covered) covered = range_end;
-        }
-        if (covered == previous) break;
-    }
-    return covered >= end;
+    return e820_range_usable(start, end);
 }
 
 static int ext2_load_live_image_to_ram(void) {
@@ -118,6 +115,7 @@ static int ext2_load_live_image_to_ram(void) {
     g_ext2.ramdisk = 1;
     g_ext2.ramdisk_base = LIVE_RAMDISK_BASE;
     g_ext2.ramdisk_bytes = image_bytes;
+    paging_reserve_physical(LIVE_RAMDISK_BASE, image_bytes);   /* keep processes out */
     return 0;
 }
 
@@ -131,20 +129,6 @@ static unsigned int ext2_u32(const unsigned char* p) {
 static void ext2_put_u16(unsigned char* p, unsigned int value) { p[0] = value; p[1] = value >> 8; }
 static void ext2_put_u32(unsigned char* p, unsigned int value) {
     p[0] = value; p[1] = value >> 8; p[2] = value >> 16; p[3] = value >> 24;
-}
-
-static int ext2_group_has_super(unsigned int group) {
-    if (group == 0 || group == 1) return 1;
-    if (!g_ext2.sparse_super) return 1;
-    unsigned int value = group;
-    while (value % 3 == 0) value /= 3;
-    if (value == 1) return 1;
-    value = group;
-    while (value % 5 == 0) value /= 5;
-    if (value == 1) return 1;
-    value = group;
-    while (value % 7 == 0) value /= 7;
-    return value == 1;
 }
 
 static int ext2_name_equal(const unsigned char* disk_name, unsigned int disk_len, const char* name) {
@@ -187,26 +171,118 @@ static int ext2_read_sectors(unsigned int lba, unsigned char count, void* out) {
     return 0;
 }
 
+static int ext2_writeback_all(void);
+
+static int ext2_cache_find(unsigned int block) {
+    if (!g_ext2_cache_data) return -1;
+    for (unsigned int i = 0; i < EXT2_CACHE_SLOTS; i++)
+        if (g_ext2_cache_valid[i] && g_ext2_cache_tag[i] == block) return (int)i;
+    return -1;
+}
+
+static void ext2_cache_touch(int slot) {
+    g_ext2_cache_age[slot] = ++g_ext2_cache_clock;
+}
+
+/* A slot for a new block: an empty one, else the least recently used clean
+ * one; when every slot is dirty they are written back first. */
+static int ext2_cache_victim(void) {
+    if (!g_ext2_cache_data) return -1;
+    int best = -1;
+    for (unsigned int i = 0; i < EXT2_CACHE_SLOTS; i++) {
+        if (!g_ext2_cache_valid[i]) return (int)i;
+        if (!g_ext2_cache_dirty[i] && (best < 0 || (int)(g_ext2_cache_age[i] - g_ext2_cache_age[best]) < 0))
+            best = (int)i;
+    }
+    if (best >= 0) return best;
+    if (ext2_writeback_all() != 0) return -1;
+    best = 0;
+    for (unsigned int i = 1; i < EXT2_CACHE_SLOTS; i++)
+        if ((int)(g_ext2_cache_age[i] - g_ext2_cache_age[best]) < 0) best = (int)i;
+    return best;
+}
+
+/* Stores a copy of `block` (clean unless `dirty`). */
+static int ext2_cache_store(unsigned int block, const void* data, int dirty) {
+    int slot = ext2_cache_find(block);
+    if (slot < 0) slot = ext2_cache_victim();
+    if (slot < 0) return -1;
+    memcpy(g_ext2_cache_data + (unsigned int)slot * EXT2_BLOCK_SIZE, data, EXT2_BLOCK_SIZE);
+    g_ext2_cache_tag[slot] = block;
+    g_ext2_cache_valid[slot] = 1;
+    if (dirty) g_ext2_cache_dirty[slot] = 1;
+    ext2_cache_touch(slot);
+    return 0;
+}
+
 static int ext2_read_block(unsigned int block, void* out) {
     if (block >= g_ext2.blocks_count) {
         if (g_ext2.mounted) g_ext2.write_protected = 1;
         return -1;
     }
-    unsigned int slot = block & (EXT2_CACHE_SLOTS - 1u);
-    if (g_ext2_cache_data && g_ext2_cache_valid[slot] && g_ext2_cache_tag[slot] == block) {
-        memcpy(out, g_ext2_cache_data + slot * EXT2_BLOCK_SIZE, EXT2_BLOCK_SIZE);
+    int slot = ext2_cache_find(block);
+    if (slot >= 0) {
+        memcpy(out, g_ext2_cache_data + (unsigned int)slot * EXT2_BLOCK_SIZE, EXT2_BLOCK_SIZE);
+        ext2_cache_touch(slot);
         return 0;
     }
     if (ext2_read_sectors(block * 2u, 2, out) != 0) {
         if (g_ext2.mounted) g_ext2.write_protected = 1;
         return -1;
     }
-    if (g_ext2_cache_data) {
-        memcpy(g_ext2_cache_data + slot * EXT2_BLOCK_SIZE, out, EXT2_BLOCK_SIZE);
-        g_ext2_cache_tag[slot] = block;
-        g_ext2_cache_valid[slot] = 1;
+    (void)ext2_cache_store(block, out, 0);
+    return 0;
+}
+
+/* Writes `count` consecutive blocks to the disk (not the RAM disk). */
+static int ext2_disk_write(unsigned int block, unsigned int count, const void* data) {
+    unsigned int lba = block * 2u;
+    if (!count || count > 127u || block > 0x7FFFFFFFu ||
+        lba > 0xFFFFFFFFu - g_ext2.partition_lba ||
+        (g_ext2.partition_sectors && (lba > g_ext2.partition_sectors ||
+                                      count * 2u > g_ext2.partition_sectors - lba)) ||
+        ata_select_drive(0) != 0 ||
+        ata_write_sectors(g_ext2.partition_lba + lba, (unsigned char)(count * 2u),
+                          (const unsigned short*)data) != 0) {
+        g_ext2.write_protected = 1;
+        return -1;
     }
     return 0;
+}
+
+/* Writes back every dirty block in block order; runs of consecutive blocks
+ * go to the disk as one multi-block command (through the staging area). */
+static int ext2_writeback_all(void) {
+    if (!g_ext2_cache_data) return 0;
+    unsigned char order[EXT2_CACHE_SLOTS];
+    unsigned int n = 0;
+    for (unsigned int i = 0; i < EXT2_CACHE_SLOTS; i++) {
+        if (!g_ext2_cache_dirty[i]) continue;
+        unsigned int k = n++;
+        while (k > 0 && g_ext2_cache_tag[order[k - 1]] > g_ext2_cache_tag[i]) {
+            order[k] = order[k - 1];
+            k--;
+        }
+        order[k] = (unsigned char)i;
+    }
+    unsigned char* staging = g_ext2_cache_data + EXT2_CACHE_SLOTS * EXT2_BLOCK_SIZE;
+    int result = 0;
+    for (unsigned int i = 0; i < n;) {
+        unsigned int first = g_ext2_cache_tag[order[i]];
+        unsigned int run = 1;
+        while (i + run < n && run < EXT2_WRITE_RUN && g_ext2_cache_tag[order[i + run]] == first + run) run++;
+        const unsigned char* data = g_ext2_cache_data + order[i] * EXT2_BLOCK_SIZE;
+        if (run > 1) {
+            for (unsigned int k = 0; k < run; k++)
+                memcpy(staging + k * EXT2_BLOCK_SIZE, g_ext2_cache_data + order[i + k] * EXT2_BLOCK_SIZE,
+                       EXT2_BLOCK_SIZE);
+            data = staging;
+        }
+        if (ext2_disk_write(first, run, data) != 0) result = -1;
+        for (unsigned int k = 0; k < run; k++) g_ext2_cache_dirty[order[i + k]] = 0;
+        i += run;
+    }
+    return result;
 }
 
 static int ext2_write_block(unsigned int block, const void* data) {
@@ -215,7 +291,6 @@ static int ext2_write_block(unsigned int block, const void* data) {
         g_ext2.write_protected = 1;
         return -1;
     }
-    unsigned int slot = block & (EXT2_CACHE_SLOTS - 1u);
     if (g_ext2.ramdisk) {
         if (block > (0xFFFFFFFFu - g_ext2.partition_lba) / 2u) {
             g_ext2.write_protected = 1;
@@ -234,36 +309,30 @@ static int ext2_write_block(unsigned int block, const void* data) {
             return -1;
         }
         memcpy((void*)(g_ext2.ramdisk_base + image_offset), data, EXT2_BLOCK_SIZE);
-        if (g_ext2_cache_data) {
-            memcpy(g_ext2_cache_data + slot * EXT2_BLOCK_SIZE, data, EXT2_BLOCK_SIZE);
-            g_ext2_cache_tag[slot] = block;
-            g_ext2_cache_valid[slot] = 1;
-        }
+        (void)ext2_cache_store(block, data, 0);
         return 0;
     }
-    unsigned int lba = block * 2u;
-    if (lba > 0xFFFFFFFFu - g_ext2.partition_lba ||
-        (g_ext2.partition_sectors && (lba > g_ext2.partition_sectors || 2u > g_ext2.partition_sectors - lba))) {
-        g_ext2.write_protected = 1;
+    if (g_ext2_update_depth && g_ext2_cache_data) return ext2_cache_store(block, data, 1);
+    if (g_ext2_writeback_pending) {
+        g_ext2_writeback_pending = 0;
+        if (ext2_writeback_all() != 0) return -1;
+    }
+    if (ext2_disk_write(block, 1, data) != 0) {
+        int slot = ext2_cache_find(block);
+        if (slot >= 0) g_ext2_cache_valid[slot] = 0;
         return -1;
     }
-    if (ata_select_drive(0) != 0 || ata_write_sectors(g_ext2.partition_lba + lba, 2, (const unsigned short*)data) != 0) {
-        g_ext2.write_protected = 1;
-        g_ext2_cache_valid[slot] = 0;
-        return -1;
-    }
-    if (g_ext2_cache_data) {
-        memcpy(g_ext2_cache_data + slot * EXT2_BLOCK_SIZE, data, EXT2_BLOCK_SIZE);
-        g_ext2_cache_tag[slot] = block;
-        g_ext2_cache_valid[slot] = 1;
-    }
+    (void)ext2_cache_store(block, data, 0);
     return 0;
 }
 
+/* Free counts are kept in the primary superblock and group descriptors only,
+ * as Linux does; backup copies are read only when the primaries are damaged,
+ * and fsck recomputes the counts. Updating every backup made each block
+ * allocation cost a dozen or more disk writes. */
 static int ext2_update_super_counts(int block_delta, int inode_delta) {
-    for (unsigned int group = 0; group < g_ext2.groups_count; group++) {
-        if (!ext2_group_has_super(group)) continue;
-        unsigned int block = group == 0 ? 1 : g_ext2.first_data_block + group * g_ext2.blocks_per_group;
+    {
+        unsigned int block = 1;
         unsigned short super_buf[EXT2_BLOCK_SIZE / 2];
         if (ext2_read_block(block, super_buf) != 0) return -1;
         unsigned char* sb = (unsigned char*)super_buf;
@@ -288,11 +357,8 @@ static int ext2_update_group_counts(unsigned int group, int block_delta, int ino
     unsigned int descriptor_index = group;
     unsigned int descriptor_block_offset = (descriptor_index * 32) / EXT2_BLOCK_SIZE;
     unsigned int descriptor_offset = (descriptor_index * 32) % EXT2_BLOCK_SIZE;
-    for (unsigned int copy_group = 0; copy_group < g_ext2.groups_count; copy_group++) {
-        if (!ext2_group_has_super(copy_group)) continue;
-        unsigned int block = copy_group == 0
-            ? 2 + descriptor_block_offset
-            : g_ext2.first_data_block + copy_group * g_ext2.blocks_per_group + 1 + descriptor_block_offset;
+    {
+        unsigned int block = 2 + descriptor_block_offset;
         unsigned short desc_buf[EXT2_BLOCK_SIZE / 2];
         if (ext2_read_block(block, desc_buf) != 0) return -1;
         unsigned char* desc = (unsigned char*)desc_buf + descriptor_offset;
@@ -320,15 +386,22 @@ static int ext2_update_group_counts(unsigned int group, int block_delta, int ino
 }
 
 static int ext2_alloc_block_raw(int zero_block) {
-    for (unsigned int group = 0; group < g_ext2.groups_count; group++) {
+    if (g_ext2_alloc_group >= g_ext2.groups_count) g_ext2_alloc_group = 0;
+    for (unsigned int n = 0; n < g_ext2.groups_count; n++) {
+        unsigned int group = (g_ext2_alloc_group + n) % g_ext2.groups_count;
         unsigned int first = g_ext2.first_data_block + group * g_ext2.blocks_per_group;
         unsigned int count = g_ext2.blocks_per_group;
-        if (first >= g_ext2.blocks_count) break;
+        if (first >= g_ext2.blocks_count) continue;
         if (count > g_ext2.blocks_count - first) count = g_ext2.blocks_count - first;
         if (ext2_read_block(g_ext2.block_bitmap[group], g_ext2_bitmap) != 0) return -1;
         unsigned char* bits = (unsigned char*)g_ext2_bitmap;
         for (unsigned int bit = 0; bit < count; bit++) {
+            if ((bit & 7u) == 0 && bits[bit >> 3] == 0xFFu) {
+                bit += 7u; /* whole byte in use */
+                continue;
+            }
             if ((bits[bit >> 3] & (1u << (bit & 7))) == 0) {
+                g_ext2_alloc_group = group;
                 unsigned int block = first + bit;
                 bits[bit >> 3] |= (unsigned char)(1u << (bit & 7));
                 if (ext2_write_block(g_ext2.block_bitmap[group], g_ext2_bitmap) != 0 ||
@@ -594,9 +667,12 @@ static int ext2_read_inode_at(const ext2_inode_t* inode, unsigned int offset, vo
             /* ext2 sparse-file holes are valid logical blocks and read as zeroes. */
             memset(dst + done, 0, amount);
             done += amount;
-        } else if (!g_ext2.ramdisk && !g_ext2.live_cd && in_block == 0 &&
+        } else if (!g_ext2.ramdisk && !g_ext2.live_cd && !g_ext2_update_depth && in_block == 0 &&
                    length - done >= EXT2_BLOCK_SIZE &&
-                   physical < g_ext2.blocks_count) {
+                   physical < g_ext2.blocks_count &&
+                   (!g_ext2_writeback_pending || ext2_writeback_all() == 0)) {
+            /* Reads straight from the disk: deferred writes go out first. */
+            g_ext2_writeback_pending = 0;
             unsigned int max_blocks = (length - done) / EXT2_BLOCK_SIZE;
             if (max_blocks > 16u) max_blocks = 16u;
             unsigned int run = 1u;
@@ -708,7 +784,27 @@ static int ext2_insert_dir_entry(unsigned int dir_number, const char* name, unsi
         }
         if (offset / EXT2_BLOCK_SIZE == logical) offset = (logical + 1) * EXT2_BLOCK_SIZE;
     }
-    return -1;
+
+    /* Every block is full: grow the directory by one block. */
+    if (dir.size % EXT2_BLOCK_SIZE) return -1;
+    unsigned int physical;
+    if (ext2_ensure_data_block(&dir, dir.size / EXT2_BLOCK_SIZE, &physical) != 0) {
+        (void)ext2_store_inode(dir_number, &dir); /* keep any blocks it did allocate */
+        return -1;
+    }
+    memset(g_ext2_dir_block, 0, EXT2_BLOCK_SIZE);
+    ext2_dirent_t* entry = (ext2_dirent_t*)g_ext2_dir_block;
+    entry->inode = child_inode;
+    entry->rec_len = (unsigned short)EXT2_BLOCK_SIZE;
+    entry->name_len = (unsigned char)name_len;
+    entry->file_type = file_type;
+    memcpy((unsigned char*)entry + sizeof(*entry), name, name_len);
+    if (ext2_write_block(physical, g_ext2_dir_block) != 0) {
+        (void)ext2_store_inode(dir_number, &dir);
+        return -1;
+    }
+    dir.size += EXT2_BLOCK_SIZE;
+    return ext2_store_inode(dir_number, &dir);
 }
 
 static int ext2_remove_dir_entry(unsigned int dir_number, const char* name, unsigned int expected_inode) {
@@ -788,7 +884,72 @@ static int ext2_directory_is_empty(const ext2_inode_t* dir) {
     return 1;
 }
 
+/* Brackets one filesystem operation: on a disk, writes are deferred in the
+ * cache and the drive cache is flushed once at the end. */
+static void ext2_begin_update(void) {
+    if (g_ext2.ramdisk || g_ext2.live_cd) return;
+    if (g_ext2_update_depth++ == 0) ata_set_defer_flush(1);
+}
+
+static int ext2_sync(void) {
+    if (g_ext2_writeback_pending) {
+        g_ext2_writeback_pending = 0;
+        g_ext2_flush_pending = 1;
+        if (ext2_writeback_all() != 0) {
+            g_ext2.write_protected = 1;
+            return -1;
+        }
+    }
+    if (!g_ext2_flush_pending) return 0;
+    g_ext2_flush_pending = 0;
+    if (ata_flush_cache() != 0) {
+        g_ext2.write_protected = 1;
+        return -1;
+    }
+    return 0;
+}
+
+/* Ends an operation. Metadata operations flush the drive cache right away;
+ * streaming writes (flush_now = 0) leave that to close() via ext2_sync. */
+static int ext2_end_update_ex(int result, int flush_now) {
+    if (g_ext2.ramdisk || g_ext2.live_cd || !g_ext2_update_depth) return result;
+    if (--g_ext2_update_depth) return result;
+    if (!flush_now && result >= 0) {
+        g_ext2_writeback_pending = 1;   /* written back later, in larger runs */
+    } else {
+        g_ext2_writeback_pending = 0;
+        if (ext2_writeback_all() != 0) result = -1;
+    }
+    ata_set_defer_flush(0);
+    g_ext2_flush_pending = 1;
+    if (flush_now && ext2_sync() != 0) result = -1;
+    return result;
+}
+
+static int ext2_end_update(int result) {
+    return ext2_end_update_ex(result, 1);
+}
+
+static int ext2_delete_file_inner(const char* path);
+static int ext2_mkdir_inner(const char* path);
+static int ext2_rmdir_inner(const char* path);
+
 static int ext2_delete_file(const char* path) {
+    ext2_begin_update();
+    return ext2_end_update(ext2_delete_file_inner(path));
+}
+
+static int ext2_mkdir(const char* path) {
+    ext2_begin_update();
+    return ext2_end_update(ext2_mkdir_inner(path));
+}
+
+static int ext2_rmdir(const char* path) {
+    ext2_begin_update();
+    return ext2_end_update(ext2_rmdir_inner(path));
+}
+
+static int ext2_delete_file_inner(const char* path) {
     unsigned int parent, number; unsigned short mode;
     char leaf[EXT2_NAME_MAX + 1];
     if (!g_ext2.mounted || g_ext2.write_protected ||
@@ -810,7 +971,7 @@ static int ext2_delete_file(const char* path) {
     return 0;
 }
 
-static int ext2_mkdir(const char* path) {
+static int ext2_mkdir_inner(const char* path) {
     unsigned int parent, existing; unsigned short mode;
     char leaf[EXT2_NAME_MAX + 1];
     if (!g_ext2.mounted || g_ext2.write_protected ||
@@ -818,7 +979,10 @@ static int ext2_mkdir(const char* path) {
     int inode_number = ext2_alloc_inode(1);
     if (inode_number < 0) return -1;
     int block = ext2_alloc_block();
-    if (block < 0) return -1;
+    if (block < 0) {
+        if (ext2_free_inode((unsigned int)inode_number, 1) != 0) g_ext2.write_protected = 1;
+        return -1;
+    }
     ext2_inode_t child;
     memset(&child, 0, sizeof(child));
     child.mode = 0040755;
@@ -842,7 +1006,7 @@ static int ext2_mkdir(const char* path) {
     return ext2_store_inode(parent, &parent_inode);
 }
 
-static int ext2_rmdir(const char* path) {
+static int ext2_rmdir_inner(const char* path) {
     unsigned int parent, number; unsigned short mode;
     char leaf[EXT2_NAME_MAX + 1];
     if (!g_ext2.mounted || g_ext2.write_protected ||
@@ -856,6 +1020,79 @@ static int ext2_rmdir(const char* path) {
     if (ext2_store_inode(number, &empty) != 0 || ext2_free_inode(number, 1) != 0) return -1;
     if (parent_inode.links_count) parent_inode.links_count--;
     return ext2_store_inode(parent, &parent_inode);
+}
+
+/* Directory entry file type for an inode mode. */
+static unsigned char ext2_dirent_type(unsigned short mode) {
+    switch (mode & 0xF000u) {
+        case EXT2_MODE_DIR: return 2;
+        case 0xA000u: return 7;   /* symlink */
+        default: return 1;
+    }
+}
+
+/* Moves a directory entry (rename(2) semantics): an existing target file is
+ * replaced, an existing target directory must be empty, and a directory may
+ * not be moved inside itself. The inode and its data are untouched. */
+static int ext2_rename_inner(const char* old_path, const char* new_path) {
+    unsigned int old_parent, new_parent, number, existing;
+    unsigned short mode, existing_mode;
+    char old_leaf[EXT2_NAME_MAX + 1], new_leaf[EXT2_NAME_MAX + 1];
+    if (!g_ext2.mounted || g_ext2.write_protected ||
+        ext2_resolve_parent(old_path, &old_parent, old_leaf) != 0 ||
+        ext2_find_in_dir(old_parent, old_leaf, &number, &mode) != 0 ||
+        ext2_resolve_parent(new_path, &new_parent, new_leaf) != 0 ||
+        number == EXT2_ROOT_INO || !strcmp(old_leaf, ".") || !strcmp(old_leaf, "..") ||
+        !strcmp(new_leaf, ".") || !strcmp(new_leaf, "..")) return -1;
+    int is_dir = (mode & 0xF000u) == EXT2_MODE_DIR;
+
+    if (is_dir) {
+        /* The new parent must not be the directory or one of its descendants. */
+        unsigned int cursor = new_parent;
+        for (int depth = 0; cursor != EXT2_ROOT_INO && depth < 256; depth++) {
+            if (cursor == number) return -1;
+            unsigned int up;
+            if (ext2_find_in_dir(cursor, "..", &up, 0) != 0) return -1;
+            cursor = up;
+        }
+    }
+
+    if (ext2_find_in_dir(new_parent, new_leaf, &existing, &existing_mode) == 0) {
+        if (existing == number) return 0;   /* same file */
+        int existing_dir = (existing_mode & 0xF000u) == EXT2_MODE_DIR;
+        if (existing_dir != is_dir) return -1;
+        if (existing_dir ? ext2_rmdir_inner(new_path) : ext2_delete_file_inner(new_path)) return -1;
+    }
+
+    if (ext2_insert_dir_entry(new_parent, new_leaf, number, ext2_dirent_type(mode)) != 0) return -1;
+    if (ext2_remove_dir_entry(old_parent, old_leaf, number) != 0) {
+        g_ext2.write_protected = 1;   /* now linked twice */
+        return -1;
+    }
+    if (is_dir && old_parent != new_parent) {
+        ext2_inode_t from, to;
+        if (ext2_replace_dir_entry(number, "..", old_parent, new_parent) != 0 ||
+            ext2_load_inode(old_parent, &from) != 0) {
+            g_ext2.write_protected = 1;
+            return -1;
+        }
+        if (from.links_count) from.links_count--;
+        if (ext2_store_inode(old_parent, &from) != 0 || ext2_load_inode(new_parent, &to) != 0) {
+            g_ext2.write_protected = 1;
+            return -1;
+        }
+        to.links_count++;
+        if (ext2_store_inode(new_parent, &to) != 0) {
+            g_ext2.write_protected = 1;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int ext2_rename(const char* old_path, const char* new_path) {
+    ext2_begin_update();
+    return ext2_end_update(ext2_rename_inner(old_path, new_path));
 }
 
 static int ext2_write_file_inner(const char* path, const void* data, unsigned int length) {
@@ -923,16 +1160,170 @@ static int ext2_write_file_inner(const char* path, const void* data, unsigned in
 }
 
 static int ext2_write_file(const char* path, const void* data, unsigned int length) {
-    if (!g_ext2.ramdisk && !g_ext2.live_cd) ata_set_defer_flush(1);
-    int res = ext2_write_file_inner(path, data, length);
-    if (!g_ext2.ramdisk && !g_ext2.live_cd) {
-        ata_set_defer_flush(0);
-        if (ata_flush_cache() != 0) {
+    ext2_begin_update();
+    return ext2_end_update(ext2_write_file_inner(path, data, length));
+}
+
+static int ext2_write_at_inner(unsigned int number, unsigned int offset,
+                               const unsigned char* src, unsigned int length) {
+    ext2_inode_t inode;
+    if (ext2_load_inode(number, &inode) != 0 || (inode.mode & 0xF000u) != 0x8000u ||
+        offset > 0xFFFFFFFFu - length) return -1;
+    unsigned int old_size = inode.size;
+    unsigned char* buffer = (unsigned char*)g_ext2_rw_block;
+    unsigned int done = 0;
+    int failed = 0;
+    while (done < length) {
+        unsigned int pos = offset + done;
+        unsigned int logical = pos / EXT2_BLOCK_SIZE;
+        unsigned int in_block = pos % EXT2_BLOCK_SIZE;
+        unsigned int block_start = pos - in_block;
+        unsigned int amount = EXT2_BLOCK_SIZE - in_block;
+        if (amount > length - done) amount = length - done;
+
+        int fresh = ext2_data_block(&inode, logical) == 0;
+        unsigned int physical;
+        if (ext2_ensure_data_block(&inode, logical, &physical) != 0) { failed = 1; break; }
+        if (amount < EXT2_BLOCK_SIZE) {
+            if (fresh) {
+                memset(buffer, 0, EXT2_BLOCK_SIZE);
+            } else {
+                if (ext2_read_block(physical, buffer) != 0) { failed = 1; break; }
+                /* Bytes between the old end of file and this write are a
+                 * hole and must read back as zeroes. */
+                if (old_size < pos) {
+                    unsigned int keep = old_size > block_start ? old_size - block_start : 0;
+                    memset(buffer + keep, 0, in_block - keep);
+                }
+            }
+        }
+        memcpy(buffer + in_block, src + done, amount);
+        if (ext2_write_block(physical, buffer) != 0) { failed = 1; break; }
+        done += amount;
+    }
+    if (offset + done > inode.size) inode.size = offset + done;
+    /* Store the inode even after a failure: it owns any blocks allocated. */
+    if (ext2_store_inode(number, &inode) != 0) return -1;
+    if (failed && !done) return -1;
+    return (int)done;
+}
+
+static int ext2_write_at(const vfs_file_t* file, unsigned int offset, const void* data, unsigned int length) {
+    if (!file || !g_ext2.mounted || g_ext2.write_protected || (!data && length)) return -1;
+    if (!length) return 0;
+    ext2_begin_update();
+    int result = ext2_write_at_inner(file->first_cluster, offset, (const unsigned char*)data, length);
+    int status = ext2_end_update_ex(result < 0 ? -1 : 0, 0);
+    return status < 0 ? -1 : result;
+}
+
+/* Frees the data blocks at logical index >= keep and any indirect block left
+ * empty. Updates inode->block[] and inode->blocks; the caller stores it. */
+static int ext2_free_blocks_from(ext2_inode_t* inode, unsigned int keep) {
+    const unsigned int per = EXT2_BLOCK_SIZE / 4;
+    if (inode->block[14]) return -1;
+    for (unsigned int i = keep; i < 12; i++) {
+        if (!inode->block[i]) continue;
+        if (ext2_free_block(inode->block[i]) != 0) return -1;
+        inode->block[i] = 0;
+        inode->blocks -= 2;
+    }
+    if (inode->block[12]) {
+        unsigned int first = keep > 12 ? keep - 12 : 0;
+        if (first < per) {
+            if (ext2_read_block(inode->block[12], g_ext2_indirect) != 0) return -1;
+            unsigned int* table = (unsigned int*)g_ext2_indirect;
+            int left = 0, changed = 0;
+            for (unsigned int j = 0; j < per; j++) {
+                if (!table[j]) continue;
+                if (j < first) { left = 1; continue; }
+                if (ext2_free_block(table[j]) != 0) return -1;
+                table[j] = 0;
+                inode->blocks -= 2;
+                changed = 1;
+            }
+            if (!left) {
+                if (ext2_free_block(inode->block[12]) != 0) return -1;
+                inode->block[12] = 0;
+                inode->blocks -= 2;
+            } else if (changed && ext2_write_block(inode->block[12], g_ext2_indirect) != 0) {
+                return -1;
+            }
+        }
+    }
+    if (inode->block[13]) {
+        unsigned int base = 12 + per;
+        unsigned int first = keep > base ? keep - base : 0;
+        if (first < per * per) {
+            if (ext2_read_block(inode->block[13], g_ext2_indirect) != 0) return -1;
+            unsigned int* top = (unsigned int*)g_ext2_indirect;
+            int top_left = 0, top_changed = 0;
+            for (unsigned int i = 0; i < per; i++) {
+                if (!top[i]) continue;
+                unsigned int lo = i * per;
+                if (lo + per <= first) { top_left = 1; continue; }
+                if (ext2_read_block(top[i], g_ext2_indirect2) != 0) return -1;
+                unsigned int* bottom = (unsigned int*)g_ext2_indirect2;
+                int left = 0, changed = 0;
+                for (unsigned int j = 0; j < per; j++) {
+                    if (!bottom[j]) continue;
+                    if (lo + j < first) { left = 1; continue; }
+                    if (ext2_free_block(bottom[j]) != 0) return -1;
+                    bottom[j] = 0;
+                    inode->blocks -= 2;
+                    changed = 1;
+                }
+                if (!left) {
+                    if (ext2_free_block(top[i]) != 0) return -1;
+                    top[i] = 0;
+                    inode->blocks -= 2;
+                    top_changed = 1;
+                } else {
+                    if (changed && ext2_write_block(top[i], g_ext2_indirect2) != 0) return -1;
+                    top_left = 1;
+                }
+            }
+            if (!top_left) {
+                if (ext2_free_block(inode->block[13]) != 0) return -1;
+                inode->block[13] = 0;
+                inode->blocks -= 2;
+            } else if (top_changed && ext2_write_block(inode->block[13], g_ext2_indirect) != 0) {
+                return -1;
+            }
+        }
+    }
+    return 0;
+}
+
+/* Sets a regular file's size. Growing leaves a hole (reads as zeroes);
+ * shrinking frees the blocks past the end and zeroes the rest of the last
+ * kept block, so later growth exposes zeroes rather than old data. */
+static int ext2_truncate_inner(unsigned int number, unsigned int length) {
+    ext2_inode_t inode;
+    if (ext2_load_inode(number, &inode) != 0 || (inode.mode & 0xF000u) != 0x8000u) return -1;
+    if (length < inode.size) {
+        unsigned int keep = (length + EXT2_BLOCK_SIZE - 1) / EXT2_BLOCK_SIZE;
+        if (ext2_free_blocks_from(&inode, keep) != 0) {
             g_ext2.write_protected = 1;
             return -1;
         }
+        unsigned int tail = length % EXT2_BLOCK_SIZE;
+        unsigned int physical = tail ? ext2_data_block(&inode, length / EXT2_BLOCK_SIZE) : 0;
+        if (physical) {
+            unsigned char* buffer = (unsigned char*)g_ext2_rw_block;
+            if (ext2_read_block(physical, buffer) != 0) return -1;
+            memset(buffer + tail, 0, EXT2_BLOCK_SIZE - tail);
+            if (ext2_write_block(physical, buffer) != 0) return -1;
+        }
     }
-    return res;
+    inode.size = length;
+    return ext2_store_inode(number, &inode);
+}
+
+static int ext2_truncate(const vfs_file_t* file, unsigned int length) {
+    if (!file || !g_ext2.mounted || g_ext2.write_protected) return -1;
+    ext2_begin_update();
+    return ext2_end_update(ext2_truncate_inner(file->first_cluster, length));
 }
 
 static int ext2_walk(const char* path, unsigned int* inode_out, unsigned short* mode_out) {
@@ -982,8 +1373,9 @@ static int ext2_mount_at(unsigned int partition_lba, unsigned int partition_sect
     unsigned int ramdisk_bytes = g_ext2.ramdisk_bytes;
     memset(&g_ext2, 0, sizeof(g_ext2));
     memset(g_ext2_cache_valid, 0, sizeof(g_ext2_cache_valid));
+    memset(g_ext2_cache_dirty, 0, sizeof(g_ext2_cache_dirty));
     if (!g_ext2_cache_data) {
-        g_ext2_cache_data = (unsigned char*)malloc(EXT2_CACHE_SLOTS * EXT2_BLOCK_SIZE);
+        g_ext2_cache_data = (unsigned char*)malloc((EXT2_CACHE_SLOTS + EXT2_WRITE_RUN) * EXT2_BLOCK_SIZE);
     }
     g_ext2.live_cd = live_cd;
     g_ext2.ramdisk = ramdisk;
@@ -1050,6 +1442,10 @@ static int ext2_mount_root(void) {
         /* Reserve the fixed live-RAM range above app heaps and copy the
          * Multiboot module there before kernel allocations can reuse it. */
         memmove((void*)LIVE_RAMDISK_BASE, (const void*)source, bytes);
+        /* The page allocator kept away from the module until now; hand its
+         * frames back, then keep it away from the RAM disk instead. */
+        paging_release_physical(source, bytes);
+        paging_reserve_physical(LIVE_RAMDISK_BASE, bytes);
         g_ext2.live_cd = 1;
         g_ext2.ramdisk = 1;
         g_ext2.ramdisk_base = LIVE_RAMDISK_BASE;
@@ -1207,4 +1603,8 @@ const vfs_driver_t ext2_vfs_driver = {
     .rmdir = ext2_rmdir,
     .chdir = ext2_chdir,
     .getcwd = ext2_getcwd,
+    .write_at = ext2_write_at,
+    .sync = ext2_sync,
+    .rename = ext2_rename,
+    .truncate = ext2_truncate,
 };

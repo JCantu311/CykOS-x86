@@ -23,5 +23,7 @@ int permissions_chmod(const char* path, unsigned int mode);
 int permissions_chown(const char* path, unsigned int uid, unsigned int gid);
 int permissions_create(const char* path, unsigned int mode, int is_dir);
 int permissions_remove(const char* path);
+int permissions_rename(const char* old_path, const char* new_path,
+                       unsigned int old_mode, unsigned int old_uid, unsigned int old_gid);
 
 #endif

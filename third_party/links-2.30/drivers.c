@@ -37,6 +37,9 @@ extern struct graphics_driver haiku_driver;
 #ifdef GRDRV_GRX
 extern struct graphics_driver grx_driver;
 #endif
+#ifdef GRDRV_CYKWIN
+extern struct graphics_driver cykwin_driver;
+#endif
 #ifdef GRDRV_CYKOS
 extern struct graphics_driver cykos_driver;
 #endif
@@ -51,6 +54,9 @@ extern struct graphics_driver sdl_driver;
  */
 
 static struct graphics_driver *graphics_drivers[] = {
+#ifdef GRDRV_CYKWIN
+	&cykwin_driver,
+#endif
 #ifdef GRDRV_CYKOS
 	&cykos_driver,
 #endif

@@ -1,0 +1,178 @@
+--- a/libnsfb/include/libnsfb.h
++++ b/libnsfb/include/libnsfb.h
+@@ -42,6 +42,7 @@
+     NSFB_SURFACE_LINUX, /**< Linux framebuffer surface */
+     NSFB_SURFACE_ABLE, /**< ABLE framebuffer surface */
+     NSFB_SURFACE_RAM, /**< RAM surface */
++    NSFB_SURFACE_CYKOS, /**< CykOS window or screen surface */
+     NSFB_SURFACE_COUNT, /**< The number of surface kinds */
+ };
+ 
+--- a/libnsfb/Makefile
++++ b/libnsfb/Makefile
+@@ -47,6 +47,14 @@
+ $(eval $(call pkg_config_package_available,NSFB_SDL_AVAILABLE,sdl))
+ $(eval $(call pkg_config_package_available,NSFB_XCB_AVAILABLE,$(NSFB_XCB_PKG_NAMES)))
+ $(eval $(call pkg_config_package_available,NSFB_WLD_AVAILABLE,wayland-client))
++$(eval $(call pkg_config_package_available,NSFB_CYKOS_AVAILABLE,cykwin))
++
++# CykOS: the cykos surface uses the window server client library. Programs
++# link its libraries themselves (outside libnsfb's --whole-archive), so it is
++# not added to REQUIRED_PKGS.
++ifeq ($(NSFB_CYKOS_AVAILABLE),yes)
++  $(eval $(call pkg_config_package_add_flags,cykwin,CFLAGS))
++endif
+ 
+ # Flags and setup for each support library
+ ifeq ($(NSFB_SDL_AVAILABLE),yes)
+--- a/libnsfb/src/surface/Makefile
++++ b/libnsfb/src/surface/Makefile
+@@ -8,6 +8,7 @@
+ SURFACE_HANDLER_$(NSFB_XCB_AVAILABLE) += x.c
+ SURFACE_HANDLER_$(NSFB_VNC_AVAILABLE) += vnc.c
+ SURFACE_HANDLER_$(NSFB_WLD_AVAILABLE) += wld.c
++SURFACE_HANDLER_$(NSFB_CYKOS_AVAILABLE) += cykos.c
+ 
+ DIR_SOURCES := $(SURFACE_HANDLER_yes)
+ 
+--- a/netsurf/frontends/framebuffer/fbtk/event.c
++++ b/netsurf/frontends/framebuffer/fbtk/event.c
+@@ -283,13 +283,13 @@
+ 	-1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,   8,   9, /*   0 -   9 */
+ 	-1,  -1,  -1,  13,  -1,  -1,  -1,  -1,  -1,  -1, /*  10 -  19 */
+ 	-1,  -1,  -1,  -1,  -1,  -1,  -1,  27,  -1,  -1, /*  20 -  29 */
+-	-1,  -1, ' ', '!', '"', '~', '$',  -1, '&', '@', /*  30 -  39 */
++	-1,  -1, ' ', '!', '"', '~', '$',  -1, '&', '"', /*  30 -  39 */
+ 	'(', ')', '*', '+', '<', '_', '>', '?', ')', '!', /*  40 -  49 */
+-	'"', 243, '$', '%', '^', '&', '*', '(', ';', ':', /*  50 -  59 */
++	'@', '#', '$', '%', '^', '&', '*', '(', ';', ':', /*  50 -  59 */
+ 	'<', '+', '>', '?', '@',  -1,  -1,  -1,  -1,  -1, /*  60 -  69 */
+ 	-1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1, /*  70 -  79 */
+ 	-1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1,  -1, /*  80 -  89 */
+-	-1, '{', '|', '}', '~', '_', 254, 'A', 'B', 'C', /*  90 -  99 */
++	-1, '{', '|', '}', '~', '_', '~', 'A', 'B', 'C', /*  90 -  99 */
+ 	'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', /* 100 - 109 */
+ 	'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', /* 110 - 119 */
+ 	'X', 'Y', 'Z',  -1,  -1,  -1,  -1,  -1,  -1,  -1, /* 120 - 129 */
+--- a/netsurf/frontends/framebuffer/fbtk/text.c
++++ b/netsurf/frontends/framebuffer/fbtk/text.c
+@@ -362,6 +362,20 @@
+ 		caret_moved = true;
+ 		break;
+ 
++	case NSFB_KEY_DELETE:
++		if (widget->u.text.idx >= widget->u.text.len)
++			break;
++		memmove(widget->u.text.text + widget->u.text.idx,
++				widget->u.text.text + widget->u.text.idx + 1,
++				widget->u.text.len - widget->u.text.idx);
++		widget->u.text.len--;
++
++		fb_font_width(&font_style, widget->u.text.text,
++				widget->u.text.len, &widget->u.text.width);
++
++		caret_moved = true;
++		break;
++
+ 	case NSFB_KEY_RETURN:
+ 		widget->u.text.enter(widget->u.text.pw, widget->u.text.text);
+ 		break;
+@@ -442,6 +456,11 @@
+ 			break;
+ 		}
+ 
++		/* The text is edited byte by byte: only printable ASCII. */
++		value = fbtk_keycode_to_ucs4(value, modifier);
++		if (value < 0x20 || value > 0x7e)
++			break;
++
+ 		/* allow for new character and null */
+ 		temp = realloc(widget->u.text.text, widget->u.text.len + 2);
+ 		if (temp == NULL) {
+@@ -452,8 +471,7 @@
+ 		memmove(widget->u.text.text + widget->u.text.idx + 1,
+ 				widget->u.text.text + widget->u.text.idx,
+ 				widget->u.text.len - widget->u.text.idx);
+-		widget->u.text.text[widget->u.text.idx] =
+-				fbtk_keycode_to_ucs4(value, modifier);
++		widget->u.text.text[widget->u.text.idx] = value;
+ 		widget->u.text.idx++;
+ 		widget->u.text.len++;
+ 		widget->u.text.text[widget->u.text.len] = '\0';
+--- a/netsurf/frontends/framebuffer/framebuffer.c
++++ b/netsurf/frontends/framebuffer/framebuffer.c
+@@ -40,6 +40,7 @@
+ #include "framebuffer/framebuffer.h"
+ #include "framebuffer/font.h"
+ #include "framebuffer/bitmap.h"
++#include "framebuffer/image_data.h"
+ 
+ /* netsurf framebuffer library handle */
+ static nsfb_t *nsfb;
+@@ -643,6 +644,25 @@
+ bool
+ framebuffer_set_cursor(struct fbtk_bitmap *bm)
+ {
++    /* Also name the shape, for surfaces that show a pointer of their own
++     * (CykOS windows): the surface parameter "pointer=NAME". */
++    const char *name = "default";
++    char param[32];
++
++    if (bm == &hand_image) {
++	name = "hand";
++    } else if (bm == &caret_image) {
++	name = "text";
++    } else if (bm == &progress_image) {
++	name = "progress";
++    } else if (bm == &move_image) {
++	name = "move";
++    } else if (bm == &menu_image) {
++	name = "menu";
++    }
++    snprintf(param, sizeof(param), "pointer=%s", name);
++    nsfb_set_parameters(nsfb, param);
++
+     return nsfb_cursor_set(nsfb, (nsfb_colour_t *)bm->pixdata, bm->width, bm->height, bm->width, bm->hot_x, bm->hot_y);
+ }
+ 
+--- a/netsurf/frontends/framebuffer/Makefile
++++ b/netsurf/frontends/framebuffer/Makefile
+@@ -55,6 +55,11 @@
+ $(eval $(call pkg_config_find_and_add,libnsfb,libnsfb))
+ LDFLAGS += -Wl,--no-whole-archive
+ 
++# CykOS: the libraries of libnsfb's cykos surface (window server client)
++ifeq ($(HOST),i686-cykos)
++  $(eval $(call pkg_config_find_and_add,cykwin,cykwin))
++endif
++
+ # ---------------------------------------------------------------------------
+ # Target setup
+ # ---------------------------------------------------------------------------
+--- a/netsurf/utils/config.h
++++ b/netsurf/utils/config.h
+@@ -76,6 +76,7 @@
+  */
+ #if ((defined(_GNU_SOURCE) && !defined(__APPLE__)) ||	\
+      defined(__riscos__) || \
++     defined(__cykos__) || \
+      defined(NetBSD_v8))
+ #define HAVE_STRCHRNUL
+ #else
+@@ -149,14 +150,14 @@
+ #define HAVE_DIRFD
+ #define HAVE_UNLINKAT
+ #define HAVE_FSTATAT
+-#if (defined(_WIN32) || defined(__riscos__) || defined(__HAIKU__) || defined(__BEOS__) || defined(__amigaos4__) || defined(__AMIGA__) || defined(__MINT__))
++#if (defined(_WIN32) || defined(__riscos__) || defined(__HAIKU__) || defined(__BEOS__) || defined(__amigaos4__) || defined(__AMIGA__) || defined(__MINT__) || defined(__cykos__))
+ #undef HAVE_DIRFD
+ #undef HAVE_UNLINKAT
+ #undef HAVE_FSTATAT
+ #endif
+ 
+ #define HAVE_REGEX
+-#if (defined(__serenity__))
++#if (defined(__serenity__) || defined(__cykos__))
+ #undef HAVE_REGEX
+ #endif
+ 

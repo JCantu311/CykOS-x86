@@ -4,9 +4,8 @@
 #include <stdlib.h>
 #include <unistd.h>
 
-#define SYS_GFX_MODE   187
-#define SYS_GFX_INFO   196
-#define SYS_GFX_BITMAP 197
+#include <cykos/syscall.h>
+
 #define BITMAP_RGBA32  4
 #define BITMAP_XRGB32  6
 

@@ -98,6 +98,7 @@
 #define HAVE_STRRCHR 1
 #define HAVE_STRSPN 1
 #define HAVE_STRSTR 1
+#define HAVE_STRTOD 1
 #define HAVE_STRTOL 1
 #define HAVE_STRTOLL 1
 #define HAVE_STRTOUL 1
@@ -140,10 +141,12 @@
 #define HAVE_LZMA_H 1
 #define HAVE_LIBLZMA 1
 
-/* Graphics mode ("links -g"): the CykOS driver (ports/links/cykos_gr.c) on
- * the high-resolution display modes, with PNG (also used for Links' fonts),
+/* Graphics mode ("links -g"): a window on the CykOS desktop
+ * (ports/links/cykwin_gr.c) when one is running, otherwise the full-screen
+ * CykOS driver (ports/links/cykos_gr.c) on the high-resolution display modes, with PNG (also used for Links' fonts),
  * JPEG and WebP images from the libraries in third_party. */
 #define G 1
+#define GRDRV_CYKWIN 1
 #define GRDRV_CYKOS 1
 #define HAVE_PNG_H 1
 #define HAVE_LIBPNG 1

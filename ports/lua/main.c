@@ -112,6 +112,9 @@ int main(int argc, char** argv) {
     open_library(state, LUA_STRLIBNAME, luaopen_string);
     open_library(state, LUA_TABLIBNAME, luaopen_table);
     open_library(state, LUA_UTF8LIBNAME, luaopen_utf8);
+    open_library(state, LUA_MATHLIBNAME, luaopen_math);
+    open_library(state, LUA_IOLIBNAME, luaopen_io);
+    open_library(state, LUA_OSLIBNAME, luaopen_os);
     int script_index = 0;
     int interactive = argc == 1;
     int status = 0;

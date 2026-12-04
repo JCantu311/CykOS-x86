@@ -130,60 +130,8 @@ int rand(void) {
     return (int)((g_rand_state >> 16) & 0x7FFFu);
 }
 
-long atol(const char* nptr) {
-    return strtol(nptr, (void*)0, 10);
-}
-
-long long atoll(const char* nptr) {
-    return strtoll(nptr, (void*)0, 10);
-}
-
 long labs(long j) {
     return j < 0 ? -j : j;
-}
-
-unsigned long long strtoull(const char* nptr, char** endptr, int base) {
-    const char* s = nptr;
-    while (isspace((unsigned char)*s)) s++;
-    int neg = 0;
-    if (*s == '-') { neg = 1; s++; }
-    else if (*s == '+') s++;
-
-    if (base == 0) {
-        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { base = 16; s += 2; }
-        else if (s[0] == '0') { base = 8; s++; }
-        else base = 10;
-    } else if (base == 16 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
-        s += 2;
-    }
-
-    unsigned long long acc = 0;
-    int any = 0;
-    for (; *s; s++) {
-        int d;
-        unsigned char c = (unsigned char)*s;
-        if (c >= '0' && c <= '9') d = c - '0';
-        else if (c >= 'a' && c <= 'z') d = c - 'a' + 10;
-        else if (c >= 'A' && c <= 'Z') d = c - 'A' + 10;
-        else break;
-        if (d >= base) break;
-        acc = acc * (unsigned long long)base + (unsigned long long)d;
-        any = 1;
-    }
-    if (endptr) *endptr = (char*)(any ? s : nptr);
-    return neg ? (unsigned long long)(-(long long)acc) : acc;
-}
-
-long long strtoll(const char* nptr, char** endptr, int base) {
-    const char* s = nptr;
-    while (isspace((unsigned char)*s)) s++;
-    int neg = (*s == '-');
-    unsigned long long v = strtoull(nptr, endptr, base);
-    return neg ? -(long long)v : (long long)v;
-}
-
-unsigned long strtoul(const char* nptr, char** endptr, int base) {
-    return (unsigned long)strtoull(nptr, endptr, base);
 }
 
 static unsigned int g_mkstemp_seq = 0;
@@ -202,6 +150,28 @@ int mkstemp(char* tmpl) {
             n /= 10u;
         }
         int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) return fd;
+    }
+    errno = EEXIST;
+    return -1;
+}
+
+/* mkostemp(): mkstemp() with extra open() flags (O_APPEND, O_CLOEXEC...). */
+int mkostemp(char* tmpl, int flags) {
+    if (!tmpl) { errno = EINVAL; return -1; }
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    flags &= ~(O_ACCMODE | O_CREAT | O_EXCL);
+    for (int attempt = 0; attempt < 100; attempt++) {
+        unsigned int n = g_mkstemp_seq++;
+        for (int i = 5; i >= 0; i--) {
+            tmpl[len - 6 + (size_t)i] = (char)('0' + (n % 10u));
+            n /= 10u;
+        }
+        int fd = open(tmpl, O_RDWR | O_CREAT | O_EXCL | flags, 0600);
         if (fd >= 0) return fd;
     }
     errno = EEXIST;

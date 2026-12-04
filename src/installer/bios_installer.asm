@@ -351,7 +351,7 @@ e820:
     xor ebx, ebx
     mov di, 0x0500
 .e820_next:
-    cmp dword [0x04FC], 20
+    cmp dword [0x04FC], 64          ; E820_ENTRY_LIMIT in src/kernel/e820.h
     jae .e820_done
     mov dword [es:di+20], 1
     mov eax, 0xE820

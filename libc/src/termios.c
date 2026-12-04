@@ -8,14 +8,9 @@
 #include <stdarg.h>
 #include "syscall.h"
 
-#define SYS_IOCTL 54
-
 static int sys_ioctl(int fd, unsigned long request, void* arg) {
     int ret = __syscall3(SYS_IOCTL, fd, (int)request, (int)arg);
-    if (ret < 0) {
-        errno = -ret;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, EIO);
     return ret;
 }
 

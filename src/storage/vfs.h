@@ -26,6 +26,16 @@ struct vfs_driver {
     int (*rmdir)(const char* path);
     int (*chdir)(const char* path);
     int (*getcwd)(char* buffer, unsigned int capacity);
+    /* Optional: write into an existing regular file at an offset, extending
+     * it as needed. Returns bytes written or -1. Drivers without it fall
+     * back to rewriting the whole file through write_file. */
+    int (*write_at)(const vfs_file_t* file, unsigned int offset, const void* data, unsigned int length);
+    /* Optional: make completed writes durable (flush the drive's cache). */
+    int (*sync)(void);
+    /* Optional: move a directory entry (rename(2) semantics). */
+    int (*rename)(const char* old_path, const char* new_path);
+    /* Optional: set a regular file's size (ftruncate). */
+    int (*truncate)(const vfs_file_t* file, unsigned int length);
 };
 
 int vfs_register_driver(const vfs_driver_t* driver);
@@ -35,7 +45,16 @@ int vfs_find_file(const char* path, vfs_file_t* out_file);
 int vfs_read_file_by_name(const char* path, void* buffer, unsigned int max_bytes);
 int vfs_read_at(const vfs_file_t* file, unsigned int offset, void* buffer, unsigned int length);
 int vfs_write_file(const char* path, const void* data, unsigned int length);
+/* In-place write; the caller has already checked write permission. */
+int vfs_can_write_at(const vfs_file_t* file);
+int vfs_write_at(const vfs_file_t* file, unsigned int offset, const void* data, unsigned int length);
+/* Flushes writes that write_at left in the drive's cache (close, shutdown). */
+int vfs_sync(void);
+/* Sets a file's size; the caller has checked write permission. */
+int vfs_truncate(const char* path, unsigned int length);
 int vfs_delete_file(const char* path);
+/* rename(2): 0, or a negative errno. */
+int vfs_rename(const char* old_path, const char* new_path);
 int vfs_list_directory(const char* path, vfs_dir_callback_t callback);
 int vfs_mkdir(const char* path);
 int vfs_rmdir(const char* path);

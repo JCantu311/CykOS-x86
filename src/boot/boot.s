@@ -6,7 +6,7 @@ extern __bss_end
 
 %define E820_COUNT 0x04FC
 %define E820_MAP   0x0500
-%define E820_LIMIT 20
+%define E820_LIMIT 64          ; E820_ENTRY_LIMIT in src/kernel/e820.h
 
 section .boot       ; Dedicated to Sector 1 ONLY (MBR)
 _start:

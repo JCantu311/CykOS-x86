@@ -8,12 +8,8 @@
 #include "doomkeys.h"
 #include "i_video.h"
 
-#define SYS_MSLEEP       186
-#define SYS_GFX_MODE     187
-#define SYS_GFX_BITMAP   197
-#define SYS_TRY_KEY_EVENT 200
-#define SYS_GET_TICKS_MS 201
-#define SYS_GFX_PALETTE  199
+#include <cykos/syscall.h>
+
 #define GFX_MODE_320X200   2
 
 static int palette_needs_upload = 1;

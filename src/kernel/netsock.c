@@ -3,7 +3,8 @@
  *
  * TCP features: active and passive open, MSS option, sliding-window send with
  * go-back-N retransmission and exponential backoff, zero-window probing,
- * in-order receive (out-of-order segments are dropped and re-acknowledged),
+ * out-of-order reassembly (early segments wait in the receive ring and are
+ * duplicate-acknowledged so the sender fast-retransmits the gap),
  * orderly close (FIN) in both directions, abortive close (RST) when unread
  * data is discarded, TIME_WAIT, and background completion of connections
  * whose descriptors were closed.
@@ -13,6 +14,7 @@
 
 #include "net.h"
 #include "net_internal.h"
+#include "heap.h"
 #include "cykastd.h"
 #include "idt.h"
 
@@ -29,6 +31,7 @@
 #define TCP_TIME_WAIT_MS 2000u
 #define TCP_ORPHAN_MS   30000u
 #define TCP_BACKLOG_MAX 8
+#define TCP_OOO_MAX     8   /* out-of-order ranges remembered per socket */
 
 #define TCP_FIN 0x01u
 #define TCP_SYN 0x02u
@@ -88,6 +91,13 @@ typedef struct {
     unsigned int timewait_until, orphan_deadline;
     int orphaned;           /* no descriptor left; finish the close in background */
 
+    /* Out-of-order data already stored in rx beyond rx_count: sequence
+     * ranges [start, end), and a FIN that arrived ahead of missing data. */
+    unsigned int ooo_start[TCP_OOO_MAX], ooo_end[TCP_OOO_MAX];
+    int ooo_count;
+    int ooo_fin;
+    unsigned int ooo_fin_seq;
+
     int parent;             /* listener index for embryonic/queued children, else -1 */
     int backlog;
     int accept_q[TCP_BACKLOG_MAX];
@@ -141,10 +151,10 @@ static sock_t* sock_alloc(int type) {
         s->rto = TCP_RTO_INIT;
         s->mss = TCP_DEFAULT_MSS;
         s->rx_cap = type == NET_SOCK_STREAM ? TCP_RX_BUF : UDP_RX_BUF;
-        s->rx = (unsigned char*)malloc(s->rx_cap);
+        s->rx = (unsigned char*)kmalloc(s->rx_cap);   /* shared by fork */
         if (type == NET_SOCK_STREAM) {
             s->tx_cap = TCP_TX_BUF;
-            s->tx = (unsigned char*)malloc(s->tx_cap);
+            s->tx = (unsigned char*)kmalloc(s->tx_cap);
         }
         if (!s->rx || (type == NET_SOCK_STREAM && !s->tx)) {
             sock_free(s);
@@ -215,6 +225,59 @@ static void tcp_set_closed(sock_t* s, int err) {
 static unsigned int tcp_rcv_window(const sock_t* s) {
     unsigned int w = s->rx_cap - s->rx_count;
     return w > 0xFFFFu ? 0xFFFFu : w;
+}
+
+/* Keeps an in-window segment that arrived ahead of rcv_nxt: its bytes go to
+ * their final place in the receive ring (past the in-order data) and the
+ * range is remembered until the gap before it is filled. */
+static void tcp_store_ooo(sock_t* s, unsigned int seq, const unsigned char* data,
+                          unsigned int len, int fin) {
+    unsigned int off = seq - s->rcv_nxt;
+    unsigned int space = s->rx_cap - s->rx_count;
+    if (off >= space) return;
+    if (len > space - off) { len = space - off; fin = 0; }
+    unsigned int start = seq, end = seq + len;
+    if (len) {
+        /* Merge with overlapping or adjacent ranges. */
+        for (int i = 0; i < s->ooo_count; i++) {
+            if (SEQ_GT(start, s->ooo_end[i]) || SEQ_LT(end, s->ooo_start[i])) continue;
+            if (SEQ_LT(s->ooo_start[i], start)) start = s->ooo_start[i];
+            if (SEQ_GT(s->ooo_end[i], end)) end = s->ooo_end[i];
+            s->ooo_start[i] = s->ooo_start[--s->ooo_count];
+            s->ooo_end[i] = s->ooo_end[s->ooo_count];
+            i = -1;   /* rescan: the grown range may now touch others */
+        }
+        if (s->ooo_count == TCP_OOO_MAX) return;   /* too fragmented: let it be resent */
+        ring_write(s->rx, s->rx_cap, s->rx_head, s->rx_count + off, data, len);
+        s->ooo_start[s->ooo_count] = start;
+        s->ooo_end[s->ooo_count] = end;
+        s->ooo_count++;
+    }
+    if (fin) {
+        s->ooo_fin = 1;
+        s->ooo_fin_seq = seq + len;
+    }
+}
+
+/* After rcv_nxt advanced: absorb stored ranges that are now contiguous.
+ * Returns 1 if a stored FIN became next in sequence. */
+static int tcp_merge_ooo(sock_t* s) {
+    for (int i = 0; i < s->ooo_count; i++) {
+        if (SEQ_GT(s->ooo_start[i], s->rcv_nxt)) continue;
+        if (SEQ_GT(s->ooo_end[i], s->rcv_nxt)) {
+            unsigned int gained = s->ooo_end[i] - s->rcv_nxt;
+            s->rx_count += gained;
+            s->rcv_nxt = s->ooo_end[i];
+        }
+        s->ooo_start[i] = s->ooo_start[--s->ooo_count];
+        s->ooo_end[i] = s->ooo_end[s->ooo_count];
+        i = -1;
+    }
+    if (s->ooo_fin && s->rcv_nxt == s->ooo_fin_seq) {
+        s->ooo_fin = 0;
+        return 1;
+    }
+    return 0;
 }
 
 /* Sends one segment. Data, if any, comes from the transmit ring at offset
@@ -463,7 +526,7 @@ void tcp_input(unsigned int src, unsigned int dst, const unsigned char* seg, uns
     if (flags & TCP_SYN) { tcp_send_ack(s); return; }
     if (!(flags & TCP_ACK)) return;
 
-    /* Trim data we already have; drop segments that are not next in order. */
+    /* Trim data we already have; keep segments that arrive ahead of a gap. */
     int fin = (flags & TCP_FIN) != 0;
     int need_ack = 0;
     if (SEQ_LT(seq, s->rcv_nxt)) {
@@ -480,7 +543,10 @@ void tcp_input(unsigned int src, unsigned int dst, const unsigned char* seg, uns
         }
     }
     if (seq != s->rcv_nxt && (dlen || fin)) {
-        need_ack = 1;
+        if (SEQ_GT(seq, s->rcv_nxt) && !s->shut_rd &&
+            (s->state == TCP_ESTABLISHED || s->state == TCP_FIN_WAIT_1 || s->state == TCP_FIN_WAIT_2))
+            tcp_store_ooo(s, seq, data, dlen, fin);
+        need_ack = 1;   /* duplicate ACK: the sender retransmits the gap */
         dlen = 0;
         fin = 0;
     }
@@ -544,6 +610,7 @@ void tcp_input(unsigned int src, unsigned int dst, const unsigned char* seg, uns
             }
             s->rcv_nxt += take;
             if (take < dlen) fin = 0; /* the FIN comes after data we could not take */
+            if (!s->shut_rd && s->ooo_count + s->ooo_fin && tcp_merge_ooo(s)) fin = 1;
         }
         need_ack = 1;
     }

@@ -75,8 +75,8 @@ static unsigned int g_loop_head;
 static unsigned int g_loop_count;
 
 /* Scratch buffers; safe because the stack is serialised and output never
- * waits or re-enters net_poll(). They live on the heap because the BIOS
- * kernel image and BSS must stay below the driver arena. */
+ * waits or re-enters net_poll(). They live on the heap to keep the kernel's
+ * BSS small (the UEFI kernel must end below 0x180000). */
 static unsigned char* g_rx_frame;
 static unsigned char* g_loop_rx;
 static unsigned char* g_tx_ip;
@@ -107,6 +107,7 @@ static volatile int g_dns_busy;
 static volatile int g_dns_state;  /* 0 idle, 1 waiting, 2 answer, 3 no such name, 4 failure */
 static unsigned short g_dns_id;
 static unsigned short g_dns_port;
+static unsigned int g_dns_server;  /* server the outstanding query went to */
 static unsigned int g_dns_answer;
 static unsigned int g_dns_ttl;
 
@@ -400,7 +401,8 @@ static void net_handle_icmp(unsigned int src, unsigned int dst, unsigned int ttl
     unsigned int type = pkt[0];
 
     if (type == ICMP_ECHO_REQUEST) {
-        if (len > NET_IP_MAX - 20u) return;
+        /* Never answer broadcast pings (smurf amplification). */
+        if (len > NET_IP_MAX - 20u || net_is_broadcast(dst)) return;
         unsigned char* reply = g_icmp_reply;
         memcpy(reply, pkt, len);
         reply[0] = ICMP_ECHO_REPLY;
@@ -700,6 +702,7 @@ static int dns_query(const char* name, unsigned int* out) {
     unsigned int server = g_dns ? g_dns : 0x08080808u;
     int r = net_prepare_route(server);
     if (r != 0) return r;
+    g_dns_server = server;
 
     for (int attempt = 0; attempt < 3; attempt++) {
         g_dns_port = (unsigned short)(49152u + (net_random32() % 16000u));
@@ -786,7 +789,7 @@ static void net_handle_udp(unsigned int src, unsigned int dst, const unsigned ch
         net_handle_dhcp_packet(data, dlen);
         return;
     }
-    if (g_dns_state == 1 && dport == g_dns_port && sport == 53u) {
+    if (g_dns_state == 1 && dport == g_dns_port && sport == 53u && src == g_dns_server) {
         net_handle_dns(data, dlen);
         return;
     }

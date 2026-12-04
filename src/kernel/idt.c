@@ -3,6 +3,8 @@
 #include "cykastd.h"
 #include "usercmd.h"
 #include "sched.h"
+#include "syscall.h"
+#include "input.h"
 
 #define IDT_ENTRIES 256
 
@@ -10,6 +12,11 @@ static idt_entry_t g_idt[IDT_ENTRIES];
 static idt_ptr_t   g_idtp;
 static isr_handler_t g_interrupt_handlers[IDT_ENTRIES];
 static volatile unsigned int g_pit_ticks;
+static int g_idt_ready;
+
+int idt_is_ready(void) {
+    return g_idt_ready;
+}
 
 unsigned int idt_get_millis(void) {
     /* PIT is configured for 1 kHz, so each interrupt represents 1 ms. */
@@ -22,6 +29,7 @@ static volatile unsigned char g_keyboard_queue[KEYBOARD_QUEUE_SIZE];
 static volatile unsigned char g_keyboard_head;
 static volatile unsigned char g_keyboard_tail;
 static volatile unsigned char g_irq_ctrl_down;
+static volatile unsigned char g_irq_alt_down;
 /* When set, Ctrl+C typed while a program runs aborts it from the IRQ handler.
  * The terminal clears it while a program has turned off ISIG (raw mode), so
  * the program receives Ctrl+C as an ordinary 0x03 byte. */
@@ -50,6 +58,7 @@ static void keyboard_queue_clear(void) {
 void keyboard_irq_reset_state(void) {
     keyboard_queue_clear();
     g_irq_ctrl_down = 0;
+    g_irq_alt_down = 0;
 }
 
 static void keyboard_queue_push(unsigned char scancode) {
@@ -63,7 +72,9 @@ static void keyboard_queue_push(unsigned char scancode) {
 }
 
 void keyboard_irq_inject_scancode(unsigned char scancode) {
-    keyboard_queue_push(scancode);
+    /* USB keyboards and the mouse driver's controller reads come here. */
+    if (input_irq_grabbed()) input_irq_push_scancode(scancode);
+    else keyboard_queue_push(scancode);
 }
 
 #define MOUSE_QUEUE_SIZE 256
@@ -99,28 +110,53 @@ static void mouse_irq_handler(registers_t* regs) {
     outb(0x20, 0x20);
 }
 
+/* Stops the foreground program from the keyboard IRQ (Ctrl+C, or
+ * Ctrl+Alt+Backspace while input is grabbed). */
+static void keyboard_irq_abort_foreground(registers_t* regs) {
+    keyboard_queue_clear();
+    if ((regs->cs & 3u) != 0 && usercmd_redirect_user_irq(regs)) {
+        /* Return to a user-mapped exit trampoline, then terminate by syscall. */
+    } else if (!usercmd_is_app_started()) {
+        /* The loader is still executing on the kernel stack. Let it unwind
+         * normally instead of replacing EIP inside a kernel C call. */
+        usercmd_request_cancel();
+    } else {
+        /* Let kernel syscall frames unwind before redirecting to user mode. */
+        usercmd_request_app_abort();
+        /* A blocking SYS_GET_KEY/SYS_READ may be the kernel frame that
+         * was interrupted. Feed it ETX so it can unwind immediately. */
+        keyboard_queue_push(0x1D); /* Ctrl make */
+        keyboard_queue_push(0x2E); /* C make -> ETX in the keyboard driver */
+    }
+}
+
 static void keyboard_irq_handler(registers_t* regs) {
     unsigned char scancode = inb(0x60);
     random_add_timing(scancode);   /* key timing feeds the random generator */
     if (scancode == 0x1D) g_irq_ctrl_down = 1;
     else if (scancode == 0x9D) g_irq_ctrl_down = 0;
+    else if (scancode == 0x38) g_irq_alt_down = 1;    /* either Alt (E0 38 is AltGr) */
+    else if (scancode == 0xB8) g_irq_alt_down = 0;
 
-    if (g_irq_interrupt_key && g_irq_ctrl_down && scancode == 0x2E && usercmd_is_running()) {
-        keyboard_queue_clear();
-        if ((regs->cs & 3u) != 0 && usercmd_redirect_user_irq(regs)) {
-            /* Return to a user-mapped exit trampoline, then terminate by syscall. */
-        } else if (!usercmd_is_app_started()) {
-            /* The loader is still executing on the kernel stack. Let it unwind
-             * normally instead of replacing EIP inside a kernel C call. */
-            usercmd_request_cancel();
+    if (input_irq_grabbed()) {
+        /* A display server owns the keyboard; Ctrl+C is an ordinary key.
+         * Ctrl+Alt+Backspace takes the keyboard and screen back. */
+        if (g_irq_ctrl_down && g_irq_alt_down && scancode == 0x0E) {
+            input_irq_emergency_release();
+            if ((regs->cs & 3u) != 0 && input_take_restore_request()) {
+                /* User code was interrupted, so no system call is half done
+                 * (they are only switched out at sleep points): give the
+                 * console back now, even if the program never makes
+                 * another system call. Otherwise the next one does it. */
+                syscall_restore_console();
+                syscall_flush_deferred_console();
+            }
+            if (usercmd_is_running()) keyboard_irq_abort_foreground(regs);
         } else {
-            /* Let kernel syscall frames unwind before redirecting to user mode. */
-            usercmd_request_app_abort();
-            /* A blocking SYS_GET_KEY/SYS_READ may be the kernel frame that
-             * was interrupted. Feed it ETX so it can unwind immediately. */
-            keyboard_queue_push(0x1D); /* Ctrl make */
-            keyboard_queue_push(0x2E); /* C make -> ETX in the keyboard driver */
+            input_irq_push_scancode(scancode);
         }
+    } else if (g_irq_interrupt_key && g_irq_ctrl_down && scancode == 0x2E && usercmd_is_running()) {
+        keyboard_irq_abort_foreground(regs);
     } else {
         keyboard_queue_push(scancode);
     }
@@ -131,6 +167,7 @@ static void pit_irq_handler(registers_t* regs) {
     (void)regs;
     g_pit_ticks++;
     outb(0x20, 0x20);
+    syscall_exit_if_killed(regs);   /* a task stopped by Ctrl+Alt+Backspace */
     sched_tick_from_irq();
 }
 
@@ -189,6 +226,20 @@ void register_interrupt_handler(unsigned char n, isr_handler_t handler) {
     g_interrupt_handlers[n] = handler;
 }
 
+/* Enables a legacy PIC line (0-15); register its handler first. */
+void idt_unmask_irq(unsigned int irq) {
+    if (irq >= 16) return;
+    unsigned int flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) :: "memory");
+    if (irq < 8) {
+        outb(0x21, (unsigned char)(inb(0x21) & ~(1u << irq)));
+    } else {
+        outb(0xA1, (unsigned char)(inb(0xA1) & ~(1u << (irq - 8))));
+        outb(0x21, (unsigned char)(inb(0x21) & ~(1u << 2)));   /* cascade */
+    }
+    if (flags & 0x200u) __asm__ volatile("sti" ::: "memory");
+}
+
 // Print 32-bit hex value to VGA screen
 static void print_hex32(unsigned int n) {
     const char hex[] = "0123456789ABCDEF";
@@ -210,6 +261,13 @@ void fault_handler(registers_t* regs) {
         return;
     }
 
+    // A forked user task that faults ends alone; the foreground app's abort
+    // path below runs on that app's stack and must not be entered from
+    // another task.
+    if ((regs->cs & 3u) != 0 && sched_current_pid() > 1u) {
+        syscall_exit_faulted_task(regs);
+    }
+
     // Recover from faults in a loaded app instead of disabling all interrupts
     // and trapping the machine on the kernel panic screen.
     if (usercmd_is_app_started()) {
@@ -218,6 +276,7 @@ void fault_handler(registers_t* regs) {
     }
 
     // Unhandled CPU Exception: Display Blue Screen / Crash Dump
+    syscall_restore_console();   /* the panic must be visible */
     clear_screen();
     print_color_string("================================================================================\n", VGA_RED);
     print_color_string("                    CYKOS KERNEL PANIC: UNHANDLED EXCEPTION                     \n", VGA_RED);
@@ -275,6 +334,8 @@ extern void isr28(void); extern void isr29(void); extern void isr30(void); exter
 extern void isr32(void);  // IRQ0: PIT timer
 extern void isr33(void);  // IRQ1: keyboard
 extern void isr44(void);  // IRQ12: PS/2 mouse
+extern void isr46(void);  // IRQ14: primary IDE
+extern void isr47(void);  // IRQ15: secondary IDE
 extern void isr128(void); // Vector 0x80: Syscall Gate
 
 // Inline assembly defining the raw ISR stubs
@@ -337,12 +398,15 @@ __asm__(
     "ISR_NOERRCODE 32\n"
     "ISR_NOERRCODE 33\n"
     "ISR_NOERRCODE 44\n"   // IRQ12: PS/2 mouse
+    "ISR_NOERRCODE 46\n"   // IRQ14: primary IDE
+    "ISR_NOERRCODE 47\n"   // IRQ15: secondary IDE
 
     // Syscall 0x80 (128)
     "ISR_NOERRCODE 128\n"
 
     // Common landing stub: saves full CPU state, sets kernel segments, calls C dispatcher
     "isr_common_stub:\n"
+    "    cld\n"               // C code assumes DF=0; user mode may have set it (iret restores it).
     "    pusha\n"
     "    movw %ds, %ax\n"
     "    pushl %eax\n"
@@ -357,9 +421,7 @@ __asm__(
     "    movw %ax, %gs\n"
     "    pushl %esp\n"        // Pass segment selectors and CPU state to C.
     "    call fault_handler\n"
-    "    addl $4, %esp\n"
-    "    movl 40(%esp), %eax\n" // Load updated eax from registers_t.eax.
-    "    movl %eax, 40(%esp)\n" // EAX is at byte offset 40 in this saved frame.
+    "    addl $4, %esp\n"     // popa below reloads the (possibly updated) registers_t.eax.
     "    popl %eax\n"
     "    movw %ax, %gs\n"
     "    popl %eax\n"
@@ -419,6 +481,8 @@ void idt_init(void) {
     idt_set_gate(33, (unsigned int)isr33, 0x08, 0x8E);
     register_interrupt_handler(33, keyboard_irq_handler);
     idt_set_gate(44, (unsigned int)isr44, 0x08, 0x8E);
+    idt_set_gate(46, (unsigned int)isr46, 0x08, 0x8E);
+    idt_set_gate(47, (unsigned int)isr47, 0x08, 0x8E);
     register_interrupt_handler(44, mouse_irq_handler);
 
     // Install Syscall Handler at 0x80 (128) - 0xEE sets DPL=3 so userland can call 'int 0x80'
@@ -426,6 +490,7 @@ void idt_init(void) {
 
     // Load IDT into CPU register
     asm volatile("lidt %0" : : "m"(g_idtp));
+    g_idt_ready = 1;
     pic_init();
     /* PIT channel 0 at 1 kHz; channel 2 remains available for PC speaker. */
     outb(0x43, 0x36);

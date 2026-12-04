@@ -26,25 +26,32 @@
 #define SEEK_END 2
 #endif
 
-#define BUFSIZ 512
+#define BUFSIZ       4096
+#define FOPEN_MAX    64
+#define FILENAME_MAX 256
+#define L_tmpnam     32
+#define TMP_MAX      238328
 
 #define _IOFBF 0
 #define _IOLBF 1
 #define _IONBF 2
 
+/* Stream state is private to libc; use the functions below. */
 typedef struct FILE {
-    int   fd;
-    int   flags;
-    int   eof;
-    int   error;
-    char  buf[BUFSIZ];
-    char *write_buf;
-    size_t write_buf_capacity;
-    int   buf_pos;
-    int   buf_len;
-    int   mode; /* 0 = read, 1 = write */
-    int   ungetc_char; /* -1 if empty */
+    int fd;
+    int flags;                 /* libc-internal state bits */
+    int buf_mode;              /* _IOFBF, _IOLBF or _IONBF */
+    unsigned char* buf;
+    size_t buf_size;
+    size_t rpos, rend;         /* unread bytes are buf[rpos..rend) */
+    size_t wlen;               /* pending output bytes in buf[0..wlen) */
+    int ungot;                 /* pushed-back byte, or -1 */
+    pid_t pid;                 /* popen child, or 0 */
+    char* tmp_path;            /* tmpfile: removed when closed */
+    struct FILE* next;         /* list of open streams */
 } FILE;
+
+typedef long fpos_t;
 
 extern FILE* stdin;
 extern FILE* stdout;
@@ -73,6 +80,14 @@ FILE* tmpfile(void);
 char* tmpnam(char* s);
 FILE* popen(const char* command, const char* type);
 int   pclose(FILE* stream);
+int   fgetpos(FILE* stream, fpos_t* pos);
+int   fsetpos(FILE* stream, const fpos_t* pos);
+int   fseeko(FILE* stream, off_t offset, int whence);
+off_t ftello(FILE* stream);
+ssize_t getline(char** lineptr, size_t* n, FILE* stream);
+ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream);
+void  flockfile(FILE* stream);
+void  funlockfile(FILE* stream);
 
 int   fgetc(FILE* stream);
 int   getc(FILE* stream);
@@ -93,6 +108,7 @@ int   vsscanf(const char* input, const char* format, __gnuc_va_list ap);
 int   fscanf(FILE* stream, const char* format, ...);
 int   vfscanf(FILE* stream, const char* format, __gnuc_va_list ap);
 int   scanf(const char* format, ...);
+int   vscanf(const char* format, __gnuc_va_list ap);
 
 int   printf(const char* format, ...);
 int   fprintf(FILE* stream, const char* format, ...);
@@ -102,5 +118,9 @@ int   vprintf(const char* format, __gnuc_va_list ap);
 int   vfprintf(FILE* stream, const char* format, __gnuc_va_list ap);
 int   vsprintf(char* str, const char* format, __gnuc_va_list ap);
 int   vsnprintf(char* str, size_t size, const char* format, __gnuc_va_list ap);
+int   dprintf(int fd, const char* format, ...);
+int   vdprintf(int fd, const char* format, __gnuc_va_list ap);
+int   asprintf(char** strp, const char* format, ...);
+int   vasprintf(char** strp, const char* format, __gnuc_va_list ap);
 
 #endif

@@ -2,6 +2,7 @@
 #include "cykastd.h"
 #include "pci.h"
 #include "paging.h"
+#include "e820.h"
 
 #define NVME_CLASS          0x01u
 #define NVME_SUBCLASS       0x08u
@@ -53,7 +54,8 @@ static nvme_submission_queue_t g_nvme_admin_sq __attribute__((aligned(4096)));
 static nvme_completion_queue_t g_nvme_admin_cq __attribute__((aligned(4096)));
 static nvme_submission_queue_t g_nvme_io_sq __attribute__((aligned(4096)));
 static nvme_completion_queue_t g_nvme_io_cq __attribute__((aligned(4096)));
-static unsigned int g_nvme_prp_list[1024] __attribute__((aligned(4096)));
+/* PRP list: 64-bit entries, one page (512 entries = 2 MiB per command). */
+static unsigned long long g_nvme_prp_list[512] __attribute__((aligned(4096)));
 static unsigned char g_nvme_identify[4096] __attribute__((aligned(4096)));
 static unsigned char g_nvme_namespace[4096] __attribute__((aligned(4096)));
 
@@ -78,18 +80,14 @@ static int nvme_address(const void* pointer, unsigned int* address) {
 }
 
 static int nvme_mmio_region_is_reserved(unsigned int address, unsigned int length) {
-    volatile unsigned int* count_ptr = (volatile unsigned int*)0x04FCu;
-    const unsigned int* map = (const unsigned int*)0x0500u;
-    unsigned int count = *count_ptr;
-    if (!count || count > 20u || address > 0xFFFFFFFFu - length) return 0;
+    const e820_entry_t* map = e820_entries();
+    unsigned int count = e820_count();
+    if (!count || address > 0xFFFFFFFFu - length) return 0;
     unsigned int end = address + length;
     for (unsigned int i = 0; i < count; ++i) {
-        const unsigned int* entry = map + i * 6u;
-        unsigned int base = entry[0], base_high = entry[1];
-        unsigned int bytes = entry[2], bytes_high = entry[3];
-        if (entry[4] != 1u || base_high != 0) continue;
-        unsigned int region_end = bytes_high || bytes > 0xFFFFFFFFu - base
-            ? 0xFFFFFFFFu : base + bytes;
+        unsigned int base, region_end;
+        if (map[i].type != E820_TYPE_USABLE || !e820_entry_range(&map[i], &base, &region_end))
+            continue;
         if (base < end && address < region_end) return 0;
     }
     return 1;
@@ -153,7 +151,9 @@ static int nvme_submit(nvme_submission_queue_t* sq, nvme_completion_queue_t* cq,
     *sq_doorbell = *tail;
 
     for (unsigned int timeout = 0; timeout < NVME_TIMEOUT; ++timeout) {
-        nvme_completion_t* completion = &cq->entries[*head];
+        /* The controller writes the entry by DMA: read it through a volatile
+         * pointer, or the compiler keeps the first value it loaded. */
+        volatile nvme_completion_t* completion = &cq->entries[*head];
         unsigned short status = completion->status;
         if ((status & 1u) == *phase) {
             __asm__ volatile("" ::: "memory");
@@ -363,7 +363,12 @@ int nvme_read_sectors(unsigned int lba, unsigned char count, unsigned short* buf
 int nvme_write_sectors(unsigned int lba, unsigned char count,
                        const unsigned short* buffer) {
     if (!g_nvme_initialized || !buffer || !count || lba >= g_nvme_sectors ||
-        (unsigned int)count > g_nvme_sectors - lba ||
-        nvme_io(0x01, lba, count, (void*)buffer) != 0) return -1;
-    return nvme_io(0x00, 0, 0, 0); /* Flush namespace writes. */
+        (unsigned int)count > g_nvme_sectors - lba) return -1;
+    return nvme_io(0x01, lba, count, (void*)buffer);
+}
+
+/* FLUSH: makes completed writes durable. */
+int nvme_flush(void) {
+    if (!g_nvme_initialized) return -1;
+    return nvme_io(0x00, 0, 0, 0);
 }

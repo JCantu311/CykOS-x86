@@ -172,6 +172,9 @@ typedef struct {
     int (*get_info)(cyk_display_info_t* info);
     int (*draw_bitmap_ex)(int x, int y, const cyk_bitmap_t* bitmap);
     int (*set_palette)(unsigned int first, unsigned int count, const unsigned char* rgb8);
+    // Physical address and byte size of the video memory behind the active
+    // 32-bit linear mode; -1 in text and VGA modes.
+    int (*get_linear_framebuffer)(unsigned int* physical, unsigned int* size);
 } cyk_display_driver_t;
 
 /* Pointer state reported by the mouse driver. */
@@ -181,12 +184,23 @@ typedef struct {
     int wheel;         // wheel steps since the last poll (negative = up)
 } cyk_mouse_state_t;
 
+/* One decoded mouse packet. */
+typedef struct {
+    int dx, dy;        // movement; y grows downwards
+    int buttons;       // bit 0 left, bit 1 right, bit 2 middle
+    int wheel;         // wheel steps (negative = up)
+} cyk_mouse_packet_t;
+
 /* Level 2 Mouse Driver Interface Table */
 typedef struct {
     cyk_module_header_t header;
     int (*poll)(cyk_mouse_state_t* out);           // process input; 0 on success
     void (*set_bounds)(int width, int height);     // position range (screen size)
     char hardware_name[32];
+    // Decodes the next queued packet: 1 when *out was filled, 0 when no
+    // complete packet is waiting, -19 (ENODEV) without a mouse. Packets read
+    // here still move the position poll() reports.
+    int (*read_packet)(cyk_mouse_packet_t* out);
 } cyk_mouse_driver_t;
 
 /* Level 2 Network Interface Controller (NIC) Driver Interface Table */

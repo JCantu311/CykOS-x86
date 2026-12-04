@@ -1,9 +1,9 @@
 #include <dirent.h>
 #include <stdlib.h>
 #include <errno.h>
+#include <string.h>
 #include "syscall.h"
 
-#define SYS_LISTDIR 213
 #define DIR_MAX_ENTRIES 128
 
 DIR* opendir(const char* name) {
@@ -53,4 +53,45 @@ int closedir(DIR* dirp) {
 
 void rewinddir(DIR* dirp) {
     if (dirp) dirp->pos = 0;
+}
+
+/* Reads directory DIR into a new array of entries for which FILTER (if
+ * given) returns nonzero, sorted with COMPAR (if given). */
+int scandir(const char* dir, struct dirent*** namelist,
+            int (*filter)(const struct dirent*),
+            int (*compar)(const struct dirent**, const struct dirent**)) {
+    DIR* d = opendir(dir);
+    if (!d) return -1;
+    struct dirent** list = NULL;
+    int count = 0, capacity = 0;
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (filter && !filter(ent)) continue;
+        if (count == capacity) {
+            int grown = capacity ? capacity * 2 : 16;
+            struct dirent** bigger = realloc(list, (size_t)grown * sizeof(*list));
+            if (!bigger) goto fail;
+            list = bigger;
+            capacity = grown;
+        }
+        struct dirent* copy = malloc(sizeof(*copy));
+        if (!copy) goto fail;
+        memcpy(copy, ent, sizeof(*copy));
+        list[count++] = copy;
+    }
+    closedir(d);
+    if (compar && count > 1)
+        qsort(list, (size_t)count, sizeof(*list), (int (*)(const void*, const void*))compar);
+    *namelist = list;
+    return count;
+fail:
+    while (count > 0) free(list[--count]);
+    free(list);
+    closedir(d);
+    errno = ENOMEM;
+    return -1;
+}
+
+int alphasort(const struct dirent** a, const struct dirent** b) {
+    return strcoll((*a)->d_name, (*b)->d_name);
 }

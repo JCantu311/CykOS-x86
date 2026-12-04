@@ -17,13 +17,11 @@
 #include "links.h"
 #include "arrow.inc"
 
+#include <cykos/syscall.h>
+
 #define NUMBER_OF_DEVICES 10
 #define MOUSE_POLL_MS 20
 
-#define SYS_GFX_MODE   187
-#define SYS_GFX_INFO   196
-#define SYS_GFX_BITMAP 197
-#define SYS_MOUSE_POLL 239
 #define BITMAP_XRGB32  6
 
 struct cykos_info { unsigned width, height, pitch, bpp, format; unsigned char *fb; };

@@ -13,9 +13,15 @@
 #include "terminal.h"
 #include "rtc.h"
 #include "random.h"
+#include "input.h"
+#include "shm.h"
+#include "unixsock.h"
+#include "pty.h"
 
-// Maximum open file descriptors
-#define MAX_FDS 32
+/* Open-file slots shared by all processes, and the per-process descriptor
+ * limit (descriptor numbers stay below libc's FD_SETSIZE of 64). */
+#define MAX_FDS 512   /* descriptors of all processes, and those in flight on sockets */
+#define FD_NUM_LIMIT 64
 #define SYS_FILE_IO_LIMIT (1024 * 1024)
 /* Pipe capacity. Programs written for Linux assume 64 KiB (e.g. Links writes
  * its start-up data into a pipe it only reads later); POSIX only requires 512. */
@@ -36,6 +42,7 @@ typedef struct {
 #define OPEN_RDWR    0x0002
 #define OPEN_CREAT   0x0040
 #define OPEN_EXCL    0x0080
+#define OPEN_NOCTTY  0x0100
 #define OPEN_TRUNC   0x0200
 #define OPEN_APPEND  0x0400
 #define OPEN_NONBLOCK 0x0800
@@ -52,7 +59,68 @@ typedef struct {
     pipe_buf_t* pipe;
     int pipe_write;
     int sock;          /* socket id + 1; 0 when the descriptor is not a socket */
+    int written;       /* regular file written through this descriptor */
+    int device;        /* FD_DEVICE_*, else 0; for /dev/input `cursor` holds the grab generation */
+    int shm;           /* shared memory object id + 1 (shm.c); 0 otherwise */
+    int unix_sock;     /* AF_UNIX socket id + 1 (unixsock.c); 0 otherwise */
+    int pty;           /* pseudo-terminal number + 1 (pty.c); 0 otherwise */
+    int pty_master;    /* with `pty`: the master side (/dev/ptmx), else the slave */
 } fd_table_t;
+
+#define FD_DEVICE_NULL 1   /* /dev/null: reads end of file, writes vanish */
+#define FD_DEVICE_ZERO 2   /* /dev/zero: reads zeroes, writes vanish */
+#define FD_DEVICE_INPUT 3  /* /dev/input: keyboard and mouse events (input.c) */
+
+#define INFLIGHT_OWNER 0xFFFFFFFEu   /* descriptors in flight on an AF_UNIX socket */
+
+/* "/DEV/PTMX" -> -2, "/DEV/PTS/N" -> N, else -1 (any case). */
+static int syscall_pty_path(const char* path) {
+    static const char ptmx[] = "/DEV/PTMX", pts[] = "/DEV/PTS/";
+    unsigned int i = 0;
+    for (; ptmx[i]; i++) {
+        char c = path[i] >= 'a' && path[i] <= 'z' ? (char)(path[i] - 32) : path[i];
+        if (c != ptmx[i]) break;
+    }
+    if (!ptmx[i] && !path[i]) return -2;
+    for (i = 0; pts[i]; i++) {
+        char c = path[i] >= 'a' && path[i] <= 'z' ? (char)(path[i] - 32) : path[i];
+        if (c != pts[i]) return -1;
+    }
+    int n = 0;
+    if (!path[i]) return -1;
+    for (; path[i]; i++) {
+        if (path[i] < '0' || path[i] > '9' || n > 1000) return -1;
+        n = n * 10 + (path[i] - '0');
+    }
+    return n;
+}
+
+/* Device files (case-insensitive like the rest of the filesystem). */
+static int syscall_device_for_path(const char* path) {
+    static const char* names[] = { "/DEV/NULL", "/DEV/ZERO", "/DEV/INPUT" };
+    for (int d = 0; d < 3; d++) {
+        const char* a = path;
+        const char* b = names[d];
+        while (*a && *b) {
+            char c = *a >= 'a' && *a <= 'z' ? (char)(*a - 32) : *a;
+            if (c != *b) break;
+            a++;
+            b++;
+        }
+        if (!*a && !*b) return d + 1;
+    }
+    return 0;
+}
+
+/* "/DEV/SHM/NAME" (any case): the NAME part, else 0. */
+static const char* syscall_shm_name(const char* path) {
+    static const char prefix[] = "/DEV/SHM/";
+    for (unsigned int i = 0; prefix[i]; i++) {
+        char c = path[i] >= 'a' && path[i] <= 'z' ? (char)(path[i] - 32) : path[i];
+        if (c != prefix[i]) return (const char*)0;
+    }
+    return path + sizeof(prefix) - 1u;
+}
 
 static fd_table_t* g_fds;
 static const char* g_pipe_input;
@@ -90,7 +158,7 @@ static int syscall_alloc_fd_slot(void) {
 }
 
 static int syscall_alloc_fd_num(unsigned int owner) {
-    for (int fd = 3; fd < MAX_FDS + 3; fd++) {
+    for (int fd = 3; fd < FD_NUM_LIMIT; fd++) {
         if (syscall_find_fd_slot(owner, fd) < 0) return fd;
     }
     return -1;
@@ -131,7 +199,49 @@ static void syscall_close_fd_slot(int slot) {
         }
     }
     if (g_fds[slot].sock) sock_release(g_fds[slot].sock - 1);
+    if (g_fds[slot].device == FD_DEVICE_INPUT) input_unref(g_fds[slot].cursor);
+    if (g_fds[slot].shm) shm_unref(g_fds[slot].shm - 1);
+    if (g_fds[slot].pty) {
+        int id = g_fds[slot].pty - 1, master = g_fds[slot].pty_master;
+        unsigned int closer = g_fds[slot].owner;
+        memset(&g_fds[slot], 0, sizeof(g_fds[slot]));
+        pty_unref(id, master, closer);
+        return;
+    }
+    if (g_fds[slot].unix_sock) {
+        int id = g_fds[slot].unix_sock - 1;
+        memset(&g_fds[slot], 0, sizeof(g_fds[slot]));   /* free before unref: it can close more */
+        unix_unref(id);
+        return;
+    }
+    /* In-place writes are made durable when the descriptor is closed. */
+    if (g_fds[slot].written) (void)vfs_sync();
     memset(&g_fds[slot], 0, sizeof(g_fds[slot]));
+}
+
+static int path_char_equal(char a, char b) {
+    if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+    if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+    return a == b;
+}
+
+/* Open descriptors name their file by path: follow a rename (of the file or
+ * of a directory above it) so they keep referring to the same file. */
+static void syscall_rename_open_paths(const char* from, const char* to) {
+    unsigned int from_len = strlen(from), to_len = strlen(to);
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (!g_fds[i].in_use || g_fds[i].pipe || g_fds[i].sock || g_fds[i].shm || g_fds[i].unix_sock ||
+            g_fds[i].pty) continue;
+        char* p = g_fds[i].path;
+        unsigned int len = strlen(p), k = 0;
+        while (k < from_len && k < len && path_char_equal(p[k], from[k])) k++;
+        if (k != from_len || (len != from_len && p[from_len] != '/')) continue;
+        if (to_len + (len - from_len) >= sizeof(g_fds[i].path)) continue;
+        char renamed[sizeof(g_fds[i].path)];
+        memcpy(renamed, to, to_len);
+        memcpy(renamed + to_len, p + from_len, len - from_len + 1);
+        memcpy(p, renamed, to_len + (len - from_len) + 1);
+    }
 }
 
 /* A descriptor copy (dup, fork) shares the pipe or socket of the original. */
@@ -141,6 +251,28 @@ static void syscall_fd_add_ref(int slot) {
         else g_fds[slot].pipe->readers++;
     }
     if (g_fds[slot].sock) sock_ref(g_fds[slot].sock - 1);
+    if (g_fds[slot].device == FD_DEVICE_INPUT) input_ref(g_fds[slot].cursor);
+    if (g_fds[slot].shm) shm_ref(g_fds[slot].shm - 1);
+    if (g_fds[slot].unix_sock) unix_ref(g_fds[slot].unix_sock - 1);
+    if (g_fds[slot].pty) pty_ref(g_fds[slot].pty - 1, g_fds[slot].pty_master);
+}
+
+/* Stops every process with the slave of pty `id` open, except two (pty.c:
+ * the interrupt keys spare the session leader, a hang-up the closer). */
+void syscall_pty_stop_users(int id, unsigned int spare, unsigned int spare2, int exit_status) {
+    unsigned int stopped[16];
+    unsigned int count = 0;
+    for (int i = 0; i < MAX_FDS; i++) {
+        fd_table_t* f = &g_fds[i];
+        if (!f->in_use || f->pty != id + 1 || f->pty_master) continue;
+        unsigned int pid = f->owner;
+        if (!pid || pid == INFLIGHT_OWNER || pid == spare || pid == spare2) continue;
+        unsigned int k = 0;
+        while (k < count && stopped[k] != pid) k++;
+        if (k < count) continue;
+        if (count < 16u) stopped[count++] = pid;
+        (void)usercmd_kill_process(pid, exit_status);
+    }
 }
 
 static void syscall_clone_process_fds(unsigned int parent_pid, unsigned int child_pid) {
@@ -269,8 +401,155 @@ static void syscall_defer_console_write(const char* data, unsigned int length,
     }
 }
 
+/* Set when a ring-0 program received the framebuffer address and may have
+ * written text VRAM directly; the console's copy is dropped when it ends. */
+static int g_framebuffer_handed_out;
+
+/* ---- Display ownership --------------------------------------------------
+ * One process at a time may map the linear framebuffer (SYS_GFX_MAP): a
+ * display server. While it holds the screen, other processes cannot change
+ * the mode or draw through the display syscalls, and when it ends - exit,
+ * Ctrl+C, fault, or a task that disappears - the screen returns to text. */
+#define DISPLAY_MAP_MAX 0x2000000u   /* map at most 32 MiB of video memory */
+static unsigned int g_display_owner;            /* PID, 0 when nobody holds the screen */
+static int g_display_owner_is_task;             /* owner is a scheduler task (fork child) */
+static paging_space_t* g_display_map_space;     /* address space holding the mapping */
+static unsigned int g_display_map_address;
+static unsigned int g_display_map_size;
+static unsigned int g_display_map_physical;
+
+/* Ends ownership. The mapping is removed from every address space that has
+ * it - the owner and its forked children - so nothing can write to video
+ * memory once the text console (or the next owner) uses it again. */
+static void syscall_display_release(void) {
+    if (g_display_map_size) paging_revoke_device(g_display_map_physical, g_display_map_size);
+    g_display_map_physical = 0;
+    g_display_owner = 0;
+    g_display_owner_is_task = 0;
+    g_display_map_space = (void*)0;
+    g_display_map_address = 0;
+    g_display_map_size = 0;
+}
+
+static paging_space_t* syscall_current_space(void) {
+    paging_space_t* space = sched_get_current_vm_space();
+    return space ? space : paging_get_active_address_space();
+}
+
+/* Gives the screen and the keyboard back to the text console. */
+void syscall_restore_console(void) {
+    input_release_grab();
+    syscall_display_release();
+    console_set_suspended(0);   /* the mode switch below clears the screen */
+    cyk_display_driver_t* dpy = modload_get_display_driver();
+    if (dpy && dpy->get_mode && dpy->get_mode() != 0) dpy->set_mode(0);
+    console_text_changed();
+}
+
+/* True when another, still running process holds the screen. */
+static int syscall_display_busy(void) {
+    if (!g_display_owner || g_display_owner == usercmd_current_pid()) return 0;
+    if (g_display_owner_is_task && !sched_pid_alive(g_display_owner)) {
+        syscall_restore_console();   /* the owner vanished without cleanup */
+        return 0;
+    }
+    return 1;
+}
+
+static void syscall_display_process_exited(unsigned int pid) {
+    if (pid && pid == g_display_owner) {
+        syscall_restore_console();
+        syscall_flush_deferred_console();
+    }
+}
+
+static int syscall_display_map(registers_t* regs, unsigned int* size_out) {
+    cyk_display_driver_t* dpy = modload_get_display_driver();
+    if ((regs->cs & 3u) == 0) return -EPERM;   /* ring 0 uses SYS_GFX_FRAMEBUF */
+    if (!dpy || !dpy->get_linear_framebuffer) return -ENODEV;
+    if (syscall_display_busy()) return -EBUSY;
+    unsigned int physical, size;
+    if (dpy->get_linear_framebuffer(&physical, &size) != 0) return -EINVAL;   /* no linear mode */
+    if (size > DISPLAY_MAP_MAX) size = DISPLAY_MAP_MAX;
+    unsigned int pid = usercmd_current_pid();
+    paging_space_t* space = syscall_current_space();
+    unsigned int address;
+    if (g_display_owner == pid && g_display_map_address && g_display_map_space == space) {
+        address = g_display_map_address;   /* already mapped */
+        size = g_display_map_size;
+    } else {
+        if (g_display_owner == pid && g_display_map_size)
+            paging_revoke_device(g_display_map_physical, g_display_map_size);   /* stale copies */
+        address = usercmd_map_device(physical, size);
+        if (!address) return -ENOMEM;
+    }
+    g_display_map_physical = physical;
+    g_display_owner = pid;
+    g_display_owner_is_task = sched_current_pid() > 1u;
+    g_display_map_space = space;
+    g_display_map_address = address;
+    g_display_map_size = size;
+    console_set_suspended(1);
+    if (size_out) *size_out = size;
+    return (int)address;
+}
+
+static int syscall_display_unmap(void) {
+    if (!g_display_owner || g_display_owner != usercmd_current_pid()) return -EINVAL;
+    syscall_display_release();
+    return 0;
+}
+
+/* Ends the current forked task: its descriptors, screen ownership and
+ * address space go with it. */
+static void syscall_exit_current_task(int exit_code) __attribute__((noreturn));
+static void syscall_exit_current_task(int exit_code) {
+    unsigned int pid = sched_current_pid();
+    syscall_close_process_fds(pid);
+    paging_space_t* space = sched_get_current_vm_space();
+    sched_set_current_vm_space((void*)0);
+    paging_switch_address_space((void*)0);
+    if (space) paging_destroy_address_space(space);
+    sched_exit(exit_code);
+}
+
+static void syscall_print_hex(unsigned int value) {
+    static const char digits[] = "0123456789ABCDEF";
+    char text[11] = "0x00000000";
+    for (unsigned int i = 0; i < 8u; i++) text[2 + i] = digits[(value >> ((7u - i) * 4u)) & 0xFu];
+    print_string(text);
+}
+
+void syscall_exit_if_killed(const registers_t* regs) {
+    if (!regs || (regs->cs & 3u) == 0 || sched_current_pid() <= 1u) return;
+    int status = sched_current_kill_requested();
+    if (status) syscall_exit_current_task(status);   /* 128 + the signal it stands in for */
+}
+
+void syscall_exit_faulted_task(registers_t* regs) {
+    unsigned int cr2;
+    __asm__ volatile("movl %%cr2, %0" : "=r"(cr2));
+    print_color_string("Process ", VGA_RED);
+    syscall_print_hex(sched_current_pid());
+    print_color_string(" stopped after CPU exception: vector ", VGA_RED);
+    syscall_print_hex(regs->int_no);
+    print_string(", EIP ");
+    syscall_print_hex(regs->eip);
+    if (regs->int_no == 14u) {
+        print_string(", CR2 ");
+        syscall_print_hex(cr2);
+    }
+    print_char('\n');
+    syscall_exit_current_task(128 + (int)regs->int_no);
+}
+
 void syscall_flush_deferred_console(void) {
+    if (g_framebuffer_handed_out) {
+        g_framebuffer_handed_out = 0;
+        console_text_changed();
+    }
     if (syscall_graphics_mode_active()) return;
+    console_flush_held();
     unsigned int length = g_deferred_console_length;
     g_deferred_console_length = 0;
     for (unsigned int i = 0; i < length; i++) {
@@ -279,8 +558,88 @@ void syscall_flush_deferred_console(void) {
     }
 }
 
+/* ---- Working directories ----
+ * The filesystem's own working directory is CykShell's (the shell and the
+ * kernel use it directly, as process 0). A program starts in its parent's
+ * directory: until it calls chdir it has no record here and uses the
+ * shell's, which cannot change while the program runs; a forked child copies
+ * its parent's record. chdir in a program changes only its own record, and
+ * the record goes when the process ends. */
+#define CWD_RECORDS (SCHED_MAX_TASKS + 8)
+typedef struct {
+    unsigned int pid;      /* 0: free */
+    char path[128];
+} cwd_record_t;
+static cwd_record_t* g_cwds;
+
+static cwd_record_t* syscall_cwd_record(unsigned int pid, int create) {
+    if (!pid) return (cwd_record_t*)0;
+    if (!g_cwds) {
+        if (!create) return (cwd_record_t*)0;
+        g_cwds = (cwd_record_t*)kcalloc(CWD_RECORDS, sizeof(cwd_record_t));
+        if (!g_cwds) return (cwd_record_t*)0;
+    }
+    cwd_record_t* free_record = (cwd_record_t*)0;
+    for (int i = 0; i < CWD_RECORDS; i++) {
+        if (g_cwds[i].pid == pid) return &g_cwds[i];
+        if (!g_cwds[i].pid && !free_record) free_record = &g_cwds[i];
+    }
+    if (!create || !free_record) return (cwd_record_t*)0;
+    free_record->pid = pid;
+    return free_record;
+}
+
+/* The working directory of `pid`; returns its length or -1. */
+static int syscall_getcwd_of(unsigned int pid, char* out, unsigned int capacity) {
+    cwd_record_t* record = syscall_cwd_record(pid, 0);
+    if (!record) return vfs_getcwd(out, capacity);
+    unsigned int length = strlen(record->path);
+    if (!out || capacity <= length) return -1;
+    memcpy(out, record->path, length + 1);
+    return (int)length;
+}
+
+static void syscall_copy_cwd(unsigned int parent, unsigned int child) {
+    cwd_record_t* from = syscall_cwd_record(parent, 0);
+    if (!from) return;   /* the child also falls back to the shell's directory */
+    char path[128];
+    memcpy(path, from->path, sizeof(path));
+    cwd_record_t* to = syscall_cwd_record(child, 1);
+    if (to) memcpy(to->path, path, sizeof(path));
+}
+
+/* Resolves "." and ".." and repeated separators in an absolute path,
+ * keeping the case of the names. */
+static int syscall_normalize_path(const char* path, char output[128]) {
+    unsigned int out = 1, pos = 0;
+    output[0] = '/';
+    while (path[pos]) {
+        while (path[pos] == '/' || path[pos] == '\\') pos++;
+        if (!path[pos]) break;
+        unsigned int start = pos;
+        while (path[pos] && path[pos] != '/' && path[pos] != '\\') pos++;
+        unsigned int n = pos - start;
+        if (n == 1 && path[start] == '.') continue;
+        if (n == 2 && path[start] == '.' && path[start + 1] == '.') {
+            while (out > 1 && output[out - 1] != '/') out--;
+            if (out > 1) out--;
+            continue;
+        }
+        unsigned int separator = out > 1 ? 1u : 0u;
+        if (out + separator + n >= 128u) return -1;
+        if (separator) output[out++] = '/';
+        memcpy(output + out, path + start, n);
+        out += n;
+    }
+    output[out] = 0;
+    return 0;
+}
+
 void syscall_close_process_fds(unsigned int owner) {
     if (owner == 0) return;
+    cwd_record_t* cwd = syscall_cwd_record(owner, 0);
+    if (cwd) cwd->pid = 0;
+    syscall_display_process_exited(owner);
     for (int i = 0; i < MAX_FDS; i++) {
         if (g_fds[i].in_use && g_fds[i].owner == owner) {
             syscall_close_fd_slot(i);
@@ -301,7 +660,7 @@ static int syscall_absolute_path(const char* path, char output[128]) {
     }
 
     char cwd[128];
-    int cwd_length = vfs_getcwd(cwd, sizeof(cwd));
+    int cwd_length = syscall_getcwd_of(usercmd_current_pid(), cwd, sizeof(cwd));
     if (cwd_length < 0) return -1;
     unsigned int separator = cwd_length > 1 ? 1 : 0;
     if ((unsigned int)cwd_length + separator + length >= 128) return -1;
@@ -364,6 +723,9 @@ static int syscall_validate_user_arguments(const registers_t* regs,
         case SYS_CYK_RMDIR:
         case SYS_CYK_CHDIR:
         case SYS_EXECVE:
+        case SYS_TRUNCATE:
+        case SYS_RENAME:
+            if (number == SYS_RENAME && !syscall_user_string_valid(regs, (const char*)a2, 128u)) return 0;
             if (!syscall_user_string_valid(regs, (const char*)a1,
                     number == SYS_PRINT_STRING ? 4096u : 128u)) return 0;
             break;
@@ -417,6 +779,17 @@ static int syscall_validate_user_arguments(const registers_t* regs,
                    (!a2 || syscall_user_range_valid(regs, a1, a2));
         case SYS_GFX_INFO:
             return syscall_user_range_valid(regs, a1, 32u);
+        case SYS_GFX_MAP:
+            return !a1 || syscall_user_range_valid(regs, a1, 4u);
+        case SYS_MMAP_ARGS:
+            return syscall_user_range_valid(regs, a1, 6u * sizeof(unsigned int));
+        case SYS_MEMFD_CREATE:
+            return syscall_user_string_valid(regs, (const char*)a1, 256u);
+        case SYS_SOCKETPAIR:
+            return syscall_user_range_valid(regs, regs->esi, 2u * sizeof(int));
+        case SYS_SENDMSG:
+        case SYS_RECVMSG:
+            return syscall_user_range_valid(regs, a2, 28u);
         case SYS_GFX_BITMAP: {
             if (!syscall_user_range_valid(regs, a2, sizeof(cyk_bitmap_t))) return 0;
             const cyk_bitmap_t* bitmap = (const cyk_bitmap_t*)a2;
@@ -554,12 +927,590 @@ static int syscall_install_socket(int id, int nonblock) {
     return fd;
 }
 
+/* ---- Shared memory descriptors (shm.c) ---- */
+#define SYS_MFD_CLOEXEC 1u   /* accepted; descriptors are not inherited across execve anyway */
+#define MMAP_SHARED     0x01
+#define MMAP_PRIVATE    0x02
+#define MMAP_ANONYMOUS  0x20
+#define MMAP_PROT_WRITE 0x2
+
+static int syscall_install_shm_fd(int slot, int fd_num, int id, unsigned int flags, const char* path) {
+    memset(&g_fds[slot], 0, sizeof(g_fds[slot]));
+    g_fds[slot].in_use = 1;
+    g_fds[slot].fd_num = fd_num;
+    g_fds[slot].flags = flags & (OPEN_ACCMODE | OPEN_APPEND | OPEN_NONBLOCK);
+    g_fds[slot].owner = usercmd_current_pid();
+    g_fds[slot].shm = id + 1;
+    unsigned int length = strlen(path);
+    if (length >= sizeof(g_fds[slot].path)) length = sizeof(g_fds[slot].path) - 1u;
+    memcpy(g_fds[slot].path, path, length);
+    return fd_num;
+}
+
+/* write(2) on a shared memory object: it grows to hold the data. */
+static int syscall_shm_write(fd_table_t* f, const void* buffer, unsigned int count) {
+    if ((f->flags & OPEN_ACCMODE) == OPEN_RDONLY) return -EBADF;
+    int id = f->shm - 1;
+    if (f->flags & OPEN_APPEND) f->cursor = shm_size(id);
+    if (count > 0xFFFFFFFFu - f->cursor) return -EFBIG;
+    if (f->cursor + count > shm_size(id)) {
+        int r = shm_truncate(id, f->cursor + count);
+        if (r < 0) return r;
+    }
+    int wrote = shm_write(id, f->cursor, buffer, count);
+    if (wrote > 0) f->cursor += (unsigned int)wrote;
+    return wrote;
+}
+
+/* mmap(2): anonymous memory (private, or shared with forked children) and
+ * shared memory objects. Other descriptors give -ENODEV; the C library
+ * reads files into private mappings itself. Returns the address or -errno. */
+static int syscall_mmap(unsigned int addr, unsigned int length, int prot, int flags,
+                        int fd, unsigned int offset) {
+    int type = flags & 3;
+    int writable = (prot & MMAP_PROT_WRITE) != 0;
+    if (!length || (type != MMAP_SHARED && type != MMAP_PRIVATE)) return -EINVAL;
+    if (flags & MMAP_ANONYMOUS) {
+        if (type == MMAP_PRIVATE) {
+            unsigned int r = usercmd_mmap(addr, length, prot, flags);
+            return r == (unsigned int)-1 ? -ENOMEM : (int)r;
+        }
+        if (length > SHM_SIZE_MAX) return -ENOMEM;
+        int id;
+        int r = shm_create_anonymous(length, &id);
+        if (r < 0) return r;
+        r = usercmd_mmap_shared(addr, length, flags, id, 0, writable);
+        shm_unref(id);   /* the mapping keeps it alive */
+        return r;
+    }
+    if (offset & 4095u) return -EINVAL;
+    int slot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+    if (slot < 0) return -EBADF;
+    fd_table_t* f = &g_fds[slot];
+    if (f->device == FD_DEVICE_ZERO)   /* the traditional way to ask for anonymous memory */
+        return syscall_mmap(addr, length, prot, flags | MMAP_ANONYMOUS, -1, 0);
+    if (!f->shm) return -ENODEV;
+    unsigned int access = f->flags & OPEN_ACCMODE;
+    if (access == OPEN_WRONLY) return -EACCES;
+    int id = f->shm - 1;
+    if (type == MMAP_SHARED) {
+        if (writable && access != OPEN_RDWR) return -EACCES;
+        return usercmd_mmap_shared(addr, length, flags, id, offset, writable);
+    }
+    unsigned int size = shm_size(id);
+    if (offset > size || length > size - offset) return -ENXIO;
+    unsigned int r = usercmd_mmap(addr, length, prot, flags);   /* a private copy */
+    if (r == (unsigned int)-1) return -ENOMEM;
+    (void)shm_read(id, offset, (void*)r, length);
+    return (int)r;
+}
+
+/* ---- AF_UNIX descriptors (unixsock.c) ----
+ * Descriptors sent over a socket travel as "in-flight" slots of the
+ * descriptor table: a copy of the sender's slot that no process owns, until
+ * the receiver gets it or the message is destroyed. */
+#define SOCK_MSG_PEEK     0x02u
+#define SOCK_MSG_CTRUNC   0x08u
+#define SOCK_MSG_TRUNC    0x20u
+#define SOCK_MSG_DONTWAIT 0x40u
+#define SOCK_SOL_SOCKET   1
+#define SOCK_SCM_RIGHTS   1
+#define SOCK_MAX_IOV      64
+#define SOCK_MSG_BUFFER_MAX 0x40000u   /* sendmsg/recvmsg on TCP/UDP gather through the kernel heap */
+
+void syscall_release_inflight(int handle) {
+    if (handle >= 0 && handle < MAX_FDS && g_fds[handle].in_use && g_fds[handle].owner == INFLIGHT_OWNER)
+        syscall_close_fd_slot(handle);
+}
+
+static int syscall_make_inflight(int fd) {
+    int slot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+    if (slot < 0) return -EBADF;
+    int copy = syscall_alloc_fd_slot();
+    if (copy < 0) return -ENFILE;
+    g_fds[copy] = g_fds[slot];
+    g_fds[copy].owner = INFLIGHT_OWNER;
+    g_fds[copy].fd_num = -1;
+    syscall_fd_add_ref(copy);
+    return copy;
+}
+
+/* Gives an in-flight descriptor to the current process: its number, or -1
+ * (it is closed) when the process has no free number. */
+static int syscall_receive_inflight(int handle) {
+    unsigned int owner = usercmd_current_pid();
+    int fd = syscall_alloc_fd_num(owner);
+    if (fd < 0) {
+        syscall_release_inflight(handle);
+        return -1;
+    }
+    g_fds[handle].owner = owner;
+    g_fds[handle].fd_num = fd;
+    return fd;
+}
+
+static int syscall_fd_unix(int fd, int* nonblock) {
+    int slot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+    if (slot < 0) return -EBADF;
+    if (!g_fds[slot].unix_sock) return -ENOTSOCK;
+    if (nonblock) *nonblock = (g_fds[slot].flags & OPEN_NONBLOCK) != 0;
+    return g_fds[slot].unix_sock - 1;
+}
+
+/* Creates a descriptor for AF_UNIX socket `id`; drops the socket on failure. */
+static int syscall_install_unix(int id, int nonblock) {
+    unsigned int owner = usercmd_current_pid();
+    int slot = syscall_alloc_fd_slot();
+    int fd = syscall_alloc_fd_num(owner);
+    if (slot < 0 || fd < 0) {
+        unix_unref(id);
+        return slot < 0 ? -ENFILE : -EMFILE;
+    }
+    memset(&g_fds[slot], 0, sizeof(g_fds[slot]));
+    g_fds[slot].in_use = 1;
+    g_fds[slot].owner = owner;
+    g_fds[slot].fd_num = fd;
+    g_fds[slot].flags = OPEN_RDWR | (nonblock ? OPEN_NONBLOCK : 0);
+    g_fds[slot].unix_sock = id + 1;
+    return fd;
+}
+
+/* struct sockaddr_un: u16 family (1), then a path, or for the abstract
+ * namespace a 0 byte and a name of addrlen - 3 bytes. */
+static int syscall_read_sockaddr_un(const registers_t* regs, unsigned int addr, unsigned int len,
+                                    unix_addr_t* out) {
+    if (!addr) return -EFAULT;
+    if (len < 3u) return -EINVAL;
+    if (len > 2u + 108u) len = 2u + 108u;
+    if (!syscall_user_range_valid(regs, addr, len)) return -EFAULT;
+    const unsigned char* a = (const unsigned char*)addr;
+    if ((a[0] | (a[1] << 8)) != 1) return -EAFNOSUPPORT;
+    const unsigned char* name = a + 2;
+    unsigned int n = len - 2u;
+    memset(out, 0, sizeof(*out));
+    if (name[0] == 0) {
+        out->len = n;
+        memcpy(out->bytes, name, n);
+        return 0;
+    }
+    char path[109];
+    unsigned int k = 0;
+    while (k < n && name[k]) {
+        path[k] = (char)name[k];
+        k++;
+    }
+    path[k] = 0;
+    char absolute[128];
+    if (syscall_absolute_path(path, absolute) != 0) return -ENOENT;
+    unsigned int length = strlen(absolute);
+    if (length >= UNIX_ADDR_MAX) return -ENAMETOOLONG;
+    memcpy(out->bytes, absolute, length);
+    out->len = length;
+    return 0;
+}
+
+static int syscall_write_sockaddr_un(const registers_t* regs, unsigned int addr, unsigned int lenptr,
+                                     const unix_addr_t* name) {
+    if (!addr) return 0;
+    if (!lenptr || !syscall_user_range_valid(regs, lenptr, 4u)) return -EFAULT;
+    unsigned char sa[2u + UNIX_ADDR_MAX + 1u];
+    memset(sa, 0, sizeof(sa));
+    sa[0] = 1;
+    unsigned int full = 2u;
+    if (name && name->len) {
+        memcpy(sa + 2, name->bytes, name->len);
+        full = 2u + name->len + (name->bytes[0] ? 1u : 0u);   /* paths end with a 0 byte */
+    }
+    unsigned int n = *(unsigned int*)lenptr < full ? *(unsigned int*)lenptr : full;
+    if (n && !syscall_user_range_valid(regs, addr, n)) return -EFAULT;
+    memcpy((void*)addr, sa, n);
+    *(unsigned int*)lenptr = full;
+    return 0;
+}
+
+static int syscall_unix_unlink(const char* absolute_path) {
+    unix_addr_t name;
+    unsigned int length = strlen(absolute_path);
+    if (!length || length >= UNIX_ADDR_MAX) return -ENOENT;
+    name.len = length;
+    memcpy(name.bytes, absolute_path, length);
+    return unix_unlink_name(&name);
+}
+
+/* unix_recv, giving received descriptors to the caller when `fds` has room
+ * (count in *nfds) and closing the others. *ctrunc reports a loss. */
+static int syscall_unix_recv(int id, const unix_iov_t* iov, int iovcnt, int flags, int nonblock,
+                             int* fds, int fds_room, unix_addr_t* from, int* msg_flags) {
+    int handles[UNIX_MAX_FDS];
+    int count = 0, mflags = 0;
+    int r = unix_recv(id, iov, iovcnt, flags, nonblock, handles, &count, from, &mflags);
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (fds && kept < fds_room) {
+            int fd = syscall_receive_inflight(handles[i]);
+            if (fd >= 0) {
+                fds[kept++] = fd;
+                continue;
+            }
+        } else {
+            syscall_release_inflight(handles[i]);
+        }
+        mflags |= SOCK_MSG_CTRUNC;
+    }
+    if (fds) fds[UNIX_MAX_FDS] = kept;   /* the count rides after the array */
+    if (msg_flags) *msg_flags = mflags;
+    return r;
+}
+
+/* struct msghdr (i386): name, namelen, iov, iovlen, control, controllen, flags. */
+typedef struct {
+    unsigned int name, namelen, iov, iovlen, control, controllen, flags;
+} user_msghdr_t;
+
+static int syscall_read_iov(const registers_t* regs, const user_msghdr_t* m, unix_iov_t* iov,
+                            unsigned int* total_out) {
+    if (m->iovlen > SOCK_MAX_IOV) return -EMSGSIZE;
+    if (m->iovlen && !syscall_user_range_valid(regs, m->iov, m->iovlen * 8u)) return -EFAULT;
+    unsigned int total = 0;
+    for (unsigned int i = 0; i < m->iovlen; i++) {
+        const unsigned int* v = (const unsigned int*)(m->iov + i * 8u);
+        iov[i].base = (void*)v[0];
+        iov[i].len = v[1];
+        if (iov[i].len > SYS_FILE_IO_LIMIT - total) return -EMSGSIZE;
+        if (iov[i].len && !syscall_user_range_valid(regs, v[0], v[1])) return -EFAULT;
+        total += iov[i].len;
+    }
+    *total_out = total;
+    return 0;
+}
+
+/* sendmsg/recvmsg on a TCP or UDP socket: gathered through a kernel buffer,
+ * without control data. */
+static int syscall_inet_msg(registers_t* regs, int id, int nonblock, unsigned int msgp, int sending,
+                            unsigned int flags) {
+    user_msghdr_t m;
+    memcpy(&m, (const void*)msgp, sizeof(m));
+    unix_iov_t iov[SOCK_MAX_IOV];
+    unsigned int total;
+    int r = syscall_read_iov(regs, &m, iov, &total);
+    if (r) return r;
+    if (sending && m.control && m.controllen) return -EOPNOTSUPP;
+    if (total > SOCK_MSG_BUFFER_MAX) total = SOCK_MSG_BUFFER_MAX;
+    unsigned char* buffer = (unsigned char*)kmalloc(total ? total : 1u);
+    if (!buffer) return -ENOMEM;
+    unsigned int ip = 0;
+    unsigned short port = 0;
+    if (sending) {
+        unsigned int done = 0;
+        for (unsigned int i = 0; i < m.iovlen && done < total; i++) {
+            unsigned int n = iov[i].len < total - done ? iov[i].len : total - done;
+            memcpy(buffer + done, iov[i].base, n);
+            done += n;
+        }
+        int has_dst = m.name && m.namelen;
+        r = has_dst ? syscall_read_sockaddr(regs, m.name, m.namelen, &ip, &port) : 0;
+        if (r == 0) r = sock_send(id, buffer, total, nonblock, has_dst, ip, port);
+    } else {
+        r = sock_recv(id, buffer, total, nonblock, (flags & SOCK_MSG_PEEK) != 0, &ip, &port);
+        unsigned int done = 0;
+        for (unsigned int i = 0; r > 0 && i < m.iovlen && done < (unsigned int)r; i++) {
+            unsigned int n = iov[i].len < (unsigned int)r - done ? iov[i].len : (unsigned int)r - done;
+            memcpy(iov[i].base, buffer + done, n);
+            done += n;
+        }
+        if (r >= 0) {
+            (void)syscall_write_sockaddr(regs, m.name, msgp + 4u, ip, port);
+            ((user_msghdr_t*)msgp)->controllen = 0;
+            ((user_msghdr_t*)msgp)->flags = 0;
+        }
+    }
+    free(buffer);
+    return r;
+}
+
+static int syscall_unix_sendmsg(registers_t* regs, int id, int nonblock, unsigned int msgp) {
+    user_msghdr_t m;
+    memcpy(&m, (const void*)msgp, sizeof(m));
+    unix_iov_t iov[SOCK_MAX_IOV];
+    unsigned int total;
+    int r = syscall_read_iov(regs, &m, iov, &total);
+    if (r) return r;
+    unix_addr_t dest;
+    int has_dest = m.name && m.namelen;
+    if (has_dest && (r = syscall_read_sockaddr_un(regs, m.name, m.namelen, &dest)) != 0) return r;
+    int handles[UNIX_MAX_FDS];
+    int count = 0;
+    if (m.control && m.controllen) {
+        if (!syscall_user_range_valid(regs, m.control, m.controllen)) return -EFAULT;
+        unsigned int pos = 0;
+        while (r == 0 && pos + 12u <= m.controllen) {
+            const unsigned int* c = (const unsigned int*)(m.control + pos);
+            if (c[0] < 12u || c[0] > m.controllen - pos) {
+                r = -EINVAL;
+                break;
+            }
+            if (c[1] == SOCK_SOL_SOCKET && c[2] == SOCK_SCM_RIGHTS) {
+                for (unsigned int k = 0; k < (c[0] - 12u) / 4u; k++) {
+                    if (count == UNIX_MAX_FDS) {
+                        r = -EINVAL;
+                        break;
+                    }
+                    int h = syscall_make_inflight((int)c[3 + k]);
+                    if (h < 0) {
+                        r = h;
+                        break;
+                    }
+                    handles[count++] = h;
+                }
+            }
+            pos += (c[0] + 3u) & ~3u;
+        }
+    }
+    if (r == 0) {
+        r = unix_send(id, iov, (int)m.iovlen, handles, count, has_dest ? &dest : (unix_addr_t*)0, nonblock);
+        if (r > 0 || (r == 0 && unix_type(id) != UNIX_SOCK_STREAM)) count = 0;   /* the message has them */
+    }
+    for (int i = 0; i < count; i++) syscall_release_inflight(handles[i]);
+    return r;
+}
+
+static int syscall_unix_recvmsg(registers_t* regs, int id, int nonblock, unsigned int msgp,
+                                unsigned int flags) {
+    user_msghdr_t m;
+    memcpy(&m, (const void*)msgp, sizeof(m));
+    unix_iov_t iov[SOCK_MAX_IOV];
+    unsigned int total;
+    int r = syscall_read_iov(regs, &m, iov, &total);
+    if (r) return r;
+    unsigned int room = 0;
+    if (m.control && m.controllen) {
+        if (!syscall_user_range_valid(regs, m.control, m.controllen)) return -EFAULT;
+        if (m.controllen >= 16u) room = (m.controllen - 12u) / 4u;
+        if (room > UNIX_MAX_FDS) room = UNIX_MAX_FDS;
+    }
+    int fds[UNIX_MAX_FDS + 1];
+    unix_addr_t from;
+    int mflags = 0;
+    r = syscall_unix_recv(id, iov, (int)m.iovlen,
+                          ((flags & SOCK_MSG_PEEK) ? UNIX_RECV_PEEK : 0) |
+                          ((flags & SOCK_MSG_TRUNC) ? UNIX_RECV_TRUNC : 0),
+                          nonblock, fds, (int)room, &from, &mflags);
+    if (r < 0) return r;
+    user_msghdr_t* out = (user_msghdr_t*)msgp;
+    int kept = fds[UNIX_MAX_FDS];
+    if (kept) {
+        unsigned int* c = (unsigned int*)m.control;
+        c[0] = 12u + (unsigned int)kept * 4u;
+        c[1] = SOCK_SOL_SOCKET;
+        c[2] = SOCK_SCM_RIGHTS;
+        for (int i = 0; i < kept; i++) c[3 + i] = (unsigned int)fds[i];
+        out->controllen = c[0];
+    } else {
+        out->controllen = 0;
+    }
+    if (m.name) (void)syscall_write_sockaddr_un(regs, m.name, msgp + 4u, &from);
+    out->flags = (unsigned int)mflags;
+    return r;
+}
+
+/* Socket calls on AF_UNIX descriptors and the calls that may create them.
+ * Returns 1 with *result set when it handled the call. */
+static int syscall_unix_call(registers_t* regs, unsigned int num, unsigned int arg1,
+                             unsigned int arg2, unsigned int arg3, int* result) {
+    int nonblock = 0, r;
+    int id;
+    switch (num) {
+        case SYS_SOCKET:
+            if (arg1 != 1u) return 0;
+            r = unix_create((int)(arg2 & 0xFFu), &id);
+            *result = r < 0 ? r : syscall_install_unix(id, (arg2 & 0x800u) != 0);
+            return 1;
+        case SYS_SOCKETPAIR: {
+            int a, b;
+            if (arg1 != 1u) {
+                *result = -EOPNOTSUPP;
+                return 1;
+            }
+            r = unix_pair((int)(arg2 & 0xFFu), &a, &b);
+            if (r < 0) {
+                *result = r;
+                return 1;
+            }
+            int fa = syscall_install_unix(a, (arg2 & 0x800u) != 0);
+            if (fa < 0) {
+                unix_unref(b);
+                *result = fa;
+                return 1;
+            }
+            int fb = syscall_install_unix(b, (arg2 & 0x800u) != 0);
+            if (fb < 0) {
+                int slot = syscall_find_fd_slot(usercmd_current_pid(), fa);
+                if (slot >= 0) syscall_close_fd_slot(slot);
+                *result = fb;
+                return 1;
+            }
+            ((int*)regs->esi)[0] = fa;
+            ((int*)regs->esi)[1] = fb;
+            *result = 0;
+            return 1;
+        }
+        case SYS_SENDMSG:
+        case SYS_RECVMSG:
+            id = syscall_fd_unix((int)arg1, &nonblock);
+            if (arg3 & SOCK_MSG_DONTWAIT) nonblock = 1;
+            if (id == -ENOTSOCK) {
+                id = syscall_fd_socket((int)arg1, &nonblock);
+                if (arg3 & SOCK_MSG_DONTWAIT) nonblock = 1;
+                *result = id < 0 ? id : syscall_inet_msg(regs, id, nonblock, arg2, num == SYS_SENDMSG, arg3);
+            } else if (id < 0) {
+                *result = id;
+            } else {
+                *result = num == SYS_SENDMSG ? syscall_unix_sendmsg(regs, id, nonblock, arg2)
+                                             : syscall_unix_recvmsg(regs, id, nonblock, arg2, arg3);
+            }
+            return 1;
+        case SYS_BIND: case SYS_CONNECT: case SYS_LISTEN: case SYS_ACCEPT: case SYS_SHUTDOWN:
+        case SYS_GETSOCKNAME: case SYS_GETPEERNAME:
+            id = syscall_fd_unix((int)arg1, &nonblock);
+            break;
+        case SYS_SENDTO: case SYS_RECVFROM: case SYS_SETSOCKOPT: case SYS_GETSOCKOPT:
+            if (!syscall_user_range_valid(regs, arg1, num == SYS_SENDTO || num == SYS_RECVFROM ? 24u : 20u))
+                return 0;   /* the other path reports it */
+            id = syscall_fd_unix(*(const int*)arg1, &nonblock);
+            break;
+        default:
+            return 0;
+    }
+    if (id == -ENOTSOCK || id == -EBADF) return 0;   /* not ours: TCP/UDP or no descriptor */
+    unix_addr_t name;
+    switch (num) {
+        case SYS_BIND:
+        case SYS_CONNECT:
+            r = syscall_read_sockaddr_un(regs, arg2, arg3, &name);
+            if (r == 0) r = num == SYS_BIND ? unix_bind(id, &name) : unix_connect(id, &name, nonblock);
+            break;
+        case SYS_LISTEN:
+            r = unix_listen(id, (int)arg2);
+            break;
+        case SYS_ACCEPT: {
+            int child;
+            if (arg2 && (!arg3 || !syscall_user_range_valid(regs, arg3, 4u))) {
+                r = -EFAULT;
+                break;
+            }
+            r = unix_accept(id, nonblock, &child);
+            if (r < 0) break;
+            r = syscall_install_unix(child, 0);
+            if (r >= 0 && arg2 && unix_name(child, 1, &name) == 0)
+                (void)syscall_write_sockaddr_un(regs, arg2, arg3, &name);
+            break;
+        }
+        case SYS_SHUTDOWN:
+            r = unix_shutdown(id, (int)arg2);
+            break;
+        case SYS_GETSOCKNAME:
+        case SYS_GETPEERNAME:
+            if (!arg2) {
+                r = -EFAULT;
+                break;
+            }
+            r = unix_name(id, num == SYS_GETPEERNAME, &name);
+            if (r == 0) r = syscall_write_sockaddr_un(regs, arg2, arg3, &name);
+            break;
+        case SYS_SENDTO:
+        case SYS_RECVFROM: {
+            unsigned int v[6];
+            memcpy(v, (const void*)arg1, sizeof(v));
+            if (v[3] & SOCK_MSG_DONTWAIT) nonblock = 1;
+            if (v[2] > SYS_FILE_IO_LIMIT || (v[2] && !syscall_user_range_valid(regs, v[1], v[2]))) {
+                r = -EFAULT;
+                break;
+            }
+            unix_iov_t iov = { (void*)v[1], v[2] };
+            if (num == SYS_SENDTO) {
+                int has_dest = v[4] != 0;
+                r = has_dest ? syscall_read_sockaddr_un(regs, v[4], v[5], &name) : 0;
+                if (r == 0) r = unix_send(id, &iov, 1, 0, 0, has_dest ? &name : (unix_addr_t*)0, nonblock);
+            } else {
+                if (v[4] && (!v[5] || !syscall_user_range_valid(regs, v[5], 4u))) {
+                    r = -EFAULT;
+                    break;
+                }
+                r = syscall_unix_recv(id, &iov, 1,
+                                      ((v[3] & SOCK_MSG_PEEK) ? UNIX_RECV_PEEK : 0) |
+                                      ((v[3] & SOCK_MSG_TRUNC) ? UNIX_RECV_TRUNC : 0),
+                                      nonblock, (int*)0, 0, &name, (int*)0);
+                if (r >= 0) (void)syscall_write_sockaddr_un(regs, v[4], v[5], &name);
+            }
+            break;
+        }
+        case SYS_SETSOCKOPT:
+        case SYS_GETSOCKOPT: {
+            /* args: fd, level, name, value, len (set) / len* (get) */
+            if (!syscall_user_range_valid(regs, arg1, 20u)) {
+                r = -EFAULT;
+                break;
+            }
+            unsigned int v[5];
+            memcpy(v, (const void*)arg1, sizeof(v));
+            if (v[1] != SOCK_SOL_SOCKET) {
+                r = -ENOPROTOOPT;
+                break;
+            }
+            if (num == SYS_SETSOCKOPT) {
+                /* Buffer sizes are fixed; credentials are always available. */
+                r = (v[2] == 2 || v[2] == 7 || v[2] == 8 || v[2] == 16) ? 0 : -ENOPROTOOPT;
+                break;
+            }
+            unsigned int value[3] = { 0, 0, 0 };
+            unsigned int len = 4u;
+            if (v[2] == 3) value[0] = (unsigned int)unix_type(id);            /* SO_TYPE */
+            else if (v[2] == 4) value[0] = 0;                                  /* SO_ERROR */
+            else if (v[2] == 7 || v[2] == 8) value[0] = UNIX_QUEUE_SIZE;       /* SO_SNDBUF, SO_RCVBUF */
+            else if (v[2] == 16) value[0] = 1;                                 /* SO_PASSCRED */
+            else if (v[2] == 17) {                                             /* SO_PEERCRED */
+                unix_cred_t cred;
+                r = unix_peer_cred(id, &cred);
+                if (r) break;
+                value[0] = cred.pid;
+                value[1] = cred.uid;
+                value[2] = cred.gid;
+                len = 12u;
+            } else {
+                r = -ENOPROTOOPT;
+                break;
+            }
+            if (!v[4] || !syscall_user_range_valid(regs, v[4], 4u)) {
+                r = -EFAULT;
+                break;
+            }
+            unsigned int n = *(unsigned int*)v[4] < len ? *(unsigned int*)v[4] : len;
+            if (n && !syscall_user_range_valid(regs, v[3], n)) {
+                r = -EFAULT;
+                break;
+            }
+            memcpy((void*)v[3], value, n);
+            *(unsigned int*)v[4] = len;
+            r = 0;
+            break;
+        }
+        default:
+            r = -ENOSYS;
+            break;
+    }
+    *result = r;
+    return 1;
+}
+
 /* poll(2) readiness for any descriptor. */
 static int syscall_fd_poll(int fd) {
     int slot = syscall_find_fd_slot(usercmd_current_pid(), fd);
     if (slot >= 0) {
         fd_table_t* f = &g_fds[slot];
         if (f->sock) return sock_poll_events(f->sock - 1);
+        if (f->unix_sock) return unix_poll(f->unix_sock - 1);
+        if (f->pty) return pty_poll(f->pty - 1, f->pty_master);
+        if (f->device == FD_DEVICE_INPUT) return input_poll(f->cursor);
         if (f->pipe) {
             pipe_buf_t* p = f->pipe;
             if (f->pipe_write) {
@@ -584,6 +1535,10 @@ static int syscall_fd_poll(int fd) {
 static void syscall_socket_call(registers_t* regs, unsigned int num,
                                 unsigned int arg1, unsigned int arg2, unsigned int arg3) {
     int r = 0;
+    if (syscall_unix_call(regs, num, arg1, arg2, arg3, &r)) {
+        regs->eax = (unsigned int)r;
+        return;
+    }
     switch (num) {
         case SYS_SOCKET: {
             int nonblock = (arg2 & 0x800u) != 0;          /* SOCK_NONBLOCK */
@@ -719,6 +1674,7 @@ static void syscall_socket_call(registers_t* regs, unsigned int num,
                 }
                 if (r || timeout == 0) break;
                 if (timeout > 0 && idt_get_millis() - start >= (unsigned int)timeout) break;
+                if (usercmd_wait_interrupted()) { r = -EINTR; break; }
                 asm volatile("sti" ::: "memory");
                 sched_sleep_ms(1u);
                 asm volatile("cli" ::: "memory");
@@ -746,7 +1702,7 @@ static void syscall_socket_call(registers_t* regs, unsigned int num,
     regs->eax = (unsigned int)r;
 }
 
-static void syscall_handler(registers_t* regs) {
+static void syscall_dispatch(registers_t* regs) {
     unsigned int syscall_num = regs->eax;
     unsigned int arg1 = regs->ebx;
     unsigned int arg2 = regs->ecx;
@@ -754,9 +1710,27 @@ static void syscall_handler(registers_t* regs) {
     unsigned int arg4 = regs->esi;
     (void)arg4;
 
+    if (input_take_restore_request()) {
+        /* Ctrl+Alt+Backspace was pressed while input was grabbed. */
+        syscall_restore_console();
+        syscall_flush_deferred_console();
+    }
+
     if (!syscall_validate_user_arguments(regs, syscall_num, arg1, arg2, arg3, arg4)) {
         regs->eax = (unsigned int)-1;
         return;
+    }
+
+    switch (syscall_num) {   /* the screen belongs to the display server */
+        case SYS_GFX_MODE: case SYS_GFX_PUTPIXEL: case SYS_GFX_RECT: case SYS_GFX_CLEAR:
+        case SYS_GFX_BITMAP: case SYS_GFX_PALETTE: case SYS_GFX_FRAMEBUF:
+            if ((syscall_num != SYS_GFX_MODE || (int)arg1 != -1) && syscall_display_busy()) {
+                regs->eax = (unsigned int)-EBUSY;
+                return;
+            }
+            break;
+        default:
+            break;
     }
 
     switch (syscall_num) {
@@ -791,9 +1765,7 @@ static void syscall_handler(registers_t* regs) {
             unsigned int col = arg1 & 0xFFFFu;
             unsigned int row = arg1 >> 16;
             if (col < VGA_WIDTH && row < VGA_HEIGHT) {
-                volatile unsigned short* vga =
-                    (volatile unsigned short*)VGA_ADDRESS;
-                vga[row * VGA_WIDTH + col] = (unsigned short)arg2;
+                console_put_cell((int)col, (int)row, (unsigned char)arg2, (unsigned char)(arg2 >> 8));
                 regs->eax = 0;
             } else {
                 regs->eax = (unsigned int)-1;
@@ -823,15 +1795,7 @@ static void syscall_handler(registers_t* regs) {
         case SYS_EXIT: {
             // arg1 = exit code
             regs->eax = arg1;
-            if (sched_current_pid() > 1u) {
-                unsigned int pid = sched_current_pid();
-                syscall_close_process_fds(pid);
-                paging_space_t* space = sched_get_current_vm_space();
-                sched_set_current_vm_space((void*)0);
-                paging_switch_address_space((void*)0);
-                if (space) paging_destroy_address_space(space);
-                sched_exit((int)arg1);
-            }
+            if (sched_current_pid() > 1u) syscall_exit_current_task((int)arg1);
             if (usercmd_is_running()) {
                 usercmd_terminate((int)arg1);
             }
@@ -854,15 +1818,24 @@ static void syscall_handler(registers_t* regs) {
                 break;
             }
             syscall_clone_process_fds(parent_pid, (unsigned int)child_pid);
+            syscall_copy_cwd(parent_pid, (unsigned int)child_pid);
             usercmd_clone_task_context((unsigned int)child_pid, child_space);
             regs->eax = (unsigned int)child_pid;
             break;
         }
 
         case SYS_EXECVE: {
-            if (usercmd_execve((const char*)arg1, (char* const*)arg2,
+            /* Relative to this process's working directory, not the shell's. */
+            char exec_path[128];
+            if (syscall_absolute_path((const char*)arg1, exec_path) != 0 ||
+                usercmd_execve(exec_path, (char* const*)arg2,
                                (char* const*)arg3, regs) != 0) {
                 regs->eax = (unsigned int)-1;
+            } else if (g_display_owner == usercmd_current_pid()) {
+                /* The old image and its framebuffer mapping are gone; the
+                 * new program keeps the screen and maps it again. */
+                g_display_map_space = (void*)0;
+                g_display_map_address = 0;
             }
             break;
         }
@@ -878,7 +1851,18 @@ static void syscall_handler(registers_t* regs) {
                 status_out = &status_value;
             }
             asm volatile("sti" ::: "memory");
-            int res = sched_waitpid(usercmd_current_pid(), (int)arg1, status_out, (int)arg3);
+            /* Wait in steps so Ctrl+C (or Ctrl+Alt+Backspace) can stop a
+             * foreground program that waits for a child. */
+            int res;
+            for (;;) {
+                res = sched_waitpid(usercmd_current_pid(), (int)arg1, status_out, (int)arg3 | 1);
+                if (res != 0 || ((int)arg3 & 1)) break;
+                if (usercmd_wait_interrupted()) {
+                    res = -EINTR;
+                    break;
+                }
+                sched_sleep_ms(5u);
+            }
             asm volatile("cli" ::: "memory");
             if (res > 0) usercmd_forget_task_context((unsigned int)res);
             if (res > 0 && arg2) {
@@ -915,9 +1899,29 @@ static void syscall_handler(registers_t* regs) {
             }
 
             int slot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+            if (slot >= 0 && g_fds[slot].device) {
+                regs->eax = g_fds[slot].device == FD_DEVICE_INPUT ? (unsigned int)-EINVAL
+                                                                  : (unsigned int)count;
+                break;
+            }
             if (slot >= 0 && g_fds[slot].sock) {
                 regs->eax = (unsigned int)sock_send(g_fds[slot].sock - 1, buf, (unsigned int)count,
                                                     (g_fds[slot].flags & OPEN_NONBLOCK) != 0, 0, 0, 0);
+                break;
+            }
+            if (slot >= 0 && g_fds[slot].shm) {
+                regs->eax = (unsigned int)syscall_shm_write(&g_fds[slot], buf, (unsigned int)count);
+                break;
+            }
+            if (slot >= 0 && g_fds[slot].pty) {
+                regs->eax = (unsigned int)pty_write(g_fds[slot].pty - 1, g_fds[slot].pty_master, buf,
+                                                    (unsigned int)count, (g_fds[slot].flags & OPEN_NONBLOCK) != 0);
+                break;
+            }
+            if (slot >= 0 && g_fds[slot].unix_sock) {
+                unix_iov_t iov = { (void*)buf, (unsigned int)count };
+                regs->eax = (unsigned int)unix_send(g_fds[slot].unix_sock - 1, &iov, 1, 0, 0, 0,
+                                                    (g_fds[slot].flags & OPEN_NONBLOCK) != 0);
                 break;
             }
             if (slot >= 0) {
@@ -938,7 +1942,7 @@ static void syscall_handler(registers_t* regs) {
                             p->count++;
                         }
                         if (written < count && p->readers > 0) {
-                            if (nonblock) break;        /* partial write */
+                            if (nonblock || usercmd_wait_interrupted()) break;   /* partial write */
                             sched_sleep_ms(2u);
                         }
                     }
@@ -950,11 +1954,30 @@ static void syscall_handler(registers_t* regs) {
                 }
                 if ((g_fds[slot].flags & OPEN_ACCMODE) != 0) {
                     fd_table_t* file = &g_fds[slot];
-                if (permissions_check(file->path, CYK_PERMISSION_WRITE) != 0) {
+                if (permissions_check(file->path, CYK_PERMISSION_WRITE) != 0 ||
+                    /* Re-resolve: whole-file rewrites (O_TRUNC, other
+                     * writers) may have replaced the file's inode. */
+                    vfs_find_file(file->path, &file->entry) != 0) {
                     regs->eax = (unsigned int)-1;
                     break;
                 }
                 if (file->flags & OPEN_APPEND) file->cursor = file->entry.size;
+                if (vfs_can_write_at(&file->entry)) {
+                    /* In-place write: cost proportional to the data written. */
+                    if (file->cursor > 0xFFFFFFFFu - arg3) {
+                        regs->eax = (unsigned int)-1;
+                        break;
+                    }
+                    int written = vfs_write_at(&file->entry, file->cursor, buf, arg3);
+                    if (written > 0) {
+                        file->written = 1;
+                        file->cursor += (unsigned int)written;
+                        if (file->cursor > file->entry.size) file->entry.size = file->cursor;
+                    }
+                    regs->eax = (unsigned int)(written >= 0 ? written : -1);
+                    break;
+                }
+                /* Fallback for filesystems without write_at: rewrite the file. */
                 if (arg3 > SYS_FILE_IO_LIMIT || file->cursor > SYS_FILE_IO_LIMIT - arg3) {
                     regs->eax = (unsigned int)-1;
                     break;
@@ -1031,6 +2054,35 @@ static void syscall_handler(registers_t* regs) {
             }
 
             int rslot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+            if (rslot >= 0 && g_fds[rslot].device == FD_DEVICE_INPUT) {
+                regs->eax = (unsigned int)input_read(g_fds[rslot].cursor, buf, (unsigned int)count,
+                                                     (g_fds[rslot].flags & OPEN_NONBLOCK) != 0);
+                break;
+            }
+            if (rslot >= 0 && g_fds[rslot].shm) {
+                fd_table_t* f = &g_fds[rslot];
+                int got = (f->flags & OPEN_ACCMODE) == OPEN_WRONLY ? -EBADF
+                        : shm_read(f->shm - 1, f->cursor, buf, (unsigned int)count);
+                if (got > 0) f->cursor += (unsigned int)got;
+                regs->eax = (unsigned int)got;
+                break;
+            }
+            if (rslot >= 0 && g_fds[rslot].device) {
+                if (g_fds[rslot].device == FD_DEVICE_ZERO) memset(buf, 0, count);
+                regs->eax = g_fds[rslot].device == FD_DEVICE_ZERO ? (unsigned int)count : 0;
+                break;
+            }
+            if (rslot >= 0 && g_fds[rslot].pty) {
+                regs->eax = (unsigned int)pty_read(g_fds[rslot].pty - 1, g_fds[rslot].pty_master, buf,
+                                                   (unsigned int)count, (g_fds[rslot].flags & OPEN_NONBLOCK) != 0);
+                break;
+            }
+            if (rslot >= 0 && g_fds[rslot].unix_sock) {
+                unix_iov_t iov = { buf, (unsigned int)count };
+                regs->eax = (unsigned int)syscall_unix_recv(g_fds[rslot].unix_sock - 1, &iov, 1, 0,
+                    (g_fds[rslot].flags & OPEN_NONBLOCK) != 0, (int*)0, 0, (unix_addr_t*)0, (int*)0);
+                break;
+            }
             if (rslot >= 0 && g_fds[rslot].sock) {
                 regs->eax = (unsigned int)sock_recv(g_fds[rslot].sock - 1, buf, (unsigned int)count,
                                                     (g_fds[rslot].flags & OPEN_NONBLOCK) != 0, 0, 0, 0);
@@ -1053,6 +2105,7 @@ static void syscall_handler(registers_t* regs) {
                             p->count--;
                         }
                         if (got > 0 || p->writers <= 0 || nonblock) break;
+                        if (usercmd_wait_interrupted()) break;
                         sched_sleep_ms(2u);
                     }
                     asm volatile("cli" ::: "memory");
@@ -1117,8 +2170,8 @@ static void syscall_handler(registers_t* regs) {
             // Linux i386 open(path, flags, mode); this VFS currently supports read-only opens.
             const char* filename = (const char*)arg1;
             unsigned int flags = arg2;
-            unsigned int supported_flags = OPEN_ACCMODE | OPEN_CREAT | OPEN_EXCL |
-                OPEN_TRUNC | OPEN_APPEND | OPEN_LARGEFILE;
+            unsigned int supported_flags = OPEN_ACCMODE | OPEN_CREAT | OPEN_EXCL | OPEN_NOCTTY |
+                OPEN_TRUNC | OPEN_APPEND | OPEN_NONBLOCK | OPEN_LARGEFILE;
             char absolute_path[128];
             if (!filename || (flags & OPEN_ACCMODE) == 3 || (flags & ~supported_flags) != 0 ||
                 syscall_absolute_path(filename, absolute_path) != 0) {
@@ -1131,6 +2184,73 @@ static void syscall_handler(registers_t* regs) {
 
             if (found_fd == -1 || fd_num == -1) {
                 regs->eax = (unsigned int)-1; // No free FDs
+                break;
+            }
+
+            int pty_number = syscall_pty_path(absolute_path);
+            if (pty_number != -1) {
+                int id = pty_number, r;
+                int master = pty_number == -2;
+                if (master) r = pty_create(&id);
+                else r = id >= PTY_MAX ? -ENOENT : pty_open_slave(id, usercmd_current_pid(), !(flags & OPEN_NOCTTY));
+                if (r < 0) {
+                    regs->eax = (unsigned int)r;
+                    break;
+                }
+                memset(&g_fds[found_fd], 0, sizeof(g_fds[found_fd]));
+                g_fds[found_fd].in_use = 1;
+                g_fds[found_fd].fd_num = fd_num;
+                g_fds[found_fd].flags = flags & (OPEN_ACCMODE | OPEN_NONBLOCK);
+                g_fds[found_fd].owner = usercmd_current_pid();
+                g_fds[found_fd].pty = id + 1;
+                g_fds[found_fd].pty_master = master;
+                memcpy(g_fds[found_fd].path, absolute_path, strlen(absolute_path) + 1);
+                regs->eax = (unsigned int)fd_num;
+                break;
+            }
+
+            const char* shm_name = syscall_shm_name(absolute_path);
+            if (shm_name) {
+                unsigned int access = (flags & OPEN_ACCMODE) == OPEN_RDONLY ? CYK_PERMISSION_READ
+                                    : (flags & OPEN_ACCMODE) == OPEN_WRONLY ? CYK_PERMISSION_WRITE
+                                    : CYK_PERMISSION_READ | CYK_PERMISSION_WRITE;
+                if ((flags & OPEN_TRUNC) && (flags & OPEN_ACCMODE) == OPEN_RDONLY) {
+                    regs->eax = (unsigned int)-EACCES;
+                    break;
+                }
+                int id;
+                int r = shm_open_name(shm_name,
+                                      ((flags & OPEN_CREAT) ? SHM_OPEN_CREATE : 0) |
+                                      ((flags & OPEN_EXCL) ? SHM_OPEN_EXCLUSIVE : 0) |
+                                      ((flags & OPEN_TRUNC) ? SHM_OPEN_TRUNCATE : 0),
+                                      access, arg3, &id);
+                if (r < 0) {
+                    regs->eax = (unsigned int)r;
+                    break;
+                }
+                regs->eax = (unsigned int)syscall_install_shm_fd(found_fd, fd_num, id, flags, absolute_path);
+                break;
+            }
+
+            int device = syscall_device_for_path(absolute_path);
+            unsigned int input_generation = 0;
+            if (device == FD_DEVICE_INPUT) {
+                int grab = input_open(&input_generation);
+                if (grab < 0) {
+                    regs->eax = (unsigned int)grab;
+                    break;
+                }
+            }
+            if (device) {
+                memset(&g_fds[found_fd], 0, sizeof(g_fds[found_fd]));
+                g_fds[found_fd].cursor = input_generation;
+                g_fds[found_fd].in_use = 1;
+                g_fds[found_fd].fd_num = fd_num;
+                g_fds[found_fd].flags = flags;
+                g_fds[found_fd].owner = usercmd_current_pid();
+                g_fds[found_fd].device = device;
+                memcpy(g_fds[found_fd].path, absolute_path, strlen(absolute_path) + 1);
+                regs->eax = (unsigned int)fd_num;
                 break;
             }
 
@@ -1184,9 +2304,33 @@ static void syscall_handler(registers_t* regs) {
             if (slot >= 0) {
                 syscall_close_fd_slot(slot);
                 regs->eax = 0;
+            } else if (fd >= 0 && fd <= 2) {
+                /* The implicit console descriptors have no slot. Closing one
+                 * succeeds (programs close stdout at exit and check the
+                 * result); the console stays reachable through it. */
+                regs->eax = 0;
             } else {
-                regs->eax = (unsigned int)-1;
+                regs->eax = (unsigned int)-9; /* -EBADF */
             }
+            break;
+        }
+
+        case SYS_FSYNC: {
+            int fd = (int)arg1;
+            int slot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+            if (slot >= 0) {
+                /* Always flush: a dup of this descriptor may hold the writes. */
+                regs->eax = vfs_sync() < 0 ? (unsigned int)-5 /* -EIO */ : 0;
+            } else {
+                /* The console descriptors have nothing to flush. */
+                regs->eax = (fd >= 0 && fd <= 2) ? 0 : (unsigned int)-9 /* -EBADF */;
+            }
+            break;
+        }
+
+        case SYS_SYNC: {
+            (void)vfs_sync();
+            regs->eax = 0;
             break;
         }
 
@@ -1206,7 +2350,7 @@ static void syscall_handler(registers_t* regs) {
             int fd1 = syscall_alloc_fd_num(owner);
             if (fd1 < 0) { memset(&g_fds[s0], 0, sizeof(g_fds[s0])); regs->eax = (unsigned int)-1; break; }
 
-            pipe_buf_t* p = (pipe_buf_t*)calloc(1u, sizeof(pipe_buf_t));
+            pipe_buf_t* p = (pipe_buf_t*)kcalloc(1u, sizeof(pipe_buf_t));   /* shared by fork */
             if (!p) { memset(&g_fds[s0], 0, sizeof(g_fds[s0])); regs->eax = (unsigned int)-1; break; }
             p->readers = 1;
             p->writers = 1;
@@ -1250,7 +2394,7 @@ static void syscall_handler(registers_t* regs) {
         case SYS_DUP2: {
             int oldfd = (int)arg1;
             int newfd = (int)arg2;
-            if (newfd < 0 || newfd >= MAX_FDS + 3) { regs->eax = (unsigned int)-1; break; }
+            if (newfd < 0 || newfd >= FD_NUM_LIMIT) { regs->eax = (unsigned int)-1; break; }
             unsigned int owner = usercmd_current_pid();
             int src = syscall_find_fd_slot(owner, oldfd);
             if (src < 0) { regs->eax = (unsigned int)-1; break; }
@@ -1341,7 +2485,8 @@ static void syscall_handler(registers_t* regs) {
         }
 
         case SYS_TRY_KEY_EVENT: {
-            regs->eax = (unsigned int)syscall_try_key_event();
+            /* While /dev/input is grabbed the keyboard belongs to its reader. */
+            regs->eax = input_irq_grabbed() ? (unsigned int)-1 : (unsigned int)syscall_try_key_event();
             break;
         }
 
@@ -1433,29 +2578,111 @@ static void syscall_handler(registers_t* regs) {
             // arg1 = path
             char absolute_path[128];
             int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0 &&
-                permissions_check(absolute_path, CYK_PERMISSION_EXEC) == 0
-                ? vfs_chdir(absolute_path) : -1;
+                permissions_check(absolute_path, CYK_PERMISSION_EXEC) == 0 ? 0 : -1;
+            unsigned int pid = usercmd_current_pid();
+            if (res == 0 && !pid) {
+                res = vfs_chdir(absolute_path);   /* CykShell or the kernel */
+            } else if (res == 0) {
+                char normalized[128];
+                vfs_file_t dir;
+                if (syscall_normalize_path(absolute_path, normalized) != 0) {
+                    res = -1;
+                } else if (normalized[1] && (vfs_find_file(normalized, &dir) != 0 || !(dir.attributes & 0x10))) {
+                    res = -1;   /* errno comes from syscall_path_errno */
+                } else {
+                    cwd_record_t* record = syscall_cwd_record(pid, 1);
+                    if (record) memcpy(record->path, normalized, strlen(normalized) + 1);
+                    else res = -ENOMEM;
+                }
+            }
             regs->eax = (unsigned int)res;
             break;
         }
 
         case SYS_CYK_GETCWD: {
             // arg1 = buffer, arg2 = max_bytes
-            int res = vfs_getcwd((char*)arg1, (unsigned int)arg2);
+            int res = syscall_getcwd_of(usercmd_current_pid(), (char*)arg1, (unsigned int)arg2);
             regs->eax = (unsigned int)res;
             break;
         }
 
         case SYS_GETCWD: {
-            int res = vfs_getcwd((char*)arg1, arg2);
+            int res = syscall_getcwd_of(usercmd_current_pid(), (char*)arg1, arg2);
             regs->eax = res < 0 ? (unsigned int)-1 : arg1;
             break;
         }
 
         case SYS_UNLINK: {
             char absolute_path[128];
-            regs->eax = (unsigned int)(syscall_absolute_path((const char*)arg1, absolute_path) == 0
-                ? vfs_delete_file(absolute_path) : -1);
+            if (syscall_absolute_path((const char*)arg1, absolute_path) != 0) {
+                regs->eax = (unsigned int)-1;
+            } else if (syscall_shm_name(absolute_path)) {
+                regs->eax = (unsigned int)shm_unlink_name(syscall_shm_name(absolute_path));
+            } else if (syscall_unix_unlink(absolute_path) == 0) {
+                regs->eax = 0;   /* the name of a listening or bound socket */
+            } else {
+                regs->eax = (unsigned int)vfs_delete_file(absolute_path);
+            }
+            break;
+        }
+
+        case SYS_MEMFD_CREATE: {
+            int slot = syscall_alloc_fd_slot();
+            int fd_num = syscall_alloc_fd_num(usercmd_current_pid());
+            int id;
+            if (slot < 0 || fd_num < 0) {
+                regs->eax = (unsigned int)-EMFILE;
+            } else if ((arg2 & ~SYS_MFD_CLOEXEC) != 0) {
+                regs->eax = (unsigned int)-EINVAL;
+            } else {
+                int r = shm_create_anonymous(0, &id);
+                regs->eax = (unsigned int)(r < 0 ? r
+                    : syscall_install_shm_fd(slot, fd_num, id, OPEN_RDWR, "/DEV/SHM/(MEMFD)"));
+            }
+            break;
+        }
+
+        case SYS_FTRUNCATE: {
+            int slot = syscall_find_fd_slot(usercmd_current_pid(), (int)arg1);
+            if (slot < 0 || g_fds[slot].pipe || g_fds[slot].sock || g_fds[slot].unix_sock || g_fds[slot].device ||
+                g_fds[slot].pty) {
+                regs->eax = (unsigned int)(slot < 0 ? -EBADF : -EINVAL);
+            } else if ((g_fds[slot].flags & OPEN_ACCMODE) == OPEN_RDONLY || (int)arg2 < 0) {
+                regs->eax = (unsigned int)((int)arg2 < 0 ? -EINVAL : -EBADF);
+            } else if (g_fds[slot].shm) {
+                regs->eax = (unsigned int)shm_truncate(g_fds[slot].shm - 1, arg2);
+            } else if (vfs_truncate(g_fds[slot].path, arg2) != 0) {
+                regs->eax = (unsigned int)-EIO;
+            } else {
+                (void)vfs_find_file(g_fds[slot].path, &g_fds[slot].entry);
+                g_fds[slot].written = 1;
+                regs->eax = 0;
+            }
+            break;
+        }
+
+        case SYS_TRUNCATE: {
+            char path[128];
+            vfs_file_t file;
+            if ((int)arg2 < 0) regs->eax = (unsigned int)-EINVAL;
+            else if (syscall_absolute_path((const char*)arg1, path) != 0 || vfs_find_file(path, &file) != 0)
+                regs->eax = (unsigned int)-ENOENT;
+            else if (file.attributes & 0x10) regs->eax = (unsigned int)-EISDIR;
+            else if (permissions_check(path, CYK_PERMISSION_WRITE) != 0) regs->eax = (unsigned int)-EACCES;
+            else regs->eax = vfs_truncate(path, arg2) == 0 ? 0 : (unsigned int)-EIO;
+            break;
+        }
+
+        case SYS_RENAME: {
+            char from[128], to[128];
+            if (syscall_absolute_path((const char*)arg1, from) != 0 ||
+                syscall_absolute_path((const char*)arg2, to) != 0) {
+                regs->eax = (unsigned int)-2;   /* -ENOENT */
+                break;
+            }
+            int result = vfs_rename(from, to);
+            if (result == 0) syscall_rename_open_paths(from, to);
+            regs->eax = (unsigned int)result;
             break;
         }
 
@@ -1466,6 +2693,13 @@ static void syscall_handler(registers_t* regs) {
             if (!statbuf || syscall_absolute_path((const char*)arg1, absolute_path) != 0 ||
                 permissions_check(absolute_path, 0) != 0) {
                 regs->eax = (unsigned int)-1;
+                break;
+            }
+            if (syscall_device_for_path(absolute_path)) {
+                memset(statbuf, 0, 13 * sizeof(unsigned int));
+                statbuf[3] = 0020666;   /* S_IFCHR */
+                statbuf[4] = 1;
+                regs->eax = 0;
                 break;
             }
             vfs_file_t file;
@@ -1499,6 +2733,10 @@ static void syscall_handler(registers_t* regs) {
                 regs->eax = (unsigned int)-1;
                 break;
             }
+            if (syscall_num == SYS_ACCESS && syscall_device_for_path(absolute_path)) {
+                regs->eax = (arg2 & 1) ? (unsigned int)-EACCES : 0;   /* devices are rw, not executable */
+                break;
+            }
             if (syscall_num == SYS_CHMOD) regs->eax = (unsigned int)permissions_chmod(absolute_path, arg2);
             else if (syscall_num == SYS_CHOWN) regs->eax = (unsigned int)permissions_chown(absolute_path, arg2, arg3);
             else {
@@ -1530,26 +2768,53 @@ static void syscall_handler(registers_t* regs) {
                 regs->eax = (unsigned int)-1;
                 break;
             }
+            /* Same struct stat layout as SYS_STAT: dev, ino, uid, mode,
+             * nlink, gid, rdev, size, blksize, blocks, atime, mtime, ctime. */
             int fslot = syscall_find_fd_slot(usercmd_current_pid(), fd);
             if (fslot < 0) {
                 if (fd >= 0 && fd <= 2) {
                     memset(statbuf, 0, 13 * sizeof(unsigned int));
-                    statbuf[2] = 0020666; // S_IFCHR
+                    statbuf[3] = 0020666; // S_IFCHR
+                    statbuf[4] = 1;
                     regs->eax = 0;
                     break;
                 }
                 regs->eax = (unsigned int)-1;
                 break;
             }
-            if (g_fds[fslot].sock) {
+            if (g_fds[fslot].device || g_fds[fslot].pty) {
                 memset(statbuf, 0, 13 * sizeof(unsigned int));
-                statbuf[2] = 0140777; // S_IFSOCK
+                statbuf[3] = 0020666; // S_IFCHR
+                statbuf[4] = 1;
+                regs->eax = 0;
+                break;
+            }
+            if (g_fds[fslot].shm) {
+                unsigned int mode, uid, gid, size = shm_size(g_fds[fslot].shm - 1);
+                shm_stat(g_fds[fslot].shm - 1, &mode, &uid, &gid);
+                memset(statbuf, 0, 13 * sizeof(unsigned int));
+                statbuf[1] = (unsigned int)g_fds[fslot].shm;
+                statbuf[2] = uid;
+                statbuf[3] = 0100000u | mode;   /* S_IFREG */
+                statbuf[4] = 1;
+                statbuf[5] = gid;
+                statbuf[7] = size;
+                statbuf[8] = 4096;
+                statbuf[9] = (size + 511u) / 512u;
+                regs->eax = 0;
+                break;
+            }
+            if (g_fds[fslot].sock || g_fds[fslot].unix_sock) {
+                memset(statbuf, 0, 13 * sizeof(unsigned int));
+                statbuf[3] = 0140777; // S_IFSOCK
+                statbuf[4] = 1;
                 regs->eax = 0;
                 break;
             }
             if (g_fds[fslot].pipe) {
                 memset(statbuf, 0, 13 * sizeof(unsigned int));
-                statbuf[2] = 0010600; // S_IFIFO
+                statbuf[3] = 0010600; // S_IFIFO
+                statbuf[4] = 1;
                 regs->eax = 0;
                 break;
             }
@@ -1560,9 +2825,9 @@ static void syscall_handler(registers_t* regs) {
                 break;
             }
             statbuf[1] = g_fds[fslot].entry.first_cluster;
-            statbuf[2] = mode;
-            statbuf[3] = 1;
-            statbuf[4] = uid;
+            statbuf[2] = uid;
+            statbuf[3] = mode;
+            statbuf[4] = 1;
             statbuf[5] = gid;
             statbuf[7] = g_fds[fslot].entry.size;
             statbuf[8] = 512;
@@ -1576,13 +2841,18 @@ static void syscall_handler(registers_t* regs) {
             int offset = (int)arg2;
             unsigned int base;
             int lslot = syscall_find_fd_slot(usercmd_current_pid(), fd);
-            if (lslot < 0 || g_fds[lslot].pipe || g_fds[lslot].sock) {
+            if (lslot >= 0 && g_fds[lslot].device) {
+                regs->eax = 0;
+                break;
+            }
+            if (lslot < 0 || g_fds[lslot].pipe || g_fds[lslot].sock || g_fds[lslot].unix_sock || g_fds[lslot].pty) {
                 regs->eax = (unsigned int)-1;
                 break;
             }
             if ((int)arg3 == 0) base = 0;
             else if ((int)arg3 == 1) base = g_fds[lslot].cursor;
-            else if ((int)arg3 == 2) base = g_fds[lslot].entry.size;
+            else if ((int)arg3 == 2)
+                base = g_fds[lslot].shm ? shm_size(g_fds[lslot].shm - 1) : g_fds[lslot].entry.size;
             else {
                 regs->eax = (unsigned int)-1;
                 break;
@@ -1737,6 +3007,10 @@ static void syscall_handler(registers_t* regs) {
 
         case SYS_MOUSE_POLL: {
             cyk_mouse_driver_t* mouse = modload_get_mouse_driver();
+            if (input_irq_grabbed()) {
+                regs->eax = (unsigned int)-EBUSY;   /* /dev/input reads the mouse */
+                break;
+            }
             if (!mouse || !mouse->poll) {
                 regs->eax = (unsigned int)-19;   /* ENODEV */
                 break;
@@ -1822,7 +3096,10 @@ static void syscall_handler(registers_t* regs) {
             } else if ((int)arg1 == -1) {
                 regs->eax = (unsigned int)dpy->get_mode();
             } else {
+                if ((int)arg1 == 0) console_set_suspended(0);   /* set_mode clears the text screen */
                 regs->eax = (unsigned int)dpy->set_mode((int)arg1);
+                console_set_suspended(dpy->get_mode() != 0);
+                console_text_changed();   /* the mode switch rewrote video memory */
                 if ((int)arg1 == 0 && (int)regs->eax == 0)
                     syscall_flush_deferred_console();
             }
@@ -1873,6 +3150,8 @@ static void syscall_handler(registers_t* regs) {
                 regs->eax = 0;
             } else if (dpy && dpy->get_framebuffer) {
                 regs->eax = (unsigned int)dpy->get_framebuffer();
+                console_text_changed();   /* ring-0 caller may write VRAM directly */
+                g_framebuffer_handed_out = 1;
             } else {
                 regs->eax = 0;
             }
@@ -1883,13 +3162,31 @@ static void syscall_handler(registers_t* regs) {
             cyk_display_driver_t* dpy = modload_get_display_driver();
             if (dpy && dpy->get_info && arg1) {
                 regs->eax = (unsigned int)dpy->get_info((cyk_display_info_t*)arg1);
-                if ((regs->cs & 3u) != 0)
-                    ((cyk_display_info_t*)arg1)->framebuffer = (unsigned char*)0;
+                if ((regs->cs & 3u) != 0) {
+                    /* User code sees only its own mapping (SYS_GFX_MAP): the
+                     * picture may start inside it (a mode centred in the
+                     * firmware framebuffer). */
+                    int mine = g_display_owner && g_display_owner == usercmd_current_pid() &&
+                               g_display_map_space == syscall_current_space();
+                    unsigned int offset = (unsigned int)((cyk_display_info_t*)arg1)->framebuffer -
+                                          g_display_map_physical;
+                    if (!mine || offset >= g_display_map_size) offset = 0;
+                    ((cyk_display_info_t*)arg1)->framebuffer =
+                        (unsigned char*)(mine ? g_display_map_address + offset : 0u);
+                }
             } else {
                 regs->eax = (unsigned int)-1;
             }
             break;
         }
+
+        case SYS_GFX_MAP:
+            regs->eax = (unsigned int)syscall_display_map(regs, (unsigned int*)arg1);
+            break;
+
+        case SYS_GFX_UNMAP:
+            regs->eax = (unsigned int)syscall_display_unmap();
+            break;
 
         case SYS_GFX_BITMAP: {
             cyk_display_driver_t* dpy = modload_get_display_driver();
@@ -1918,7 +3215,12 @@ static void syscall_handler(registers_t* regs) {
 
         case SYS_DLOPEN: {
             const char* path = (const char*)arg1;
+            char dl_path[128];
             if (syscall_user_string_valid(regs, path, 128)) {
+                /* A name with a slash is a path, relative to this process's directory. */
+                int has_slash = 0;
+                for (const char* c = path; *c; c++) has_slash |= *c == '/';
+                if (has_slash && path[0] != '/' && syscall_absolute_path(path, dl_path) == 0) path = dl_path;
                 regs->eax = usercmd_dlopen(path, (int)arg2);
             } else {
                 regs->eax = 0;
@@ -1946,6 +3248,12 @@ static void syscall_handler(registers_t* regs) {
             break;
         }
 
+        case SYS_MMAP_ARGS: {
+            const unsigned int* a = (const unsigned int*)arg1;
+            regs->eax = (unsigned int)syscall_mmap(a[0], a[1], (int)a[2], (int)a[3], (int)a[4], a[5]);
+            break;
+        }
+
         case SYS_MUNMAP: {
             regs->eax = (unsigned int)usercmd_munmap(arg1, arg2);
             break;
@@ -1955,6 +3263,7 @@ static void syscall_handler(registers_t* regs) {
         case SYS_ACCEPT: case SYS_SENDTO: case SYS_RECVFROM: case SYS_SHUTDOWN:
         case SYS_SETSOCKOPT: case SYS_GETSOCKOPT: case SYS_GETSOCKNAME:
         case SYS_GETPEERNAME: case SYS_POLL: case SYS_NET_RESOLVE:
+        case SYS_SOCKETPAIR: case SYS_SENDMSG: case SYS_RECVMSG:
             syscall_socket_call(regs, syscall_num, arg1, arg2, arg3);
             break;
 
@@ -1962,7 +3271,13 @@ static void syscall_handler(registers_t* regs) {
             int fd = (int)arg1;
             unsigned int request = arg2;
             int r;
-            if (syscall_find_fd_slot(usercmd_current_pid(), fd) >= 0 || fd < 0 || fd > 2) {
+            int islot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+            if (islot >= 0 && g_fds[islot].pty) {
+                unsigned int size = pty_ioctl_size(request);
+                if (size && (!arg3 || !syscall_user_range_valid(regs, arg3, size))) r = -EFAULT;
+                else r = pty_ioctl(g_fds[islot].pty - 1, g_fds[islot].pty_master, request, (void*)arg3,
+                                   usercmd_current_pid());
+            } else if (syscall_find_fd_slot(usercmd_current_pid(), fd) >= 0 || fd < 0 || fd > 2) {
                 r = syscall_find_fd_slot(usercmd_current_pid(), fd) >= 0 ? -25 /* ENOTTY */
                                                                           : -9; /* EBADF */
             } else if (!g_terminal || !g_terminal->ioctl ||
@@ -2009,7 +3324,7 @@ static void syscall_handler(registers_t* regs) {
                 int min_fd = (int)arg3;
                 if (min_fd < 0) min_fd = 0;
                 int newfd = -1;
-                for (int cand = min_fd; cand < MAX_FDS + 3; cand++) {
+                for (int cand = min_fd; cand < FD_NUM_LIMIT; cand++) {
                     if (syscall_find_fd_slot(usercmd_current_pid(), cand) < 0 &&
                         !(cand >= 0 && cand <= 2 && cand < min_fd)) {
                         newfd = cand;
@@ -2075,6 +3390,172 @@ static void syscall_handler(registers_t* regs) {
     /* Ctrl+C may interrupt this syscall at CPL0. Apply the pending abort to
      * the intact ring-3 return frame after the syscall body has unwound. */
     usercmd_apply_pending_app_abort(regs);
+}
+
+/* ---- error numbers --------------------------------------------------------
+ * Handlers report most failures as a bare -1. For the POSIX calls below the
+ * reason is worked out afterwards from the state that made the call fail, so
+ * user programs see ENOENT, EACCES, EEXIST, ... instead of a guess. */
+
+static unsigned int g_dir_entry_count;
+static void syscall_count_entry(const char* name, unsigned int size, unsigned char is_dir) {
+    (void)size; (void)is_dir;
+    if (strcmp(name, ".") != 0 && strcmp(name, "..") != 0) g_dir_entry_count++;
+}
+
+static int syscall_path_errno(unsigned int number, const char* user_path, unsigned int flags) {
+    char path[128], parent[128];
+    if (!user_path || !user_path[0]) return ENOENT;
+    if (syscall_absolute_path(user_path, path) != 0) return ENAMETOOLONG;
+    unsigned int length = strlen(path);
+    while (length > 1 && (path[length - 1] == '/' || path[length - 1] == '\\')) path[--length] = '\0';
+    unsigned int split = length;
+    while (split > 0 && path[split - 1] != '/' && path[split - 1] != '\\') split--;
+    if (split <= 1) { parent[0] = '/'; parent[1] = '\0'; }
+    else { memcpy(parent, path, split - 1); parent[split - 1] = '\0'; }
+
+    vfs_file_t file;
+    if (strcmp(path, "/") != 0) {
+        if (vfs_find_file(parent, &file) != 0) return ENOENT;
+        if (!(file.attributes & 0x10)) return ENOTDIR;
+        if (permissions_is_ready() && permissions_check(parent, CYK_PERMISSION_EXEC) != 0) return EACCES;
+    }
+    int exists = vfs_find_file(path, &file) == 0;
+    int is_dir = exists && (file.attributes & 0x10);
+    int ready = permissions_is_ready();
+    int parent_writable = !ready || permissions_check(parent, CYK_PERMISSION_WRITE | CYK_PERMISSION_EXEC) == 0;
+
+    switch (number) {
+        case SYS_OPEN: {
+            if (syscall_alloc_fd_num(usercmd_current_pid()) < 0) return EMFILE;
+            if (syscall_alloc_fd_slot() < 0) return ENFILE;
+            if (!exists) return (flags & OPEN_CREAT) ? (parent_writable ? EIO : EACCES) : ENOENT;
+            if ((flags & OPEN_CREAT) && (flags & OPEN_EXCL)) return EEXIST;
+            if (is_dir) return EISDIR;
+            unsigned int access = (flags & OPEN_ACCMODE) == OPEN_RDONLY ? CYK_PERMISSION_READ :
+                (flags & OPEN_ACCMODE) == OPEN_WRONLY ? CYK_PERMISSION_WRITE :
+                CYK_PERMISSION_READ | CYK_PERMISSION_WRITE;
+            if (ready && permissions_check(path, access) != 0) return EACCES;
+            if ((flags & OPEN_TRUNC) && (flags & OPEN_ACCMODE) == OPEN_RDONLY) return EINVAL;
+            return EIO;
+        }
+        case SYS_UNLINK:
+            if (!exists) return ENOENT;
+            if (is_dir) return EISDIR;
+            return parent_writable ? EIO : EACCES;
+        case SYS_RMDIR:
+        case SYS_CYK_RMDIR:
+            if (!exists) return ENOENT;
+            if (!is_dir) return ENOTDIR;
+            if (strcmp(path, "/") == 0) return EBUSY;
+            g_dir_entry_count = 0;
+            if (vfs_list_directory(path, syscall_count_entry) == 0 && g_dir_entry_count) return ENOTEMPTY;
+            return parent_writable ? EIO : EACCES;
+        case SYS_MKDIR:
+        case SYS_CYK_MKDIR:
+            if (exists) return EEXIST;
+            return parent_writable ? EIO : EACCES;
+        case SYS_CHDIR:
+        case SYS_CYK_CHDIR:
+            if (!exists) return ENOENT;
+            if (!is_dir) return ENOTDIR;
+            return EACCES;
+        case SYS_STAT:
+            return exists ? EIO : ENOENT;
+        case SYS_ACCESS:
+            return exists ? EACCES : ENOENT;
+        case SYS_CHMOD:
+        case SYS_CHOWN:
+            return exists ? EPERM : ENOENT;
+        case SYS_EXECVE:
+            if (!exists) return ENOENT;
+            if (is_dir || (ready && permissions_check(path, CYK_PERMISSION_EXEC) != 0)) return EACCES;
+            return ENOEXEC;
+        default:
+            return EIO;
+    }
+}
+
+static int syscall_fd_errno(unsigned int number, int fd, unsigned int arg2) {
+    unsigned int owner = usercmd_current_pid();
+    int slot = syscall_find_fd_slot(owner, fd);
+    int console = fd >= 0 && fd <= 2;
+    switch (number) {
+        case SYS_DUP:
+            if (slot < 0 && !console) return EBADF;
+            return syscall_alloc_fd_num(owner) < 0 ? EMFILE : ENFILE;
+        case SYS_DUP2:
+            if (slot < 0 && !console) return EBADF;
+            if ((int)arg2 < 0 || (int)arg2 >= FD_NUM_LIMIT) return EBADF;
+            return ENFILE;
+        case SYS_LSEEK:
+            if (slot < 0) return console ? ESPIPE : EBADF;
+            if (g_fds[slot].pipe || g_fds[slot].sock || g_fds[slot].unix_sock || g_fds[slot].pty) return ESPIPE;
+            return EINVAL;   /* bad whence or negative offset */
+        case SYS_READ:
+            if (slot < 0) return console ? EIO : EBADF;
+            if ((g_fds[slot].flags & OPEN_ACCMODE) == OPEN_WRONLY) return EBADF;
+            return EIO;
+        case SYS_WRITE:
+            if (slot < 0) return console ? EIO : EBADF;
+            if (!g_fds[slot].pipe && !g_fds[slot].sock && !g_fds[slot].unix_sock &&
+                (g_fds[slot].flags & OPEN_ACCMODE) == OPEN_RDONLY) return EBADF;
+            return EIO;
+        default:
+            return slot < 0 && !console ? EBADF : EIO;
+    }
+}
+
+static int syscall_reports_errno(unsigned int number) {
+    switch (number) {
+        case SYS_OPEN: case SYS_CLOSE: case SYS_READ: case SYS_WRITE: case SYS_LSEEK:
+        case SYS_UNLINK: case SYS_MKDIR: case SYS_RMDIR: case SYS_CHDIR: case SYS_STAT:
+        case SYS_FSTAT: case SYS_ACCESS: case SYS_CHMOD: case SYS_CHOWN: case SYS_EXECVE:
+        case SYS_DUP: case SYS_DUP2: case SYS_PIPE: case SYS_GETCWD:
+        case SYS_CYK_MKDIR: case SYS_CYK_RMDIR: case SYS_CYK_CHDIR:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static void syscall_handler(registers_t* regs) {
+    unsigned int number = regs->eax;
+    unsigned int arg1 = regs->ebx, arg2 = regs->ecx;
+    if (syscall_reports_errno(number) &&
+        !syscall_validate_user_arguments(regs, number, arg1, arg2, regs->edx, regs->esi)) {
+        regs->eax = (unsigned int)-EFAULT;
+        return;
+    }
+    /* Run the call with interrupts enabled: long calls (console output, file
+     * copies, program loading) no longer lose timer ticks or delay devices.
+     * The task is not preempted meanwhile (see sched_syscall_enter); code that
+     * must be atomic against interrupts disables them itself. */
+    sched_syscall_enter();
+    if (idt_is_ready()) __asm__ volatile("sti" ::: "memory");
+    syscall_dispatch(regs);
+    __asm__ volatile("cli" ::: "memory");
+    sched_syscall_leave();
+    syscall_exit_if_killed(regs);
+    if (regs->eax != (unsigned int)-1 || !syscall_reports_errno(number)) return;
+    int error;
+    switch (number) {
+        case SYS_OPEN: case SYS_UNLINK: case SYS_MKDIR: case SYS_RMDIR: case SYS_CHDIR:
+        case SYS_STAT: case SYS_ACCESS: case SYS_CHMOD: case SYS_CHOWN: case SYS_EXECVE:
+        case SYS_CYK_MKDIR: case SYS_CYK_RMDIR: case SYS_CYK_CHDIR:
+            error = syscall_path_errno(number, (const char*)arg1, arg2);
+            break;
+        case SYS_PIPE:
+            error = syscall_alloc_fd_num(usercmd_current_pid()) < 0 ? EMFILE : ENFILE;
+            break;
+        case SYS_GETCWD:
+            error = ERANGE;
+            break;
+        default:
+            error = syscall_fd_errno(number, (int)arg1, arg2);
+            break;
+    }
+    regs->eax = (unsigned int)-error;
 }
 
 void syscall_init(void) {

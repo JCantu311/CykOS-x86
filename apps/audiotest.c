@@ -9,11 +9,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SYS_SOUND_GET_CAPS      195
-#define SYS_SOUND_STREAM_OPEN   234
-#define SYS_SOUND_STREAM_WRITE  235
-#define SYS_SOUND_STREAM_QUEUED 236
-#define SYS_SOUND_STREAM_CLOSE  237
+#include <cykos/syscall.h>
+
 #define SOUND_CAP_STREAM 0x20
 
 static int sys3(int n, int a, int b, int c) {

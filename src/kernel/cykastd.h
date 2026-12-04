@@ -16,10 +16,17 @@ typedef unsigned int size_t;
 // Public Standard I/O Function Declarations
 void clear_screen(void);
 void uefi_console_init(void);
+/* The framebuffer GRUB handed over on UEFI (the GOP framebuffer), when its
+ * pixels are 32-bit 0x00RRGGBB: identity-mapped address, pitch and size.
+ * Returns -1 when there is none. */
+int console_firmware_framebuffer(unsigned int* address, unsigned int* pitch, unsigned int* width,
+                                 unsigned int* height);
 void print_char(char c);
 void print_string(const char* str);
+int strcmp(const char* a, const char* b);
 int strncmp(const char* str1, const char* str2, size_t n);
 size_t strlen(const char* str);
+size_t strnlen(const char* str, size_t max_len);
 void* memcpy(void* dest, const void* src, size_t n);
 void* memset(void* dest, int val, size_t n);
 void* memmove(void* dest, const void* src, size_t n);
@@ -38,6 +45,14 @@ unsigned int console_get_cell(int x, int y);
 void console_fill_row(int y, int x0, int x1, unsigned char attr);
 void console_scroll_rows(int top, int bottom, int lines, unsigned char attr);
 void console_set_cursor_visible(int visible);
+/* Text VRAM was changed outside the console functions (mode switch, direct
+ * writes): drop the console's cached copy. */
+void console_text_changed(void);
+/* Suspended: console output is held instead of drawn (a graphics mode owns the
+ * screen). console_flush_held() draws it once the console is resumed. */
+void console_set_suspended(int suspended);
+int console_is_suspended(void);
+void console_flush_held(void);
 void set_cursor_pos(int x, int y);
 
 // NEW: Hardware Port Communication Wrappers

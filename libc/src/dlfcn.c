@@ -1,10 +1,6 @@
 #include <dlfcn.h>
 #include "syscall.h"
 
-#define SYS_DLOPEN  208
-#define SYS_DLSYM   209
-#define SYS_DLCLOSE 210
-
 static const char* g_dl_last_error = (void*)0;
 
 void* dlopen(const char* filename, int flags) {

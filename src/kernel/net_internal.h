@@ -6,6 +6,7 @@
  * order; conversion happens only when headers are read or written. */
 
 #include "sched.h"
+#include "random.h"
 
 #define IP_PROTO_ICMP  1u
 #define IP_PROTO_TCP   6u
@@ -57,10 +58,12 @@ static inline void net_wait_ms(unsigned int ms) {
     if (!(flags & 0x200u)) __asm__ volatile("cli" ::: "memory");
 }
 
+/* Unpredictable values for TCP initial sequence numbers, ephemeral ports and
+ * DNS/DHCP transaction IDs, so off-path hosts cannot guess them. */
 static inline unsigned int net_random32(void) {
-    unsigned int lo, hi;
-    __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
-    return lo ^ (hi << 13) ^ (lo >> 7);
+    unsigned int value;
+    random_get_bytes(&value, sizeof(value));
+    return value;
 }
 
 /* Internet checksum helpers. */

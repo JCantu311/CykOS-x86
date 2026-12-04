@@ -1,13 +1,14 @@
-#include <unistd.h>
+/* ftruncate/truncate: set a file's size (growing leaves zeroes). */
 #include <errno.h>
+#include <unistd.h>
+#include "syscall.h"
 
 int ftruncate(int fd, off_t length) {
-    /* CykOS VFS has no truncate support yet. Stub returns success
-     * for fd >= 0 as a best-effort placeholder. */
-    if (fd < 0) {
-        errno = EBADF;
-        return -1;
-    }
-    (void)length;
-    return 0;
+    int ret = __syscall2(SYS_FTRUNCATE, fd, (int)length);
+    return ret < 0 ? __syscall_fail(ret, EIO) : 0;
+}
+
+int truncate(const char* path, off_t length) {
+    int ret = __syscall2(SYS_TRUNCATE, (int)path, (int)length);
+    return ret < 0 ? __syscall_fail(ret, EIO) : 0;
 }

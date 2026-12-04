@@ -25,5 +25,10 @@ int    mbsinit(const mbstate_t* ps);
 size_t mbrtowc(wchar_t* pwc, const char* s, size_t n, mbstate_t* ps);
 size_t wcrtomb(char* s, wchar_t wc, mbstate_t* ps);
 int    wcwidth(wchar_t c);
+size_t mbrlen(const char* s, size_t n, mbstate_t* ps);
+wint_t btowc(int c);
+int    wctob(wint_t wc);
+wchar_t* wmemchr(const wchar_t* s, wchar_t c, size_t n);
+int    wmemcmp(const wchar_t* s1, const wchar_t* s2, size_t n);
 
 #endif

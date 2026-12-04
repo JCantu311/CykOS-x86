@@ -53,4 +53,13 @@ static inline int tolower(int c) {
     return isupper(c) ? (c + ('a' - 'A')) : c;
 }
 
+/* XSI: whether c is a 7-bit ASCII value, and c reduced to one. */
+static inline int isascii(int c) {
+    return (c & ~0x7f) == 0;
+}
+
+static inline int toascii(int c) {
+    return c & 0x7f;
+}
+
 #endif

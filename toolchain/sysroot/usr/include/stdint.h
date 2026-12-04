@@ -79,6 +79,14 @@ typedef uint64_t           uintmax_t;
 #define INTPTR_MIN INT32_MIN
 #define UINTPTR_MAX UINT32_MAX
 #define SIZE_MAX   UINT32_MAX
+#define PTRDIFF_MIN INT32_MIN
+#define PTRDIFF_MAX INT32_MAX
+#define SIG_ATOMIC_MIN INT32_MIN
+#define SIG_ATOMIC_MAX INT32_MAX
+#define WCHAR_MIN  0               /* wchar_t is unsigned short */
+#define WCHAR_MAX  65535
+#define WINT_MIN   INT32_MIN       /* wint_t is int */
+#define WINT_MAX   INT32_MAX
 
 #define INT8_C(c)   c
 #define INT16_C(c)  c

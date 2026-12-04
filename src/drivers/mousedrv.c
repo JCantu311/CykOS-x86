@@ -83,9 +83,10 @@ static int mouse_enable_wheel(void) {
     return id == 3 || id == 4;
 }
 
-static void handle_packet(void) {
+/* Decodes the packet in g_packet; 0 when it is to be discarded. */
+static int handle_packet(cyk_mouse_packet_t* out) {
     unsigned char flags = g_packet[0];
-    if (flags & 0xC0u) return;                       /* overflow: discard */
+    if (flags & 0xC0u) return 0;                     /* overflow: discard */
     int dx = (int)g_packet[1] - ((flags << 4) & 0x100);
     int dy = (int)g_packet[2] - ((flags << 3) & 0x100);
     g_x += dx;
@@ -95,28 +96,44 @@ static void handle_packet(void) {
     if (g_x >= g_width) g_x = g_width - 1;
     if (g_y >= g_height) g_y = g_height - 1;
     g_buttons = flags & 7;
+    int z = 0;
     if (g_wheel_mouse) {
-        int z = g_packet[3] & 0x0F;
+        z = g_packet[3] & 0x0F;
         if (z & 0x08) z -= 16;
         g_wheel += z;
     }
+    out->dx = dx;
+    out->dy = -dy;
+    out->buttons = g_buttons;
+    out->wheel = z;
+    return 1;
 }
 
-static int mouse_poll(cyk_mouse_state_t* out) {
+static int mouse_read_packet(cyk_mouse_packet_t* out) {
     if (!g_present) return -19;
     unsigned int flags;
     __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) :: "memory");
-    int v;
+    int v, got = 0;
     int size = g_wheel_mouse ? 4 : 3;
-    while ((v = mouse_irq_read_byte()) >= 0) {
+    while (!got && (v = mouse_irq_read_byte()) >= 0) {
         unsigned char b = (unsigned char)v;
         if (g_packet_len == 0 && !(b & 0x08u)) continue;   /* resynchronise */
         g_packet[g_packet_len++] = b;
         if (g_packet_len == size) {
-            handle_packet();
             g_packet_len = 0;
+            got = handle_packet(out);
         }
     }
+    if (flags & 0x200u) __asm__ volatile("sti" ::: "memory");
+    return got;
+}
+
+static int mouse_poll(cyk_mouse_state_t* out) {
+    if (!g_present) return -19;
+    cyk_mouse_packet_t packet;
+    while (mouse_read_packet(&packet) > 0) {}
+    unsigned int flags;
+    __asm__ volatile("pushfl; popl %0; cli" : "=r"(flags) :: "memory");
     if (out) {
         out->x = g_x;
         out->y = g_y;
@@ -186,4 +203,5 @@ const cyk_mouse_driver_t cyk_mouse_driver = {
     .poll = mouse_poll,
     .set_bounds = mouse_set_bounds,
     .hardware_name = "PS/2 mouse",
+    .read_packet = mouse_read_packet,
 };

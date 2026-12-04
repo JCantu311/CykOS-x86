@@ -89,3 +89,53 @@ size_t wcstombs(char* s, const wchar_t* pwcs, size_t n) {
     if (count < n) s[count] = '\0';
     return count;
 }
+
+/* ---- Single-byte conversions between char and wchar_t ---- */
+
+wint_t btowc(int c) {
+    if (c == EOF) return WEOF;
+    return (wint_t)(unsigned char)c;
+}
+
+int wctob(wint_t wc) {
+    return (wc >= 0 && wc <= 0xFF) ? wc : EOF;
+}
+
+size_t mbrlen(const char* s, size_t n, mbstate_t* ps) {
+    return mbrtowc(NULL, s, n, ps);
+}
+
+int mblen(const char* s, size_t n) {
+    if (!s) return 0;                     /* no shift states */
+    if (n == 0) return -1;
+    return s[0] ? 1 : 0;
+}
+
+int mbtowc(wchar_t* pwc, const char* s, size_t n) {
+    if (!s) return 0;                     /* no shift states */
+    if (n == 0) return -1;
+    if (pwc) *pwc = (wchar_t)(unsigned char)s[0];
+    return s[0] ? 1 : 0;
+}
+
+int wctomb(char* s, wchar_t wc) {
+    if (!s) return 0;                     /* no shift states */
+    if ((unsigned long)wc > 0xFF) {
+        errno = EILSEQ;
+        return -1;
+    }
+    *s = (char)(unsigned char)wc;
+    return 1;
+}
+
+wchar_t* wmemchr(const wchar_t* s, wchar_t c, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (s[i] == c) return (wchar_t*)(s + i);
+    return NULL;
+}
+
+int wmemcmp(const wchar_t* s1, const wchar_t* s2, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (s1[i] != s2[i]) return s1[i] < s2[i] ? -1 : 1;
+    return 0;
+}

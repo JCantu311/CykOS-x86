@@ -9,24 +9,8 @@
 #include <unistd.h>
 #include "syscall.h"
 
-#define SYS_SOCKET      220
-#define SYS_BIND        221
-#define SYS_CONNECT     222
-#define SYS_LISTEN      223
-#define SYS_ACCEPT      224
-#define SYS_SENDTO      225
-#define SYS_RECVFROM    226
-#define SYS_SHUTDOWN    227
-#define SYS_SETSOCKOPT  228
-#define SYS_GETSOCKOPT  229
-#define SYS_GETSOCKNAME 230
-#define SYS_GETPEERNAME 231
-
 static int sock_ret(int r) {
-    if (r < 0) {
-        errno = -r;
-        return -1;
-    }
+    if (r < 0) return __syscall_fail(r, EIO);
     return r;
 }
 
@@ -83,43 +67,11 @@ ssize_t recv(int fd, void* buf, size_t len, int flags) {
 }
 
 ssize_t sendmsg(int fd, const struct msghdr* msg, int flags) {
-    size_t total = 0;
-    for (int i = 0; i < msg->msg_iovlen; i++) total += msg->msg_iov[i].iov_len;
-    char* tmp = (char*)malloc(total ? total : 1);
-    if (!tmp) { errno = ENOMEM; return -1; }
-    size_t off = 0;
-    for (int i = 0; i < msg->msg_iovlen; i++) {
-        memcpy(tmp + off, msg->msg_iov[i].iov_base, msg->msg_iov[i].iov_len);
-        off += msg->msg_iov[i].iov_len;
-    }
-    ssize_t r = sendto(fd, tmp, total, flags, (const struct sockaddr*)msg->msg_name,
-                       msg->msg_namelen);
-    free(tmp);
-    return r;
+    return sock_ret(__syscall3(SYS_SENDMSG, fd, (int)msg, flags));
 }
 
 ssize_t recvmsg(int fd, struct msghdr* msg, int flags) {
-    size_t total = 0;
-    for (int i = 0; i < msg->msg_iovlen; i++) total += msg->msg_iov[i].iov_len;
-    char* tmp = (char*)malloc(total ? total : 1);
-    if (!tmp) { errno = ENOMEM; return -1; }
-    socklen_t namelen = msg->msg_namelen;
-    ssize_t r = recvfrom(fd, tmp, total, flags, (struct sockaddr*)msg->msg_name,
-                         msg->msg_name ? &namelen : 0);
-    if (r >= 0) {
-        size_t off = 0;
-        for (int i = 0; i < msg->msg_iovlen && off < (size_t)r; i++) {
-            size_t n = msg->msg_iov[i].iov_len;
-            if (n > (size_t)r - off) n = (size_t)r - off;
-            memcpy(msg->msg_iov[i].iov_base, tmp + off, n);
-            off += n;
-        }
-        msg->msg_namelen = namelen;
-        msg->msg_controllen = 0;
-        msg->msg_flags = 0;
-    }
-    free(tmp);
-    return r;
+    return sock_ret(__syscall3(SYS_RECVMSG, fd, (int)msg, flags));
 }
 
 int shutdown(int fd, int how) {
@@ -147,9 +99,7 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* addrlen) {
 }
 
 int socketpair(int domain, int type, int protocol, int sv[2]) {
-    (void)domain; (void)type; (void)protocol; (void)sv;
-    errno = EOPNOTSUPP;
-    return -1;
+    return sock_ret(__syscall4(SYS_SOCKETPAIR, domain, type & ~SOCK_CLOEXEC, protocol, (int)sv));
 }
 
 ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {

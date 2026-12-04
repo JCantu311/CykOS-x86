@@ -8,7 +8,8 @@
 mod app_runtime;
 
 // =========================================================================
-// CykOS System Call Numbers
+// CykOS System Call Numbers (canonical list: libc/include/cykos/syscall.h;
+// tests/test_syscall_abi.py checks that these match it)
 // =========================================================================
 pub const SYS_EXIT: u32       = 1;
 pub const SYS_WAIT: u32       = 7;
@@ -31,10 +32,10 @@ pub const SYS_SLEEP: u32      = 104;
 pub const SYS_FAT_READ: u32   = 105;
 pub const SYS_FAT_WRITE: u32  = 106;
 pub const SYS_FAT_DELETE: u32 = 107;
-pub const SYS_CYK_MKDIR: u32  = 108;
-pub const SYS_CYK_RMDIR: u32  = 109;
-pub const SYS_CYK_CHDIR: u32  = 110;
-pub const SYS_CYK_GETCWD: u32 = 111;
+pub const SYS_CYK_MKDIR: u32  = 118;
+pub const SYS_CYK_RMDIR: u32  = 119;
+pub const SYS_CYK_CHDIR: u32  = 120;
+pub const SYS_CYK_GETCWD: u32 = 121;
 pub const SYS_GETCWD: u32     = 183;
 pub const SYS_SOUND_TONE: u32 = 184;
 pub const SYS_SOUND_CHIME: u32 = 185;
@@ -379,7 +380,7 @@ pub fn getcwd(buf: &mut [u8]) -> Result<usize, i32> {
     let result = unsafe {
         syscall::syscall2(SYS_GETCWD, buf.as_mut_ptr() as u32, buf.len() as u32)
     };
-    if result == 0 || result == u32::MAX {
+    if result == 0 || result >= 0xFFFF_F001 {
         return Err(-1);
     }
     let mut length = 0;

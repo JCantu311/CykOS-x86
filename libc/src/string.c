@@ -255,28 +255,42 @@ char* strtok(char* str, const char* delim) {
     return start;
 }
 
+/* String instructions move four bytes per step; the i386 ABI guarantees the
+ * direction flag is clear on function entry. */
+typedef unsigned int __attribute__((may_alias)) word_alias_t;
+
 void* memset(void* s, int c, size_t n) {
-    unsigned char* p = (unsigned char*)s;
-    unsigned char val = (unsigned char)c;
-    for (size_t i = 0; i < n; i++) p[i] = val;
+    void* d = s;
+    unsigned int fill = (unsigned char)c * 0x01010101u;
+    size_t words = n >> 2, tail = n & 3u;
+    __asm__ volatile("rep stosl" : "+D"(d), "+c"(words) : "a"(fill) : "memory");
+    __asm__ volatile("rep stosb" : "+D"(d), "+c"(tail) : "a"(fill) : "memory");
     return s;
 }
 
 void* memcpy(void* dest, const void* src, size_t n) {
-    unsigned char* d = (unsigned char*)dest;
-    const unsigned char* s = (const unsigned char*)src;
-    for (size_t i = 0; i < n; i++) d[i] = s[i];
+    void* d = dest;
+    size_t words = n >> 2, tail = n & 3u;
+    __asm__ volatile("rep movsl" : "+D"(d), "+S"(src), "+c"(words) : : "memory");
+    __asm__ volatile("rep movsb" : "+D"(d), "+S"(src), "+c"(tail) : : "memory");
     return dest;
 }
 
 void* memmove(void* dest, const void* src, size_t n) {
     unsigned char* d = (unsigned char*)dest;
     const unsigned char* s = (const unsigned char*)src;
-    if (d < s) {
-        for (size_t i = 0; i < n; i++) d[i] = s[i];
-    } else if (d > s) {
-        for (size_t i = n; i > 0; i--) d[i - 1] = s[i - 1];
+    /* A forward copy is safe unless the destination starts inside the source. */
+    if (d <= s || d >= s + n) return memcpy(dest, src, n);
+    /* Backwards, a word at a time once aligned; each word is loaded before it
+     * is stored, so overlaps of any distance are handled. */
+    d += n;
+    s += n;
+    while (n && ((unsigned int)d & 3u)) { *--d = *--s; n--; }
+    while (n >= 4u) {
+        d -= 4; s -= 4; n -= 4u;
+        *(word_alias_t*)d = *(const word_alias_t*)s;
     }
+    while (n--) *--d = *--s;
     return dest;
 }
 

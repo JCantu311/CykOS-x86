@@ -1,5 +1,6 @@
 #include "vfs.h"
 #include "permissions.h"
+#include "cykastd.h"
 
 #define VFS_MAX_DRIVERS 8
 
@@ -50,6 +51,36 @@ int vfs_read_at(const vfs_file_t* file, unsigned int offset, void* buffer, unsig
     return file->driver->read_at(file, offset, buffer, length);
 }
 
+int vfs_can_write_at(const vfs_file_t* file) {
+    return file && file->driver && file->driver->write_at && !(file->attributes & 0x10);
+}
+
+int vfs_write_at(const vfs_file_t* file, unsigned int offset, const void* data, unsigned int length) {
+    if (!vfs_can_write_at(file)) return -1;
+    return file->driver->write_at(file, offset, data, length);
+}
+
+int vfs_truncate(const char* path, unsigned int length) {
+    vfs_file_t file;
+    if (!g_root_driver || vfs_find_file(path, &file) != 0 || (file.attributes & 0x10)) return -1;
+    if (file.size == length) return 0;
+    if (g_root_driver->truncate) return g_root_driver->truncate(&file, length);
+    /* Fallback: rewrite the file with the kept prefix (bounded size). */
+    if (length > 1024u * 1024u) return -1;
+    unsigned char* data = (unsigned char*)calloc(1, length ? length : 1);
+    if (!data) return -1;
+    unsigned int copy = file.size < length ? file.size : length;
+    int ok = (!copy || vfs_read_at(&file, 0, data, copy) == (int)copy) &&
+             g_root_driver->write_file && g_root_driver->write_file(path, data, length) == 0;
+    free(data);
+    return ok ? 0 : -1;
+}
+
+int vfs_sync(void) {
+    if (!g_root_driver || !g_root_driver->sync) return 0;
+    return g_root_driver->sync();
+}
+
 int vfs_read_file_by_name(const char* path, void* buffer, unsigned int max_bytes) {
     vfs_file_t file;
     if (!buffer || (permissions_is_ready() &&
@@ -83,6 +114,22 @@ int vfs_delete_file(const char* path) {
         permissions_check_parent(path, CYK_PERMISSION_WRITE | CYK_PERMISSION_EXEC) != 0) return -1;
     if (g_root_driver->delete_file(path) != 0) return -1;
     return !permissions_is_ready() || permissions_remove(path) == 0 ? 0 : -1;
+}
+
+int vfs_rename(const char* old_path, const char* new_path) {
+    if (!g_root_driver || !g_root_driver->rename) return -38;   /* -ENOSYS */
+    vfs_file_t file;
+    if (vfs_find_file(old_path, &file) != 0) return -2;          /* -ENOENT */
+    unsigned int mode = 0, uid = 0, gid = 0;
+    if (permissions_is_ready()) {
+        if (permissions_check_parent(old_path, CYK_PERMISSION_WRITE | CYK_PERMISSION_EXEC) != 0 ||
+            permissions_check_parent(new_path, CYK_PERMISSION_WRITE | CYK_PERMISSION_EXEC) != 0)
+            return -13;                                          /* -EACCES */
+        if (permissions_get(old_path, &mode, &uid, &gid) != 0) return -2;
+    }
+    if (g_root_driver->rename(old_path, new_path) != 0) return -5;   /* -EIO */
+    if (permissions_is_ready() && permissions_rename(old_path, new_path, mode, uid, gid) != 0) return -5;
+    return 0;
 }
 
 int vfs_list_directory(const char* path, vfs_dir_callback_t callback) {

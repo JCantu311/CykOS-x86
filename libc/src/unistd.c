@@ -4,47 +4,15 @@
 #include <stdarg.h>
 #include "syscall.h"
 
-#define SYS_EXIT      1
-#define SYS_READ      3
-#define SYS_WRITE     4
-#define SYS_OPEN      5
-#define SYS_CLOSE     6
-#define SYS_UNLINK    10
-#define SYS_CHDIR     12
-#define SYS_LSEEK     19
-#define SYS_MKDIR     39
-#define SYS_RMDIR     40
-#define SYS_BRK       45
-#define SYS_SLEEP     104
-#define SYS_STAT      108
-#define SYS_FSTAT     109
-#define SYS_SBRK      112
-#define SYS_GETCWD    183
-#define SYS_GETUID    24
-#define SYS_GETPID    20
-#define SYS_GETGID    47
-#define SYS_SETUID    23
-#define SYS_SETGID    46
-#define SYS_CHMOD     15
-#define SYS_ACCESS    33
-#define SYS_UMASK     60
-#define SYS_CHOWN     182
-
 ssize_t read(int fd, void* buf, size_t count) {
     int ret = __syscall3(SYS_READ, fd, (int)buf, (int)count);
-    if (ret < 0) {
-        errno = -ret;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, EIO);
     return ret;
 }
 
 ssize_t write(int fd, const void* buf, size_t count) {
     int ret = __syscall3(SYS_WRITE, fd, (int)buf, (int)count);
-    if (ret < 0) {
-        errno = -ret;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, EIO);
     return ret;
 }
 
@@ -57,66 +25,69 @@ int open(const char* pathname, int flags, ...) {
         va_end(ap);
     }
     int ret = __syscall3(SYS_OPEN, (int)pathname, flags, (int)mode);
-    if (ret < 0) {
-        errno = ENOENT;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, ENOENT);
     return ret;
 }
 
 int close(int fd) {
     int ret = __syscall1(SYS_CLOSE, fd);
-    if (ret < 0) {
-        errno = EBADF;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, EBADF);
     return 0;
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
     int ret = __syscall3(SYS_LSEEK, fd, (int)offset, whence);
-    if (ret < 0) {
-        errno = ESPIPE;
-        return (off_t)-1;
-    }
+    if (ret < 0) return __syscall_fail(ret, ESPIPE);
     return (off_t)ret;
+}
+
+static ssize_t positioned_io(int fd, void* buf, size_t count, off_t offset, int writing) {
+    if (offset < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    off_t saved = lseek(fd, 0, SEEK_CUR);
+    if (saved < 0) return -1;   /* ESPIPE for pipes and sockets */
+    if (lseek(fd, offset, SEEK_SET) != offset) return -1;
+    ssize_t n = writing ? write(fd, buf, count) : read(fd, buf, count);
+    int saved_errno = errno;
+    lseek(fd, saved, SEEK_SET);
+    errno = saved_errno;
+    return n;
+}
+
+ssize_t pread(int fd, void* buf, size_t count, off_t offset) {
+    return positioned_io(fd, buf, count, offset, 0);
+}
+
+ssize_t pwrite(int fd, const void* buf, size_t count, off_t offset) {
+    return positioned_io(fd, (void*)buf, count, offset, 1);
 }
 
 int unlink(const char* pathname) {
     int ret = __syscall1(SYS_UNLINK, (int)pathname);
-    if (ret < 0) {
-        errno = ENOENT;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, ENOENT);
     return 0;
 }
 
 int rmdir(const char* pathname) {
     int ret = __syscall1(SYS_RMDIR, (int)pathname);
-    if (ret < 0) {
-        errno = ENOENT;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, ENOENT);
     return 0;
 }
 
 int chdir(const char* path) {
     int ret = __syscall1(SYS_CHDIR, (int)path);
-    if (ret < 0) {
-        errno = ENOENT;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, ENOENT);
     return 0;
 }
 
 char* getcwd(char* buf, size_t size) {
+    /* Linux i386 getcwd returns the buffer address (which may have bit 31
+     * set) on success, -errno on failure. */
     int ret = __syscall2(SYS_GETCWD, (int)buf, (int)size);
-    /* SYS_GETCWD follows Linux i386 and returns the buffer address on
-       success. User pointers can have bit 31 set, so do not interpret every
-       negative signed int as an error. The kernel uses -1 as its error
-       sentinel. */
-    if ((unsigned int)ret == 0xFFFFFFFFu) {
-        errno = ERANGE;
+    if (__syscall_is_error(ret)) {
+        __syscall_fail(ret, ERANGE);
         return NULL;
     }
     return buf;
@@ -124,28 +95,19 @@ char* getcwd(char* buf, size_t size) {
 
 int mkdir(const char* pathname, mode_t mode) {
     int ret = __syscall2(SYS_MKDIR, (int)pathname, (int)mode);
-    if (ret < 0) {
-        errno = EEXIST;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, EEXIST);
     return 0;
 }
 
 int stat(const char* path, struct stat* buf) {
     int ret = __syscall2(SYS_STAT, (int)path, (int)buf);
-    if (ret < 0) {
-        errno = ENOENT;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, ENOENT);
     return 0;
 }
 
 int fstat(int fd, struct stat* buf) {
     int ret = __syscall2(SYS_FSTAT, fd, (int)buf);
-    if (ret < 0) {
-        errno = EBADF;
-        return -1;
-    }
+    if (ret < 0) return __syscall_fail(ret, EBADF);
     return 0;
 }
 
@@ -160,19 +122,19 @@ gid_t getegid(void) { return getgid(); }
 
 int setuid(uid_t uid) {
     int ret = __syscall1(SYS_SETUID, (int)uid);
-    if (ret < 0) { errno = EPERM; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EPERM);
     return 0;
 }
 
 int setgid(gid_t gid) {
     int ret = __syscall1(SYS_SETGID, (int)gid);
-    if (ret < 0) { errno = EPERM; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EPERM);
     return 0;
 }
 
 int chmod(const char* path, mode_t mode) {
     int ret = __syscall2(SYS_CHMOD, (int)path, (int)mode);
-    if (ret < 0) { errno = EPERM; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EPERM);
     return 0;
 }
 
@@ -194,13 +156,13 @@ mode_t umask(mode_t mask) {
 
 int chown(const char* path, uid_t owner, gid_t group) {
     int ret = __syscall3(SYS_CHOWN, (int)path, (int)owner, (int)group);
-    if (ret < 0) { errno = EPERM; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EPERM);
     return 0;
 }
 
 int access(const char* path, int mode) {
     int ret = __syscall2(SYS_ACCESS, (int)path, mode);
-    if (ret < 0) { errno = EACCES; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EACCES);
     return 0;
 }
 
@@ -274,13 +236,6 @@ int isatty(int fd) {
     return 1;
 }
 
-#define SYS_FORK   2
-#define SYS_EXECVE 11
-#define SYS_DUP    41
-#define SYS_PIPE   42
-#define SYS_DUP2   63
-#define SYS_WAITPID 114
-
 pid_t getpid(void) {
     return (pid_t)__syscall0(SYS_GETPID);
 }
@@ -292,13 +247,13 @@ void _exit(int status) {
 
 pid_t fork(void) {
     int ret = __syscall0(SYS_FORK);
-    if (ret < 0) { errno = EAGAIN; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EAGAIN);
     return (pid_t)ret;
 }
 
 int execve(const char* pathname, char* const argv[], char* const envp[]) {
     int ret = __syscall3(SYS_EXECVE, (int)pathname, (int)argv, (int)envp);
-    if (ret < 0) { errno = ENOENT; return -1; }
+    if (ret < 0) return __syscall_fail(ret, ENOENT);
     return ret;
 }
 
@@ -306,29 +261,33 @@ int execv(const char* pathname, char* const argv[]) {
     return execve(pathname, argv, environ);
 }
 
+/* Searches PATH. CykOS executables are conventionally named NAME.BIN, so
+ * each directory is tried with the name as given and then with ".BIN". */
 int execvp(const char* file, char* const argv[]) {
     if (!file || !file[0]) { errno = ENOENT; return -1; }
-    if (strchr(file, '/')) {
-        return execve(file, argv, environ);
-    }
+    if (strchr(file, '/')) return execve(file, argv, environ);
     const char* path_env = getenv("PATH");
-    if (!path_env) path_env = "/USR/BIN:/BIN:/usr/bin:/bin";
-    char candidate[256];
-    const char* p = path_env;
-    while (*p) {
+    if (!path_env) path_env = "/USR/BIN:/BIN";
+    size_t file_len = strlen(file);
+    int saw_eacces = 0;
+    for (const char* p = path_env; ; ) {
         const char* colon = strchr(p, ':');
         size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
-        size_t file_len = strlen(file);
-        if (dir_len > 0 && dir_len + 1 + file_len < sizeof(candidate)) {
-            memcpy(candidate, p, dir_len);
+        char candidate[256];
+        if (dir_len == 0) { candidate[0] = '.'; dir_len = 1; } else memcpy(candidate, p, dir_len);
+        if (dir_len + 1 + file_len + 4 < sizeof(candidate)) {
             candidate[dir_len] = '/';
             memcpy(candidate + dir_len + 1, file, file_len + 1);
             execve(candidate, argv, environ);
+            if (errno == EACCES || errno == ENOEXEC) saw_eacces = errno;
+            memcpy(candidate + dir_len + 1 + file_len, ".BIN", 5);
+            execve(candidate, argv, environ);
+            if (errno == EACCES || errno == ENOEXEC) saw_eacces = errno;
         }
         if (!colon) break;
         p = colon + 1;
     }
-    errno = ENOENT;
+    errno = saw_eacces ? saw_eacces : ENOENT;
     return -1;
 }
 
@@ -374,7 +333,7 @@ long fpathconf(int fd, int name) {
 long sysconf(int name) {
     switch (name) {
         case _SC_PAGESIZE: return 4096;
-        case _SC_OPEN_MAX: return 32;
+        case _SC_OPEN_MAX: return 64;   /* the kernel allows descriptors 0..63 */
         case _SC_CLK_TCK:  return 100;
         case _SC_ARG_MAX:  return 16384;
         default: return -1;
@@ -383,28 +342,43 @@ long sysconf(int name) {
 
 int pipe(int pipefd[2]) {
     int ret = __syscall1(SYS_PIPE, (int)pipefd);
-    if (ret < 0) { errno = EMFILE; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EMFILE);
     return 0;
 }
 
 int dup(int oldfd) {
     int ret = __syscall1(SYS_DUP, oldfd);
-    if (ret < 0) { errno = EBADF; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EBADF);
     return ret;
 }
 
 int dup2(int oldfd, int newfd) {
     int ret = __syscall2(SYS_DUP2, oldfd, newfd);
-    if (ret < 0) { errno = EBADF; return -1; }
+    if (ret < 0) return __syscall_fail(ret, EBADF);
     return ret;
 }
 
 pid_t waitpid(pid_t pid, int* status, int options) {
     int ret = __syscall3(SYS_WAITPID, (int)pid, (int)status, options);
-    if (ret < 0) { errno = ECHILD; return -1; }
+    if (ret < 0) return __syscall_fail(ret, ECHILD);
     return (pid_t)ret;
 }
 
 pid_t wait(int* status) {
     return waitpid(-1, status, 0);
+}
+
+size_t confstr(int name, char* buf, size_t len) {
+    const char* value;
+    switch (name) {
+        case _CS_PATH: value = "/USR/BIN:/BIN"; break;
+        default: errno = EINVAL; return 0;
+    }
+    size_t need = strlen(value) + 1;
+    if (buf && len > 0) {
+        size_t n = need < len ? need : len;
+        memcpy(buf, value, n - 1);
+        buf[n - 1] = '\0';
+    }
+    return need;
 }

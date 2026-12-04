@@ -1,9 +1,9 @@
 #include <time.h>
 #include <sys/time.h>
 #include "syscall.h"
+
 #include <errno.h>
 
-#define SYS_GET_TICKS_MS 201
 /* Base epoch: 2026-01-01 00:00:00 UTC */
 #define CYKOS_EPOCH_BASE 1767225600L
 
@@ -12,10 +12,6 @@ static struct tm g_tm_buf;
 clock_t clock(void) {
     return (clock_t)__syscall0(SYS_GET_TICKS_MS);
 }
-
-#define SYS_TIME 13
-#define SYS_GETTIMEOFDAY 78
-#define SYS_CLOCK_GETTIME 265
 
 /* Wall-clock time from the kernel's real-time clock. (These used to count
  * from a fixed 2026-01-01 at boot, which breaks certificate validity checks
@@ -54,10 +50,7 @@ int clock_gettime(clockid_t clock_id, struct timespec* tp) {
     }
     unsigned int raw[2];
     int r = __syscall2(SYS_CLOCK_GETTIME, (int)clock_id, (int)raw);
-    if (r < 0) {
-        errno = -r;
-        return -1;
-    }
+    if (r < 0) return __syscall_fail(r, EIO);
     tp->tv_sec = (time_t)raw[0];
     tp->tv_nsec = (long)raw[1];
     return 0;

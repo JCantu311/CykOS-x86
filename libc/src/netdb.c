@@ -10,8 +10,6 @@
 #include <string.h>
 #include "syscall.h"
 
-#define SYS_NET_RESOLVE 233
-
 int h_errno;
 
 static int resolve_name(const char* name, struct in_addr* out) {

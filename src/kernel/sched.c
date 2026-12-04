@@ -19,9 +19,16 @@ typedef struct {
     int is_idle;
     unsigned int tls_base;
     paging_space_t* vm_space;
+    int in_syscall;     /* running a system call: not preempted, may sleep */
+    int kill_requested; /* exit status to end with at the next return to user mode or wait; 0: none */
 } task_t;
 
 static task_t g_tasks[SCHED_MAX_TASKS];
+/* x87/SSE register state of each task slot (FXSAVE layout, 16-byte aligned).
+ * User programs use SSE2, so the registers are swapped on every task switch.
+ * Allocated at init: 32 KiB would not fit in the kernel image's BSS budget. */
+static unsigned char (*g_fpu_state)[512];
+static unsigned char g_fpu_initial[512] __attribute__((aligned(16)));
 static task_t* g_current_task;
 static task_t* g_idle_task;
 static unsigned int g_next_pid = 2;
@@ -73,6 +80,28 @@ static void irq_restore(unsigned int flags) {
     if (flags & (1u << 9)) {
         __asm__ volatile("sti" ::: "memory");
     }
+}
+
+static inline unsigned int task_slot(const task_t* t) {
+    return (unsigned int)(t - g_tasks);
+}
+
+static inline void fpu_save(unsigned char* area) {
+    __asm__ volatile("fxsave (%0)" : : "r"(area) : "memory");
+}
+
+static inline void fpu_restore(const unsigned char* area) {
+    __asm__ volatile("fxrstor (%0)" : : "r"(area) : "memory");
+}
+
+/* Process IDs for every kind of task (kernel threads, forked processes and
+ * foreground programs) come from this one counter, so they never collide. */
+unsigned int sched_alloc_pid(void) {
+    unsigned int flags = irq_save();
+    unsigned int pid = g_next_pid++;
+    if (g_next_pid < 2u) g_next_pid = 2u;
+    irq_restore(flags);
+    return pid;
 }
 
 static void sched_copy_name(char* dst, const char* src, unsigned int max_len) {
@@ -149,6 +178,8 @@ static void sched_schedule_locked(void) {
     }
     gdt_set_user_tls_base(next->tls_base);
     paging_switch_address_space(next->vm_space);
+    fpu_save(g_fpu_state[task_slot(prev)]);
+    fpu_restore(g_fpu_state[task_slot(next)]);
     sched_context_switch(&prev->kernel_esp, next->kernel_esp);
 }
 
@@ -156,6 +187,24 @@ void sched_init(void) {
     unsigned int flags = irq_save();
     memset(g_tasks, 0, sizeof(g_tasks));
     g_preempt_depth = 0;
+
+    /* Default x87/SSE state for new kernel threads; task 0 keeps running
+     * with it too (nothing has used floating point this early). */
+    unsigned int mxcsr = 0x1F80u; /* all exceptions masked, round to nearest */
+    __asm__ volatile("fninit; ldmxcsr %0" : : "m"(mxcsr));
+    fpu_save(g_fpu_initial);
+    if (!g_fpu_state) {
+        unsigned int owner = heap_get_allocation_owner();
+        heap_set_allocation_owner(0);   /* lives as long as the kernel */
+        unsigned char* raw = (unsigned char*)malloc(SCHED_MAX_TASKS * 512u + 16u);
+        heap_set_allocation_owner(owner);
+        if (!raw) {
+            print_string("[SCHED] Out of memory for FPU state\n");
+            for (;;) __asm__ volatile("cli; hlt");
+        }
+        g_fpu_state = (unsigned char (*)[512])(((unsigned int)raw + 15u) & ~15u);
+    }
+    fpu_save(g_fpu_state[0]);
 
     g_tasks[0].pid = 1;
     g_tasks[0].state = TASK_RUNNING;
@@ -199,7 +248,7 @@ int sched_spawn_kernel(const char* name, void (*entry)(void*), void* arg) {
         return -1;
     }
 
-    void* stack = malloc(SCHED_STACK_SIZE);
+    void* stack = kmalloc(SCHED_STACK_SIZE);   /* outlives the parent */
     if (!stack) {
         irq_restore(flags);
         return -1;
@@ -208,11 +257,13 @@ int sched_spawn_kernel(const char* name, void (*entry)(void*), void* arg) {
     task_t* t = &g_tasks[slot];
     memset(t, 0, sizeof(*t));
     t->pid = g_next_pid++;
+    if (g_next_pid < 2u) g_next_pid = 2u;
     t->state = TASK_READY;
     sched_copy_name(t->name, name ? name : "kthread", sizeof(t->name));
     t->kernel_stack = stack;
     t->kernel_stack_top = ((unsigned int)stack + SCHED_STACK_SIZE) & ~0xFu;
     t->quantum = SCHED_TIME_SLICE_MS;
+    memcpy(g_fpu_state[slot], g_fpu_initial, sizeof(g_fpu_initial));
 
     unsigned int* sp = (unsigned int*)t->kernel_stack_top;
     *--sp = (unsigned int)arg;
@@ -230,11 +281,75 @@ int sched_spawn_kernel(const char* name, void (*entry)(void*), void* arg) {
     return pid;
 }
 
+/* Children outlive their parent without a waiter: hand them to nobody
+ * (parent 0) so the reaper frees them once they finish. */
+static void sched_orphan_children_locked(unsigned int parent_pid) {
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].parent_pid == parent_pid)
+            g_tasks[i].parent_pid = 0;
+    }
+}
+
+void sched_orphan_children(unsigned int parent_pid) {
+    if (!g_sched_initialized || parent_pid <= 1u) return;
+    unsigned int flags = irq_save();
+    sched_orphan_children_locked(parent_pid);
+    sched_reap_zombies_locked();
+    irq_restore(flags);
+}
+
+int sched_pid_alive(unsigned int pid) {
+    if (!g_sched_initialized || pid == 0) return 0;
+    unsigned int flags = irq_save();
+    int alive = 0;
+    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].pid == pid) {
+            alive = 1;
+            break;
+        }
+    }
+    irq_restore(flags);
+    return alive;
+}
+
+void sched_kill_user_tasks(void) {
+    if (!g_sched_initialized) return;
+    unsigned int flags = irq_save();
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        task_t* t = &g_tasks[i];
+        if (t->state == TASK_UNUSED || t->state == TASK_ZOMBIE || !t->vm_space || t->pid <= 1u)
+            continue;
+        t->kill_requested = 128 + 9;
+        if (t->state == TASK_BLOCKED) t->state = TASK_READY;   /* cut a sleep short */
+    }
+    irq_restore(flags);
+}
+
+int sched_kill_task(unsigned int pid, int exit_status) {
+    if (!g_sched_initialized || pid <= 1u || exit_status <= 0) return -1;
+    unsigned int flags = irq_save();
+    int found = -1;
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        task_t* t = &g_tasks[i];
+        if (t->pid != pid || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE || !t->vm_space) continue;
+        if (!t->kill_requested) t->kill_requested = exit_status;
+        if (t->state == TASK_BLOCKED) t->state = TASK_READY;
+        found = 0;
+    }
+    irq_restore(flags);
+    return found;
+}
+
+int sched_current_kill_requested(void) {
+    return g_current_task ? g_current_task->kill_requested : 0;
+}
+
 void sched_exit(int exit_code) {
     (void)irq_save();
     if (!g_sched_initialized || !g_current_task || g_current_task == &g_tasks[0]) {
         for (;;) __asm__ volatile("sti; hlt");
     }
+    sched_orphan_children_locked(g_current_task->pid);
     g_current_task->exit_code = exit_code;
     g_current_task->state = TASK_ZOMBIE;
     sched_schedule_locked();
@@ -253,10 +368,17 @@ void sched_yield(void) {
 void sched_sleep_ms(unsigned int ms) {
     if (ms == 0) return;
     if (!g_sched_initialized || !g_current_task || g_preempt_depth > 0) {
+        /* The timer interrupt advances the clock: halting with interrupts
+         * disabled would never wake up. */
+        unsigned int flags;
+        __asm__ volatile("pushfl; popl %0" : "=r"(flags) :: "memory");
+        if (!idt_is_ready()) return; /* no timer yet: nothing could wake us */
+        __asm__ volatile("sti" ::: "memory");
         unsigned int start = idt_get_millis();
         while ((unsigned int)(idt_get_millis() - start) < ms) {
             __asm__ volatile("hlt" ::: "memory");
         }
+        if (!(flags & (1u << 9))) __asm__ volatile("cli" ::: "memory");
         return;
     }
 
@@ -279,7 +401,9 @@ void sched_tick_from_irq(void) {
     }
 
     g_current_task->total_ticks++;
-    if (g_preempt_depth > 0) return;
+    /* System calls run with interrupts enabled so the clock and devices are
+     * serviced, but the task is only switched away when it sleeps. */
+    if (g_preempt_depth > 0 || g_current_task->in_syscall) return;
 
     if (g_current_task->quantum > 0) {
         g_current_task->quantum--;
@@ -288,6 +412,14 @@ void sched_tick_from_irq(void) {
         g_current_task->quantum = SCHED_TIME_SLICE_MS;
         sched_schedule_locked();
     }
+}
+
+void sched_syscall_enter(void) {
+    if (g_current_task) g_current_task->in_syscall = 1;
+}
+
+void sched_syscall_leave(void) {
+    if (g_current_task) g_current_task->in_syscall = 0;
 }
 
 void sched_preempt_disable(void) {
@@ -334,7 +466,7 @@ int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
         return -1;
     }
 
-    void* stack = malloc(SCHED_STACK_SIZE);
+    void* stack = kmalloc(SCHED_STACK_SIZE);   /* outlives the parent */
     if (!stack) {
         irq_restore(flags);
         return -1;
@@ -359,7 +491,11 @@ int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
     task_t* t = &g_tasks[slot];
     memset(t, 0, sizeof(*t));
     t->pid = g_next_pid++;
+    if (g_next_pid < 2u) g_next_pid = 2u;
     t->parent_pid = parent_pid;
+    /* The child starts with the parent's floating-point registers, which are
+     * still live in the CPU (the kernel itself does not use the FPU). */
+    fpu_save(g_fpu_state[slot]);
     t->state = TASK_READY;
     sched_copy_name(t->name, name ? name : "forked", sizeof(t->name));
     t->kernel_stack = stack;
