@@ -38,6 +38,8 @@ void list_user_commands(void);
 
 // Userland execution context helpers for SYS_EXIT and Ctrl+C abort
 void usercmd_terminate(int exit_code);
+/* Exit status of the last program the shell ran. */
+int usercmd_last_status(void);
 __attribute__((noreturn)) void usercmd_abort_from_irq(void);
 __attribute__((noreturn)) void usercmd_abort_from_exception(unsigned int vector,
                                                              unsigned int eip,

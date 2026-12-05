@@ -1088,17 +1088,21 @@ static int usercmd_copy_arguments_to_app_stack(int argc, char** argv,
     return *stack_top_out >= stack_base ? 0 : -1;
 }
 
+/* The return address of a program's entry point, copied to the bottom of its
+ * stack: returning from main() (programs without a C runtime start there)
+ * exits with its return value. */
+static const unsigned char g_user_exit_trampoline[] = {
+    0x89, 0xC3,                         /* mov ebx,eax */
+    0xB8, 0x01, 0x00, 0x00, 0x00,     /* mov eax,SYS_EXIT */
+    0xCD, 0x80,                         /* int 0x80 */
+    0x0F, 0x0B                          /* ud2 if exit unexpectedly returns */
+};
+
 static unsigned int usercmd_build_user_return_frame(int argc, char** argv, char** envp,
                                                      unsigned int stack_top) {
-    static const unsigned char trampoline[] = {
-        0x89, 0xC3,                         /* mov ebx,eax */
-        0xB8, 0x01, 0x00, 0x00, 0x00,     /* mov eax,SYS_EXIT */
-        0xCD, 0x80,                         /* int 0x80 */
-        0x0F, 0x0B                          /* ud2 if exit unexpectedly returns */
-    };
     unsigned int stack_base = g_user_process.stack ? (unsigned int)g_user_process.stack : USER_APP_STACK_BASE;
     unsigned int trampoline_address = stack_base + 16u;
-    memcpy((void*)trampoline_address, trampoline, sizeof(trampoline));
+    memcpy((void*)trampoline_address, g_user_exit_trampoline, sizeof(g_user_exit_trampoline));
     /* Match the i386 C ABI: ESP is 12 mod 16 at function entry. */
     unsigned int user_esp = stack_top - 20u;
     unsigned int* frame = (unsigned int*)user_esp;
@@ -1264,8 +1268,17 @@ static void shell_output_char(char ch) {
     }
 }
 
+/* Exit status of the last command exec_user_command ran (126 when it could
+ * not be started, 127 when the file named by an alias is missing). */
+static int g_usercmd_last_status;
+
+int usercmd_last_status(void) {
+    return g_usercmd_last_status;
+}
+
 int exec_user_command(const char* cmd_name, const char* args) {
     if (!cmd_name || cmd_name[0] == '\0') return 0;
+    g_usercmd_last_status = 126;
     g_usercmd_app_started = 0;
     g_usercmd_cancel_requested = 0;
     g_usercmd_user_mode_active = 0;
@@ -1385,9 +1398,12 @@ int exec_user_command(const char* cmd_name, const char* args) {
         }
         if (!found_in_root) {
             g_usercmd_active = 0;
-            print_color_string("CykShell: executable not found: ", VGA_RED);
-            print_string(target_file);
-            print_string("\n");
+            g_usercmd_last_status = 127;
+            /* Standard error, so the shell's redirections apply. */
+            static const char prefix[] = "CykShell: executable not found: ";
+            syscall_write_stderr(prefix, sizeof(prefix) - 1u);
+            syscall_write_stderr(target_file, (unsigned int)strlen(target_file));
+            syscall_write_stderr("\n", 1u);
             return 1; // Handled (error shown)
         }
     }
@@ -1589,8 +1605,8 @@ int exec_user_command(const char* cmd_name, const char* args) {
     /* Split the argument string into words like a POSIX shell: quotes may
      * appear anywhere in a word ('it''s' and a"b c"d are one word each),
      * backslash escapes the next character outside single quotes. */
-    #define MAX_APP_ARGS 64
-    static char s_arg_buf[1024];
+    #define MAX_APP_ARGS 256
+    static char s_arg_buf[8192];
     static char* s_argv[MAX_APP_ARGS + 1];
     int argc = 0;
 
@@ -1698,6 +1714,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
     }
 
     asm volatile("usercmd_return_label:\n");
+    g_usercmd_last_status = g_user_process.exit_code;
     /* An app ended inside a system call (exit, Ctrl+C): the shell task is no
      * longer in one. */
     sched_syscall_leave();
@@ -2147,9 +2164,12 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     unsigned int argv_ptr = sp;
     memcpy((void*)argv_ptr, st->user_argv, (argc + 1u) * sizeof(unsigned int));
 
-    sp -= 16u;
+    /* Match the i386 C ABI, as the first-run frame does: ESP is 12 mod 16 at
+     * _start's entry (the argv[] and envp[] arrays above have any length). */
+    sp = (sp & ~0xFu) - 20u;
     unsigned int* frame = (unsigned int*)sp;
-    frame[0] = 0; /* return address */
+    memcpy((void*)(stack_base + 16u), g_user_exit_trampoline, sizeof(g_user_exit_trampoline));
+    frame[0] = stack_base + 16u; /* return address: exit(main's result) */
     frame[1] = argc;
     frame[2] = argv_ptr;
     frame[3] = envp_ptr;

@@ -248,3 +248,10 @@ void* realloc(void* ptr, size_t size) {
     free(ptr);
     return moved;
 }
+
+/* GNU extension: the usable size of an allocated block, at least the size
+ * that was requested; 0 for NULL. */
+size_t malloc_usable_size(void* ptr) {
+    if (!ptr) return 0;
+    return ((block_t*)ptr - 1)->size;
+}

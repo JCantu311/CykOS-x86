@@ -18,6 +18,8 @@ struct tm {
     int tm_wday;
     int tm_yday;
     int tm_isdst;
+    long tm_gmtoff;       /* seconds east of UTC (BSD/GNU); CykOS keeps UTC */
+    const char* tm_zone;  /* time zone abbreviation (BSD/GNU) */
 };
 
 struct timespec {

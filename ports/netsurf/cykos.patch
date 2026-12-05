@@ -1,3 +1,54 @@
+--- a/libdom/src/core/element.c
++++ b/libdom/src/core/element.c
+@@ -1676,6 +1676,15 @@
+ 		if (err != DOM_NO_ERR)
+ 			return err;
+ 
++		/* CykOS: keep the cached classes in step with the value */
++		if (namespace == NULL &&
++				dom_string_isequal(name, doc->class_string)) {
++			err = _dom_element_create_classes(element,
++					dom_string_data(value));
++			if (err != DOM_NO_ERR)
++				return err;
++		}
++
+ 		success = true;
+ 		err = _dom_dispatch_subtree_modified_event(doc,
+ 				(dom_event_target *) e, &success);
+@@ -1806,6 +1815,11 @@
+ 		_dom_element_attr_list_node_unlink(match);
+ 		_dom_element_attr_list_node_destroy(match);
+ 
++		/* CykOS: the element has no classes without the attribute */
++		if (namespace == NULL &&
++				dom_string_isequal(name, doc->class_string))
++			_dom_element_destroy_classes(element);
++
+ 		/* Dispatch a DOMAttrModified event */
+ 		success = true;
+ 		err = dom_attr_get_value(a, &old);
+--- a/libdom/src/core/node.c
++++ b/libdom/src/core/node.c
+@@ -2514,6 +2514,9 @@
+ 		dom_node_internal *node =
+ 			(dom_node_internal *) targets[targetnr - 1];
+ 
++		/* The target's own listeners run in the target phase */
++		if (targets[targetnr - 1] == et)
++			continue;
+ 		err = _dom_event_target_dispatch(targets[targetnr - 1],
+ 				&node->eti, evt, DOM_CAPTURING_PHASE, success);
+ 		if (err != DOM_NO_ERR) {
+@@ -2544,6 +2547,8 @@
+ 	for (targetnr = 0; targetnr < ntargets; ++targetnr) {
+ 		dom_node_internal *node =
+ 			(dom_node_internal *) targets[targetnr];
++		if (targets[targetnr] == et)
++			continue;
+ 		err = _dom_event_target_dispatch(targets[targetnr],
+ 				&node->eti, evt, DOM_BUBBLING_PHASE, success);
+ 		if (err != DOM_NO_ERR) {
 --- a/libnsfb/include/libnsfb.h
 +++ b/libnsfb/include/libnsfb.h
 @@ -42,6 +42,7 @@
@@ -35,6 +86,1124 @@
  
  DIR_SOURCES := $(SURFACE_HANDLER_yes)
  
+--- a/netsurf/content/handlers/css/select.c
++++ b/netsurf/content/handlers/css/select.c
+@@ -1749,6 +1749,35 @@
+ 	return CSS_OK;
+ }
+ 
++/* exported interface documented in css/select.h */
++void nscss_reset_node_data(dom_node *root)
++{
++	dom_node *child = NULL;
++	void *data = NULL;
++
++	if (dom_node_get_user_data(root,
++			corestring_dom___ns_key_libcss_node_data,
++			&data) == DOM_NO_ERR && data != NULL) {
++		void *old = NULL;
++		css_libcss_node_data_handler(&selection_handler,
++				CSS_NODE_DELETED, NULL, root, NULL, data);
++		dom_node_set_user_data(root,
++				corestring_dom___ns_key_libcss_node_data,
++				NULL, NULL, &old);
++	}
++
++	if (dom_node_get_first_child(root, &child) != DOM_NO_ERR)
++		return;
++	while (child != NULL) {
++		dom_node *next = NULL;
++		nscss_reset_node_data(child);
++		if (dom_node_get_next_sibling(child, &next) != DOM_NO_ERR)
++			next = NULL;
++		dom_node_unref(child);
++		child = next;
++	}
++}
++
+ css_error get_libcss_node_data(void *pw, void *node, void **libcss_node_data)
+ {
+ 	dom_node *n = node;
+--- a/netsurf/content/handlers/css/select.h
++++ b/netsurf/content/handlers/css/select.h
+@@ -59,4 +59,12 @@
+ 
+ css_error node_is_visited(void *pw, void *node, bool *match);
+ 
++/**
++ * CykOS: forget the selection data libcss keeps on the nodes of a DOM
++ * subtree, before styles are selected for it again (the DOM changed).
++ *
++ * \param root  The subtree's root (e.g. the document)
++ */
++void nscss_reset_node_data(dom_node *root);
++
+ #endif
+--- a/netsurf/content/handlers/html/box_construct.c
++++ b/netsurf/content/handlers/html/box_construct.c
+@@ -987,6 +987,27 @@
+  * \param  ctx  Tree construction context
+  * \return  true on success, false on memory exhaustion
+  */
++/**
++ * CykOS: give a text box the element holding its text, so that mouse
++ * events are aimed at that element (a link, a span...) rather than the
++ * enclosing block.
++ */
++static void box_text_node(struct box *box, dom_node *text)
++{
++	dom_node *parent = NULL;
++	dom_node_type type;
++
++	if (dom_node_get_parent_node(text, &parent) != DOM_NO_ERR ||
++	    parent == NULL)
++		return;
++	if (dom_node_get_node_type(parent, &type) != DOM_NO_ERR ||
++	    type != DOM_ELEMENT_NODE) {
++		dom_node_unref(parent);
++		return;
++	}
++	box->node = parent; /* the reference is released in box_free */
++}
++
+ static bool box_construct_text(struct box_construct_ctx *ctx)
+ {
+ 	struct box_construct_props props;
+@@ -1060,6 +1081,7 @@
+ 		}
+ 
+ 		box->type = BOX_TEXT;
++		box_text_node(box, ctx->n);
+ 
+ 		box->text = talloc_strdup(ctx->bctx, text);
+ 		free(text);
+@@ -1179,6 +1201,7 @@
+ 			}
+ 
+ 			box->type = BOX_TEXT;
++			box_text_node(box, ctx->n);
+ 
+ 			box->text = talloc_strdup(ctx->bctx, current);
+ 			if (box->text == NULL) {
+--- a/netsurf/content/handlers/html/box_special.c
++++ b/netsurf/content/handlers/html/box_special.c
+@@ -803,7 +803,7 @@
+ {
+ 	struct form_control *gadget;
+ 
+-	gadget = html_forms_get_control_for_node(content->forms, n);
++	gadget = html_control_for_node(content, n);
+ 	if (!gadget)
+ 		return false;
+ 
+@@ -1243,7 +1243,7 @@
+ 	nsurl *url;
+ 	nserror error;
+ 
+-	gadget = html_forms_get_control_for_node(content->forms, n);
++	gadget = html_control_for_node(content, n);
+ 	if (gadget == NULL) {
+ 		return false;
+ 	}
+@@ -1672,7 +1672,7 @@
+ 	dom_node *next, *next2;
+ 	dom_exception err;
+ 
+-	gadget = html_forms_get_control_for_node(content->forms, n);
++	gadget = html_control_for_node(content, n);
+ 	if (gadget == NULL)
+ 		return false;
+ 
+@@ -1829,7 +1829,7 @@
+ 			bool *convert_children)
+ {
+ 	/* Get the form_control for the DOM node */
+-	box->gadget = html_forms_get_control_for_node(content->forms, n);
++	box->gadget = html_control_for_node(content, n);
+ 	if (box->gadget == NULL)
+ 		return false;
+ 
+--- a/netsurf/content/handlers/html/box_textarea.c
++++ b/netsurf/content/handlers/html/box_textarea.c
+@@ -279,6 +279,11 @@
+ 			gadget->type == GADGET_TEXTBOX ||
+ 			gadget->type == GADGET_PASSWORD);
+ 
++	/* CykOS: when the box tree is rebuilt (the DOM changed), the form
++	 * control keeps its text widget, with what the user typed. */
++	if (gadget->data.text.ta != NULL)
++		return true;
++
+ 	if (gadget->type == GADGET_TEXTAREA) {
+ 		dom_html_text_area_element *textarea =
+ 				(dom_html_text_area_element *) node;
+--- a/netsurf/content/handlers/html/dom_event.c
++++ b/netsurf/content/handlers/html/dom_event.c
+@@ -743,6 +743,22 @@
+ 			default:
+ 				break;
+ 			}
++
++			/* CykOS: show the change. Form controls keep
++			 * their gadgets in step with the DOM themselves
++			 * (and change it as the user types). */
++			switch (tag_type) {
++			case DOM_HTML_ELEMENT_TYPE_TEXTAREA:
++			case DOM_HTML_ELEMENT_TYPE_INPUT:
++			case DOM_HTML_ELEMENT_TYPE_OPTION:
++				break;
++			default:
++				html_schedule_rebuild(htmlc);
++				break;
++			}
++		} else if (exc == DOM_NO_ERR) {
++			/* CykOS: text or a child list changed */
++			html_schedule_rebuild(htmlc);
+ 		}
+ 		dom_node_unref(node);
+ 	}
+--- a/netsurf/content/handlers/html/html.c
++++ b/netsurf/content/handlers/html/html.c
+@@ -61,6 +61,7 @@
+ #include "html/private.h"
+ #include "html/dom_event.h"
+ #include "html/css.h"
++#include "css/select.h"
+ #include "html/object.h"
+ #include "html/html_save.h"
+ #include "html/interaction.h"
+@@ -303,6 +304,321 @@
+ }
+ 
+ 
++/* ---- CykOS: rebuilding the box tree after the DOM changes ----------------
++ *
++ * NetSurf builds the box tree from the DOM once, so changes a script makes
++ * after the page was laid out were never shown. When the DOM changes after
++ * layout, the whole box tree is built again from the DOM (with styles
++ * selected again, so class and style changes show too), the objects of the
++ * old tree (images) are taken over by the new one, and the page is laid out
++ * again. Form controls keep their state: they belong to the DOM nodes.
++ */
++
++static void html_rebuild_done(html_content *c, bool success);
++
++/**
++ * Walk a box tree, calling fn on every box.
++ */
++static void
++html_rebuild_walk(struct box *box, void (*fn)(struct box *, void *), void *pw)
++{
++	for (; box != NULL; box = box->next) {
++		fn(box, pw);
++		if (box->list_marker != NULL)
++			fn(box->list_marker, pw);
++		html_rebuild_walk(box->children, fn, pw);
++	}
++}
++
++/** The box of an element (not a text box sharing its element's node). */
++static bool html_rebuild_element_box(struct box *box)
++{
++	return box->node != NULL && box->type != BOX_TEXT;
++}
++
++/**
++ * Forget an old box: DOM nodes and form controls that were not given a new
++ * box (removed or hidden) must not keep pointing at it.
++ */
++static void html_rebuild_detach_box(struct box *box, void *pw)
++{
++	(void)pw;
++	if (html_rebuild_element_box(box)) {
++		struct box *current = NULL;
++		if (dom_node_get_user_data(box->node,
++				corestring_dom___ns_key_box_node_data,
++				(void *)&current) == DOM_NO_ERR &&
++		    current == box) {
++			void *old = NULL;
++			dom_node_set_user_data(box->node,
++				corestring_dom___ns_key_box_node_data,
++				NULL, NULL, &old);
++		}
++	}
++	if (box->gadget != NULL && box->gadget->box == box)
++		box->gadget->box = NULL;
++}
++
++/** Undo a failed rebuild: the old boxes become current again. */
++static void html_rebuild_reattach_box(struct box *box, void *pw)
++{
++	(void)pw;
++	if (html_rebuild_element_box(box)) {
++		void *old = NULL;
++		dom_node_set_user_data(box->node,
++			corestring_dom___ns_key_box_node_data,
++			box, NULL, &old);
++	}
++	if (box->gadget != NULL)
++		box->gadget->box = box;
++}
++
++/** The new box of a text input that had focus, selection or a drag. */
++static struct box *html_rebuild_textarea_box(struct box *old)
++{
++	if (old == NULL || old->gadget == NULL)
++		return NULL;
++	/* a control the new tree did not take still has the old box */
++	return old->gadget->box != old ? old->gadget->box : NULL;
++}
++
++/**
++ * Point the interaction state (focus, selection, drag) at the new tree.
++ * Must run while the old tree still exists.
++ */
++static void html_rebuild_interaction(html_content *c)
++{
++	struct box *b;
++
++	switch (c->focus_type) {
++	case HTML_FOCUS_TEXTAREA:
++		b = html_rebuild_textarea_box(c->focus_owner.textarea);
++		if (b != NULL) {
++			c->focus_owner.textarea = b;
++			break;
++		}
++		/* fall through */
++	case HTML_FOCUS_CONTENT:
++		c->focus_type = HTML_FOCUS_SELF;
++		c->focus_owner.self = true;
++		break;
++	default:
++		break;
++	}
++
++	switch (c->selection_type) {
++	case HTML_SELECTION_TEXTAREA:
++		b = html_rebuild_textarea_box(c->selection_owner.textarea);
++		if (b != NULL) {
++			c->selection_owner.textarea = b;
++			break;
++		}
++		/* fall through */
++	case HTML_SELECTION_CONTENT:
++		c->selection_type = HTML_SELECTION_NONE;
++		c->selection_owner.none = true;
++		break;
++	default:
++		break;
++	}
++
++	if (c->drag_type != HTML_DRAG_NONE) {
++		c->drag_type = HTML_DRAG_NONE;
++		c->drag_owner.no_owner = true;
++	}
++}
++
++/** Collect the form controls outside any form (no form keeps them). */
++static void html_rebuild_collect_control(struct box *box, void *pw)
++{
++	html_content *c = pw;
++	struct form_control **list;
++
++	if (box->gadget == NULL || box->gadget->form != NULL ||
++	    box->gadget->box != box)
++		return;
++	list = realloc(c->rebuild_controls,
++		       (c->rebuild_ncontrols + 1) * sizeof(*list));
++	if (list == NULL)
++		return;
++	list[c->rebuild_ncontrols++] = box->gadget;
++	c->rebuild_controls = list;
++}
++
++/** Free the collected controls the new tree did not take over. */
++static void html_rebuild_free_controls(html_content *c)
++{
++	unsigned int i;
++
++	for (i = 0; i < c->rebuild_ncontrols; i++) {
++		struct form_control *ctl = c->rebuild_controls[i];
++		if (ctl != NULL) {
++			ctl->box = NULL;
++			form_free_control(ctl);
++		}
++	}
++	free(c->rebuild_controls);
++	c->rebuild_controls = NULL;
++	c->rebuild_ncontrols = 0;
++}
++
++/* exported interface documented in html/private.h */
++struct form_control *html_control_for_node(html_content *c, dom_node *node)
++{
++	unsigned int i;
++
++	for (i = 0; i < c->rebuild_ncontrols; i++) {
++		struct form_control *ctl = c->rebuild_controls[i];
++		if (ctl != NULL && ctl->node == node) {
++			c->rebuild_controls[i] = NULL;
++			return ctl;
++		}
++	}
++	return html_forms_get_control_for_node(c->forms, node);
++}
++
++/**
++ * Scheduled callback: start building a new box tree from the DOM.
++ */
++static void html_rebuild(void *p)
++{
++	html_content *c = p;
++	struct content_html_object **pp;
++	dom_node *html;
++	content_status status;
++	nserror err;
++
++	c->rebuild_pending = false;
++
++	if (c->rebuild_old_bctx != NULL) {
++		c->rebuild_again = true;
++		return;
++	}
++	status = content__get_status(&c->base);
++	if (c->layout == NULL || c->box_conversion_context != NULL ||
++	    c->aborted || c->base.locked ||
++	    c->frameset != NULL || c->iframe != NULL ||
++	    (status != CONTENT_STATUS_READY && status != CONTENT_STATUS_DONE))
++		return;
++
++	if (dom_document_get_document_element(c->document,
++					      (void *)&html) != DOM_NO_ERR ||
++	    html == NULL)
++		return;
++
++	NSLOG(netsurf, INFO, "DOM changed: rebuilding the box tree (%p)", c);
++
++	/* objects with a box may be taken over by the new tree */
++	c->rebuild_objects = NULL;
++	for (pp = &c->object_list; *pp != NULL;) {
++		struct content_html_object *o = *pp;
++		if (o->box != NULL) {
++			*pp = o->next;
++			o->next = c->rebuild_objects;
++			c->rebuild_objects = o;
++			c->num_objects--;
++		} else {
++			pp = &o->next;
++		}
++	}
++
++	c->rebuild_old_bctx = c->bctx;
++	c->rebuild_old_layout = c->layout;
++	c->bctx = NULL;
++	html_rebuild_walk(c->layout, html_rebuild_collect_control, c);
++
++	/* styles are selected again: drop libcss's data on the nodes */
++	nscss_reset_node_data((dom_node *)c->document);
++
++	err = dom_to_box(html, c, html_rebuild_done,
++			 &c->box_conversion_context);
++	dom_node_unref(html);
++	if (err != NSERROR_OK) {
++		c->box_conversion_context = NULL;
++		html_rebuild_done(c, false);
++	}
++}
++
++/**
++ * The new box tree is complete (or failed): switch to it and lay it out.
++ */
++static void html_rebuild_done(html_content *c, bool success)
++{
++	struct box *old_layout = c->rebuild_old_layout;
++	int *old_bctx = c->rebuild_old_bctx;
++	struct content_html_object *o, **pp;
++
++	c->box_conversion_context = NULL;
++
++	if (!success) {
++		NSLOG(netsurf, INFO, "box tree rebuild failed (%p)", c);
++		/* drop the new objects and boxes, keep the old ones */
++		for (pp = &c->object_list; *pp != NULL;) {
++			o = *pp;
++			if (o->box != NULL) {
++				*pp = o->next;
++				o->next = NULL;
++				c->num_objects--;
++				html_object_free_list(c, o);
++			} else {
++				pp = &o->next;
++			}
++		}
++		while ((o = c->rebuild_objects) != NULL) {
++			c->rebuild_objects = o->next;
++			o->next = c->object_list;
++			c->object_list = o;
++			c->num_objects++;
++		}
++		html_rebuild_walk(old_layout, html_rebuild_reattach_box, NULL);
++		free(c->rebuild_controls);
++		c->rebuild_controls = NULL;
++		c->rebuild_ncontrols = 0;
++		if (c->bctx != NULL)
++			talloc_free(c->bctx);
++		c->bctx = old_bctx;
++		c->layout = old_layout;
++		c->rebuild_old_bctx = NULL;
++		c->rebuild_old_layout = NULL;
++		c->rebuild_again = false;
++		return;
++	}
++
++	html_rebuild_interaction(c);
++	html_rebuild_walk(old_layout, html_rebuild_detach_box, NULL);
++	html_rebuild_free_controls(c);
++	html_object_free_list(c, c->rebuild_objects);
++	c->rebuild_objects = NULL;
++	c->rebuild_old_bctx = NULL;
++	c->rebuild_old_layout = NULL;
++	talloc_free(old_bctx);
++
++	content__reformat(&c->base, false, c->base.available_width,
++			  c->base.available_height);
++	html_proceed_to_done(c);
++
++	if (c->rebuild_again) {
++		c->rebuild_again = false;
++		html_schedule_rebuild(c);
++	}
++}
++
++/* exported interface documented in html/private.h */
++void html_schedule_rebuild(html_content *c)
++{
++	if (c->rebuild_old_bctx != NULL) {
++		c->rebuild_again = true;
++		return;
++	}
++	if (c->rebuild_pending || c->layout == NULL ||
++	    c->box_conversion_context != NULL || c->aborted)
++		return;
++	c->rebuild_pending = true;
++	/* batch the changes a script makes in one go */
++	guit->misc->schedule(20, html_rebuild, c);
++}
++
++
+ static void html_get_dimensions(html_content *htmlc)
+ {
+ 	css_fixed device_dpi = nscss_screen_dpi;
+@@ -1211,6 +1527,23 @@
+ 		if (cancel_dom_to_box(html->box_conversion_context) != NSERROR_OK) {
+ 			NSLOG(netsurf, CRITICAL, "WARNING, Unable to cancel conversion context, browser may crash");
+ 		}
++		html->box_conversion_context = NULL;
++	}
++
++	/* CykOS: a box tree rebuild scheduled or in progress */
++	if (html->rebuild_pending) {
++		guit->misc->schedule(-1, html_rebuild, html);
++		html->rebuild_pending = false;
++	}
++	if (html->rebuild_old_bctx != NULL) {
++		free(html->rebuild_controls);
++		html->rebuild_controls = NULL;
++		html->rebuild_ncontrols = 0;
++		html_object_free_list(html, html->rebuild_objects);
++		html->rebuild_objects = NULL;
++		talloc_free(html->rebuild_old_bctx);
++		html->rebuild_old_bctx = NULL;
++		html->rebuild_old_layout = NULL;
+ 	}
+ 
+ 	selection_destroy(html->sel);
+--- a/netsurf/content/handlers/html/html.h
++++ b/netsurf/content/handlers/html/html.h
+@@ -99,6 +99,7 @@
+ 	/** Bitmap of acceptable content types */
+ 	content_type permitted_types;
+ 	bool background;  /**< This object is a background image. */
++	struct nsurl *url;  /**< CykOS: URL fetched, to reuse the object when the box tree is rebuilt */
+ };
+ 
+ 
+--- a/netsurf/content/handlers/html/interaction.c
++++ b/netsurf/content/handlers/html/interaction.c
+@@ -917,7 +917,10 @@
+ 				mas->result.action = ACTION_SUBMIT;
+ 			}
+ 		} else {
+-			mas->result.status = messages_get("FormBadSubmit");
++			/* CykOS: a submit button outside any form does
++			 * nothing (scripts usually handle its clicks). */
++			mas->result.pointer = get_pointer_shape(mas->gadget.box,
++								false);
+ 		}
+ 		break;
+ 
+@@ -1398,7 +1401,16 @@
+ 
+ 	/* fire dom click event */
+ 	if (mouse & BROWSER_MOUSE_CLICK_1) {
+-		fire_generic_dom_event(corestring_dom_click, mas.node, true, true);
++		/* CykOS: a script that cancels the click (preventDefault()
++		 * or returning false) stops the link, form submission or
++		 * javascript: URL */
++		if (mas.node != NULL &&
++		    !fire_generic_dom_event(corestring_dom_click, mas.node, true, true) &&
++		    (mas.result.action == ACTION_GO ||
++		     mas.result.action == ACTION_SUBMIT ||
++		     mas.result.action == ACTION_JS)) {
++			mas.result.action = ACTION_NONE;
++		}
+ 	}
+ 
+ 	/* deferred actions that can cause this browser_window to be destroyed
+--- a/netsurf/content/handlers/html/object.c
++++ b/netsurf/content/handlers/html/object.c
+@@ -33,6 +33,7 @@
+ #include "utils/config.h"
+ #include "utils/log.h"
+ #include "utils/nsoption.h"
++#include "utils/nsurl.h"
+ #include "netsurf/content.h"
+ #include "netsurf/misc.h"
+ #include "content/hlcache.h"
+@@ -559,6 +560,10 @@
+ 	if (error != NSERROR_OK)
+ 		return false;
+ 
++	if (object->url != NULL)
++		nsurl_unref(object->url);
++	object->url = nsurl_ref(url);
++
+ 	for (page = c; page != NULL; page = page->page) {
+ 		page->base.active++;
+ 		NSLOG(netsurf, INFO, "%d fetches active", c->base.active);
+@@ -699,6 +704,8 @@
+ 		}
+ 
+ 		html->object_list = victim->next;
++		if (victim->url != NULL)
++			nsurl_unref(victim->url);
+ 		free(victim);
+ 	}
+ 	return NSERROR_OK;
+@@ -706,6 +713,75 @@
+ 
+ 
+ /* exported interface documented in html/object.h */
++void html_object_free_list(html_content *html, struct content_html_object *list)
++{
++	while (list != NULL) {
++		struct content_html_object *victim = list;
++
++		if (victim->content != NULL) {
++			/* a fetch still in progress counts as active */
++			if (victim->box != NULL &&
++			    content_get_status(victim->content) != CONTENT_STATUS_DONE) {
++				html->base.active--;
++			}
++			if (content_get_type(victim->content) == CONTENT_HTML) {
++				guit->misc->schedule(-1, html_object_refresh, victim);
++			}
++			hlcache_handle_release(victim->content);
++		}
++
++		list = victim->next;
++		if (victim->url != NULL)
++			nsurl_unref(victim->url);
++		free(victim);
++	}
++}
++
++
++/**
++ * CykOS: take over an object of the old box tree while the box tree is
++ * rebuilt, so that images are not fetched and decoded again.
++ *
++ * \return true if an object was found for the box
++ */
++static bool
++html_object_reuse(html_content *c,
++		  nsurl *url,
++		  struct box *box,
++		  content_type permitted_types,
++		  bool background)
++{
++	struct content_html_object **pp;
++
++	for (pp = &c->rebuild_objects; *pp != NULL; pp = &(*pp)->next) {
++		struct content_html_object *o = *pp;
++
++		if (o->box == NULL || o->url == NULL ||
++		    o->background != background ||
++		    o->permitted_types != permitted_types ||
++		    !nsurl_compare(o->url, url, NSURL_COMPLETE))
++			continue;
++
++		*pp = o->next;
++		o->next = c->object_list;
++		c->object_list = o;
++		c->num_objects++;
++		o->box = box;
++
++		if (o->content != NULL) {
++			content_status status = content_get_status(o->content);
++			if (status == CONTENT_STATUS_READY ||
++			    status == CONTENT_STATUS_DONE) {
++				html_object_done(box, o->content, background);
++			}
++		}
++		return true;
++	}
++	return false;
++}
++
++
++/* exported interface documented in html/object.h */
+ bool
+ html_fetch_object(html_content *c,
+ 		  nsurl *url,
+@@ -722,6 +798,10 @@
+ 	if (c->aborted)
+ 		return true;
+ 
++	if (box != NULL && c->rebuild_objects != NULL &&
++	    html_object_reuse(c, url, box, permitted_types, background))
++		return true;
++
+ 	child.charset = c->encoding;
+ 	child.quirks = c->base.quirks;
+ 
+@@ -757,6 +837,8 @@
+ 		return error != NSERROR_NOMEM;
+ 	}
+ 
++	object->url = nsurl_ref(url);
++
+ 	/* add to content object list */
+ 	object->next = c->object_list;
+ 	c->object_list = object;
+--- a/netsurf/content/handlers/html/object.h
++++ b/netsurf/content/handlers/html/object.h
+@@ -57,6 +57,12 @@
+ nserror html_object_free_objects(struct html_content *html);
+ 
+ /**
++ * CykOS: release a list of objects that were taken off the content's
++ * object list (when the box tree was rebuilt), stopping their fetches.
++ */
++void html_object_free_list(struct html_content *html, struct content_html_object *list);
++
++/**
+  * close content of content objects associated with a HTML content
+  *
+  * \param html The html content to close the objects from.
+--- a/netsurf/content/handlers/html/private.h
++++ b/netsurf/content/handlers/html/private.h
+@@ -210,6 +210,17 @@
+ 	 */
+ 	struct form_control *visible_select_menu;
+ 
++	/* CykOS: rebuilding the box tree after the DOM changes */
++	bool rebuild_pending;   /**< html_rebuild() is scheduled */
++	bool rebuild_again;     /**< the DOM changed during a rebuild */
++	int *rebuild_old_bctx;  /**< old tree's talloc context, while rebuilding */
++	struct box *rebuild_old_layout; /**< old tree, while rebuilding */
++	/** objects of the old tree, which the new one may take over */
++	struct content_html_object *rebuild_objects;
++	/** form controls outside any form, which the new tree takes over */
++	struct form_control **rebuild_controls;
++	unsigned int rebuild_ncontrols;
++
+ } html_content;
+ 
+ /**
+@@ -368,4 +379,18 @@
+ extern struct dom_string *html_dom_string_type;
+ extern struct dom_string *html_dom_string_src;
+ 
++/**
++ * CykOS: rebuild the box tree soon, because the DOM changed after the
++ * document was laid out (by a script).
++ *
++ * \param htmlc  The html content
++ */
++void html_schedule_rebuild(html_content *htmlc);
++
++/**
++ * CykOS: the form control for a DOM node: the one it had before the box
++ * tree was rebuilt, if any, else as html_forms_get_control_for_node().
++ */
++struct form_control *html_control_for_node(html_content *htmlc, dom_node *node);
++
+ #endif
+--- a/netsurf/content/handlers/javascript/duktape/dukky.c
++++ b/netsurf/content/handlers/javascript/duktape/dukky.c
+@@ -33,6 +33,8 @@
+ #include "utils/log.h"
+ #include "utils/corestrings.h"
+ #include "content/content.h"
++#include "content/llcache.h"
++#include "utils/nsurl.h"
+ 
+ #include "javascript/js.h"
+ #include "javascript/content.h"
+@@ -73,8 +75,252 @@
+ 	jsheap *heap; /**< The heap this thread belongs to */
+ 	duk_context *ctx; /**< The duktape thread context */
+ 	duk_uarridx_t thread_idx; /**< The thread number */
++	struct cykos_fetch *fetches; /**< CykOS: requests in progress */
++	duk_uarridx_t next_fetch; /**< CykOS: request counter */
+ };
+ 
++/* ---- CykOS: network requests for XMLHttpRequest and fetch() ---------------
++ *
++ * __cykosFetch(method, url, body, callback) starts a request through the
++ * low-level cache (so cookies and the cache apply) and returns its number;
++ * the callback gets (error) or (null, finalURL, headers, text, arrayBuffer)
++ * when it completes. __cykosFetchAbort(number) stops it. The page-facing
++ * XMLHttpRequest and fetch() are built on these in JavaScript (dom.js),
++ * which also applies the same-origin rule and CORS.
++ */
++
++#define CYKOS_FETCH_MAGIC MAGIC(CykosFetches)
++#define CYKOS_THREAD_MAGIC MAGIC(CykosThread)
++#define CYKOS_FETCH_MAX (32 * 1024 * 1024)
++
++struct cykos_fetch {
++	struct cykos_fetch *next;
++	struct jsthread *thread;
++	duk_uarridx_t id;
++	llcache_handle *handle;
++	char *post;
++	uint8_t *buf;
++	size_t len, cap;
++};
++
++static void dukky_enter_thread(jsthread *thread);
++static void dukky_leave_thread(jsthread *thread);
++
++static void cykos_fetch_unlink(struct cykos_fetch *f)
++{
++	struct cykos_fetch **pp;
++	for (pp = &f->thread->fetches; *pp != NULL; pp = &(*pp)->next) {
++		if (*pp == f) {
++			*pp = f->next;
++			break;
++		}
++	}
++	if (f->handle != NULL) {
++		/* releasing the only user stops the fetch; aborting would
++		 * call back into cykos_fetch_callback() */
++		llcache_handle_release(f->handle);
++		f->handle = NULL;
++	}
++}
++
++static void cykos_fetch_free(struct cykos_fetch *f)
++{
++	free(f->post);
++	free(f->buf);
++	free(f);
++}
++
++/* Completes a request: calls its JavaScript callback. */
++static void cykos_fetch_finish(struct cykos_fetch *f, const char *error)
++{
++	static const char *headers[] = {
++		"Content-Type", "Content-Length", "Content-Encoding",
++		"Content-Language", "Content-Disposition", "Cache-Control",
++		"ETag", "Expires", "Last-Modified", "Date", "Location", "Vary",
++		"Access-Control-Allow-Origin", "Access-Control-Allow-Credentials",
++		"Access-Control-Expose-Headers", "X-Content-Type-Options", NULL
++	};
++	jsthread *thread = f->thread;
++	duk_context *ctx = thread->ctx;
++	nsurl *url = f->handle != NULL ? nsurl_ref(llcache_handle_get_url(f->handle)) : NULL;
++	int nargs = 1;
++
++	/* off the thread's list first: the callback may abort requests */
++	for (struct cykos_fetch **pp = &thread->fetches; *pp != NULL; pp = &(*pp)->next) {
++		if (*pp == f) {
++			*pp = f->next;
++			break;
++		}
++	}
++	dukky_enter_thread(thread);
++	duk_get_global_string(ctx, CYKOS_FETCH_MAGIC);
++	duk_get_prop_index(ctx, -1, f->id);
++	duk_del_prop_index(ctx, -2, f->id);
++	duk_remove(ctx, -2);
++	if (!duk_is_function(ctx, -1) || thread->pending_destroy) {
++		duk_pop(ctx);
++	} else {
++		if (error != NULL) {
++			duk_push_string(ctx, error);
++		} else {
++			duk_push_null(ctx);
++			if (url != NULL)
++				duk_push_lstring(ctx, nsurl_access(url), nsurl_length(url));
++			else
++				duk_push_string(ctx, "");
++			duk_push_object(ctx);
++			for (int i = 0; headers[i] != NULL; i++) {
++				const char *v = llcache_handle_get_header(f->handle, headers[i]);
++				if (v != NULL) {
++					duk_push_string(ctx, v);
++					duk_put_prop_string(ctx, -2, headers[i]);
++				}
++			}
++			duk_push_lstring(ctx, (const char *)f->buf, f->len);
++			void *ab = duk_push_buffer(ctx, f->len, false);
++			if (f->len > 0)
++				memcpy(ab, f->buf, f->len);
++			nargs = 5;
++		}
++		(void) dukky_pcall(ctx, nargs, true);
++		duk_pop(ctx);
++	}
++	if (url != NULL)
++		nsurl_unref(url);
++	cykos_fetch_unlink(f);
++	cykos_fetch_free(f);
++	dukky_leave_thread(thread);
++}
++
++static nserror cykos_fetch_callback(llcache_handle *handle,
++		const llcache_event *event, void *pw)
++{
++	struct cykos_fetch *f = pw;
++
++	switch (event->type) {
++	case LLCACHE_EVENT_HAD_DATA:
++		if (f->len + event->data.data.len > CYKOS_FETCH_MAX) {
++			cykos_fetch_finish(f, "response too large");
++			break;
++		}
++		if (f->len + event->data.data.len > f->cap) {
++			size_t cap = f->cap ? f->cap : 16384;
++			while (cap < f->len + event->data.data.len)
++				cap *= 2;
++			uint8_t *b = realloc(f->buf, cap);
++			if (b == NULL) {
++				cykos_fetch_finish(f, "out of memory");
++				break;
++			}
++			f->buf = b;
++			f->cap = cap;
++		}
++		memcpy(f->buf + f->len, event->data.data.buf, event->data.data.len);
++		f->len += event->data.data.len;
++		break;
++	case LLCACHE_EVENT_DONE:
++		cykos_fetch_finish(f, NULL);
++		break;
++	case LLCACHE_EVENT_ERROR:
++		cykos_fetch_finish(f, event->data.error.msg != NULL ?
++				   event->data.error.msg : "network error");
++		break;
++	default:
++		break;
++	}
++	(void)handle;
++	return NSERROR_OK;
++}
++
++static jsthread *cykos_thread_of(duk_context *ctx)
++{
++	jsthread *thread;
++	duk_get_global_string(ctx, CYKOS_THREAD_MAGIC);
++	thread = duk_get_pointer(ctx, -1);
++	duk_pop(ctx);
++	return thread;
++}
++
++/* __cykosFetch(method, url, body, callback) */
++static duk_ret_t dukky_cykos_fetch(duk_context *ctx)
++{
++	jsthread *thread = cykos_thread_of(ctx);
++	const char *method = duk_safe_to_string(ctx, 0);
++	const char *url_s = duk_safe_to_string(ctx, 1);
++	struct cykos_fetch *f;
++	llcache_post_data post;
++	nsurl *url;
++	nserror err;
++
++	if (thread == NULL || !duk_is_function(ctx, 3))
++		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "bad request");
++	if (strcasecmp(method, "GET") != 0 && strcasecmp(method, "HEAD") != 0 &&
++	    strcasecmp(method, "POST") != 0)
++		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "method %s is not supported", method);
++	if (nsurl_create(url_s, &url) != NSERROR_OK)
++		return duk_error(ctx, DUK_ERR_TYPE_ERROR, "bad URL: %s", url_s);
++
++	f = calloc(1, sizeof(*f));
++	if (f == NULL) {
++		nsurl_unref(url);
++		return duk_error(ctx, DUK_ERR_ERROR, "out of memory");
++	}
++	f->thread = thread;
++	f->id = thread->next_fetch++;
++	if (strcasecmp(method, "POST") == 0) {
++		f->post = strdup((duk_is_null(ctx, 2) || duk_is_undefined(ctx, 2)) ? "" : duk_safe_to_string(ctx, 2));
++		post.type = LLCACHE_POST_URL_ENCODED;
++		post.data.urlenc = f->post;
++	}
++
++	/* remember the callback before any event can arrive */
++	duk_get_global_string(ctx, CYKOS_FETCH_MAGIC);
++	duk_dup(ctx, 3);
++	duk_put_prop_index(ctx, -2, f->id);
++	duk_pop(ctx);
++
++	f->next = thread->fetches;
++	thread->fetches = f;
++	err = llcache_handle_retrieve(url, LLCACHE_RETRIEVE_NO_ERROR_PAGES, NULL,
++				      f->post != NULL ? &post : NULL,
++				      cykos_fetch_callback, f, &f->handle);
++	nsurl_unref(url);
++	if (err != NSERROR_OK) {
++		duk_uarridx_t id = f->id;
++		f->handle = NULL;
++		cykos_fetch_unlink(f);
++		cykos_fetch_free(f);
++		duk_get_global_string(ctx, CYKOS_FETCH_MAGIC);
++		duk_del_prop_index(ctx, -1, id);
++		duk_pop(ctx);
++		return duk_error(ctx, DUK_ERR_ERROR, "request failed");
++	}
++	duk_push_uint(ctx, f->id);
++	return 1;
++}
++
++/* __cykosFetchAbort(number) */
++static duk_ret_t dukky_cykos_fetch_abort(duk_context *ctx)
++{
++	jsthread *thread = cykos_thread_of(ctx);
++	duk_uarridx_t id = duk_get_uint(ctx, 0);
++	struct cykos_fetch *f;
++
++	if (thread == NULL)
++		return 0;
++	for (f = thread->fetches; f != NULL; f = f->next) {
++		if (f->id == id) {
++			cykos_fetch_unlink(f);
++			cykos_fetch_free(f);
++			break;
++		}
++	}
++	duk_get_global_string(ctx, CYKOS_FETCH_MAGIC);
++	duk_del_prop_index(ctx, -1, id);
++	duk_pop(ctx);
++	return 0;
++}
++
+ static duk_ret_t dukky_populate_object(duk_context *ctx, void *udata)
+ {
+ 	/* ... obj args protoname nargs */
+@@ -609,13 +855,8 @@
+ 		ret,
+ 		NULL);
+ 	if (ret->ctx == NULL) { free(ret); return NSERROR_NOMEM; }
+-	/* Create the prototype stuffs */
+-	duk_push_global_object(ctx);
+-	duk_push_boolean(ctx, true);
+-	duk_put_prop_string(ctx, -2, "protos");
+-	duk_put_global_string(ctx, PROTO_MAGIC);
+-	/* Create prototypes here */
+-	dukky_create_prototypes(ctx);
++	/* CykOS: each thread is a realm of its own (QuickJS), so the
++	 * prototypes are made per thread, in js_newthread(). */
+ 	/* Now create the thread map */
+ 	duk_push_object(ctx);
+ 	duk_put_global_string(ctx, THREAD_MAP);
+@@ -672,6 +913,10 @@
+ 	duk_put_prop_index(heap->ctx, -2, ret->thread_idx);
+ 	heap->live_threads++;
+ 	duk_pop(heap->ctx); /* ... */
++	/* CykOS: the thread's own prototypes, in its realm */
++	duk_push_global_object(CTX);
++	duk_put_global_string(CTX, PROTO_MAGIC);
++	dukky_create_prototypes(CTX);
+ 	duk_push_int(CTX, 0);
+ 	duk_push_int(CTX, 1);
+ 	duk_push_int(CTX, 2);
+@@ -684,6 +929,16 @@
+ 	duk_put_prop_string(CTX, -2, PROTO_MAGIC);
+ 	duk_set_global_object(CTX);
+ 
++	/* CykOS: network requests for XMLHttpRequest and fetch() */
++	duk_push_pointer(CTX, ret);
++	duk_put_global_string(CTX, CYKOS_THREAD_MAGIC);
++	duk_push_object(CTX);
++	duk_put_global_string(CTX, CYKOS_FETCH_MAGIC);
++	duk_push_c_function(CTX, dukky_cykos_fetch, 4);
++	duk_put_global_string(CTX, "__cykosFetch");
++	duk_push_c_function(CTX, dukky_cykos_fetch_abort, 1);
++	duk_put_global_string(CTX, "__cykosFetchAbort");
++
+ 	/* Now we need to prepare our node mapping table */
+ 	duk_push_object(CTX);
+ 	duk_push_pointer(CTX, NULL);
+@@ -787,6 +1042,13 @@
+ 	assert(thread->in_use == 0);
+ 	assert(thread->pending_destroy == true);
+ 
++	/* CykOS: stop the thread's requests */
++	while (thread->fetches != NULL) {
++		struct cykos_fetch *f = thread->fetches;
++		cykos_fetch_unlink(f);
++		cykos_fetch_free(f);
++	}
++
+ 	/* Closing down the extant thread */
+ 	NSLOG(dukky, DEBUG, "Closing down extant thread %p in heap %p", thread, heap);
+ 	duk_get_global_string(CTX, MAGIC(closedownThread));
+--- a/netsurf/content/handlers/javascript/duktape/generics.js
++++ b/netsurf/content/handlers/javascript/duktape/generics.js
+@@ -12,15 +12,15 @@
+     makeListProxy: function(inner) {
+ 	return new Proxy(inner, {
+ 	    has: function(target, key) {
+-		if (typeof key == 'number') {
+-		    return (key >= 0) && (key < target.length);
++		if (/^(0|[1-9][0-9]*)$/.test(String(key))) { /* CykOS: proxy keys are strings */
++		    return Number(key) < target.length;
+ 		} else {
+ 		    return key in target;
+ 		}
+ 	    },
+ 	    get: function(target, key) {
+-		if (typeof key == 'number') {
+-		    return target.item(key);
++		if (/^(0|[1-9][0-9]*)$/.test(String(key))) { /* CykOS: proxy keys are strings */
++		    return target.item(Number(key));
+ 		} else {
+ 		    return target[key];
+ 		}
+@@ -31,15 +31,15 @@
+     makeNodeMapProxy: function(inner) {
+ 	return new Proxy(inner, {
+ 	    has: function(target, key) {
+-		if (typeof key == 'number') {
+-		    return (key >= 0) && (key < target.length);
++		if (/^(0|[1-9][0-9]*)$/.test(String(key))) { /* CykOS: proxy keys are strings */
++		    return Number(key) < target.length;
+ 		} else {
+ 		    return target.getNamedItem(key) || (key in target);
+ 		}
+ 	    },
+ 	    get: function(target, key) {
+-		if (typeof key == 'number') {
+-		    return target.item(key);
++		if (/^(0|[1-9][0-9]*)$/.test(String(key))) { /* CykOS: proxy keys are strings */
++		    return target.item(Number(key));
+ 		} else {
+ 		    var attr = target.getNamedItem(key);
+ 		    if (attr) {
 --- a/netsurf/frontends/framebuffer/fbtk/event.c
 +++ b/netsurf/frontends/framebuffer/fbtk/event.c
 @@ -283,13 +283,13 @@

@@ -1,9 +1,35 @@
 #![no_std]
 #![no_main]
 
-use core::panic::PanicInfo;
+extern crate alloc;
 
+use alloc::vec::Vec;
+use core::panic::PanicInfo;
+use script::Host;
+
+mod script;
 mod terminal;
+
+/// Rust allocations (the command language's) come from the kernel heap, as
+/// kernel-owned memory: they must survive the programs the shell runs.
+struct KernelAlloc;
+
+unsafe impl core::alloc::GlobalAlloc for KernelAlloc {
+    unsafe fn alloc(&self, layout: core::alloc::Layout) -> *mut u8 {
+        if layout.align() <= 8 { return kmalloc(layout.size().max(1)); }
+        let raw = kmalloc(layout.size() + layout.align());
+        if raw.is_null() { return raw; }
+        let p = ((raw as usize + layout.align()) & !(layout.align() - 1)) as *mut u8;
+        *p.sub(1) = (p as usize - raw as usize) as u8;
+        p
+    }
+    unsafe fn dealloc(&self, p: *mut u8, layout: core::alloc::Layout) {
+        if layout.align() <= 8 { free(p) } else { free(p.sub(*p.sub(1) as usize)) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: KernelAlloc = KernelAlloc;
 
 // Navigation & Special Key Codes
 const KEY_UP: u8       = 0x80;
@@ -72,8 +98,6 @@ extern "C" {
     fn list_user_commands();
 
     // Temporary in-memory standard input/output for synchronous pipelines.
-    fn syscall_pipe_begin(input: *const u8, input_len: u32, output: *mut u8, output_capacity: u32);
-    fn syscall_pipe_end() -> u32;
     fn syscall_pipe_write(data: *const u8, length: u32) -> u32;
     fn syscall_pipe_read(data: *mut u8, length: u32) -> i32;
     fn sched_list_tasks(out: *mut SchedTaskInfo, max_tasks: i32) -> i32;
@@ -85,6 +109,11 @@ extern "C" {
     fn net_resolve(name: *const u8, out_ip: *mut u32) -> i32;
     fn msecwait(ms: u32);
     fn calloc(count: usize, size: usize) -> *mut u8;
+    fn kmalloc(size: usize) -> *mut u8;
+    fn free(p: *mut u8);
+    fn syscall_pipe_get_state(state: *mut PipeState);
+    fn syscall_pipe_set_state(state: *const PipeState);
+    fn usercmd_last_status() -> i32;
 }
 
 // Large shell work buffers live on the kernel heap to keep the kernel's BSS
@@ -95,8 +124,6 @@ struct ShellBuffers {
     line: [u8; LINE_MAX],
     history: [[u8; LINE_MAX]; MAX_HISTORY],
     file: [u8; 32768],
-    script: [u8; 32768],
-    pipe: [[u8; 32768]; 2],
     less_lines: [u32; 1024],
 }
 static mut SHELL_BUFFERS: *mut ShellBuffers = core::ptr::null_mut();
@@ -114,8 +141,6 @@ unsafe fn shell_buffers() -> *mut ShellBuffers {
 macro_rules! SHELL_FILE_BUF { () => { (&mut (*shell_buffers()).file) } }
 macro_rules! LINE_BUF { () => { (&mut (*shell_buffers()).line) } }
 macro_rules! HISTORY { () => { (&mut (*shell_buffers()).history) } }
-macro_rules! SCRIPT_BUF { () => { (&mut (*shell_buffers()).script) } }
-macro_rules! PIPE_BUFFERS { () => { (&mut (*shell_buffers()).pipe) } }
 macro_rules! LESS_LINE_STARTS { () => { (&mut (*shell_buffers()).less_lines) } }
 
 /// Mirrors net_ping_result_t in src/kernel/net.h.
@@ -156,8 +181,15 @@ struct SchedTaskInfo {
 
 // Panic Handler for freestanding environment
 #[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    puts(b"\n[KERNEL PANIC] CykShell crashed.\n");
+fn panic(info: &PanicInfo) -> ! {
+    puts(b"\n[KERNEL PANIC] CykShell crashed");
+    if let Some(at) = info.location() {
+        puts(b" at ");
+        puts(at.file().as_bytes());
+        puts(b":");
+        print_u32(at.line());
+    }
+    puts(b".\n");
     loop {
         unsafe {
             core::arch::asm!("hlt");
@@ -418,6 +450,7 @@ fn cmd_rm(args: &[u8]) {
     fname_buf[len] = 0;
 
     let res = unsafe { vfs_delete_file(fname_buf.as_ptr()) };
+    if res != 0 { fail(); }
     if res == 0 {
         puts(b"Deleted file: ");
         puts(filename);
@@ -435,11 +468,12 @@ fn cmd_rm(args: &[u8]) {
     }
 }
 
-// Static file buffer in .bss for shell file operations (32 KB)
-static mut SCRIPT_ACTIVE: bool = false;
-static mut REDIRECT_PATH: [u8; 64] = [0; 64];
-static mut REDIRECT_ACTIVE: bool = false;
-static mut REDIRECT_APPEND: bool = false;
+// Exit status of the last built-in command ($?): 0 unless it called fail().
+static mut BUILTIN_STATUS: i32 = 0;
+
+fn fail() {
+    unsafe { BUILTIN_STATUS = 1; }
+}
 
 // Built-in Command: touch (Create or touch an empty file)
 fn cmd_touch(args: &[u8]) {
@@ -468,6 +502,7 @@ fn cmd_touch(args: &[u8]) {
                 puts(filename);
                 puts(b"\n");
             } else {
+                fail();
                 puts(b"touch: failed to create file.\n");
             }
         } else {
@@ -525,6 +560,7 @@ fn cmd_cp(args: &[u8]) {
     unsafe {
         let bytes_read = vfs_read_file_by_name(src_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
         if bytes_read < 0 {
+            fail();
             puts(b"cp: cannot open source file: ");
             puts(src);
             puts(b"\n");
@@ -541,6 +577,7 @@ fn cmd_cp(args: &[u8]) {
             print_u32(bytes_read as u32);
             puts(b" bytes)\n");
         } else {
+            fail();
             puts(b"cp: failed to write destination file: ");
             puts(dst);
             puts(b"\n");
@@ -549,65 +586,56 @@ fn cmd_cp(args: &[u8]) {
 }
 
 // Built-in Command: wc (Count lines, words, and bytes)
+// Built-in Command: wc [-l] [-w] [-c] [FILE...] (the pipeline's input without FILE)
 fn cmd_wc(args: &[u8]) {
-    let filename = trim_slice(args);
-    let bytes_read = unsafe {
-        if filename.is_empty() {
-            syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768)
-        } else {
-            let mut fname_buf = [0u8; 64];
-            let len = if filename.len() < 63 { filename.len() } else { 63 };
-            let mut i = 0;
-            while i < len {
-                fname_buf[i] = filename[i];
-                i += 1;
+    let words = split_words(args);
+    let (mut show_l, mut show_w, mut show_c) = (false, false, false);
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        if w == b"--" { i += 1; break; }
+        if w.len() < 2 || w[0] != b'-' { break; }
+        for &c in &w[1..] {
+            match c {
+                b'l' => show_l = true,
+                b'w' => show_w = true,
+                b'c' | b'm' => show_c = true,
+                _ => { filter_error(&[b"usage: wc [-l] [-w] [-c] [FILE...]"]); fail(); return; }
             }
-            fname_buf[len] = 0;
-            vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768)
         }
-    };
-    if bytes_read < 0 {
-        if filename.is_empty() {
-            puts(b"Usage: wc <filename> (or pipe input)\n");
-        } else {
-            puts(b"wc: cannot open file: ");
-            puts(filename);
-            puts(b"\n");
-        }
-        return;
+        i += 1;
     }
-
-    unsafe {
-        let total = bytes_read as usize;
-        let mut lines: u32 = 0;
-        let mut words: u32 = 0;
-        let mut in_word = false;
-
-        let mut idx = 0;
-        while idx < total {
-            let b = SHELL_FILE_BUF!()[idx];
-            if b == b'\n' {
-                lines += 1;
-            }
-            if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' {
-                in_word = false;
-            } else if !in_word {
-                in_word = true;
-                words += 1;
-            }
-            idx += 1;
+    if !(show_l || show_w || show_c) { show_l = true; show_w = true; show_c = true; }
+    let files: Vec<Vec<u8>> = if i < words.len() { words[i..].to_vec() } else { alloc::vec![b"-".to_vec()] };
+    let report = |c: [u32; 3], name: &[u8]| {
+        let mut first = true;
+        for (on, v) in [(show_l, c[0]), (show_w, c[1]), (show_c, c[2])] {
+            if on { if !first { puts(b" "); } print_u32(v); first = false; }
         }
-
-        puts(b"  ");
-        print_u32(lines);
-        puts(b"  ");
-        print_u32(words);
-        puts(b"  ");
-        print_u32(total as u32);
-        puts(b"  ");
-        puts(filename);
+        if !name.is_empty() { puts(b" "); puts(name); }
         puts(b"\n");
+    };
+    let mut total = [0u32; 3];
+    for f in &files {
+        let text = match filter_input(f) {
+            Some(t) => t,
+            None => {
+                filter_error(&[b"wc: cannot read ", if f == b"-" { b"input" } else { &f[..] }]);
+                fail();
+                continue;
+            }
+        };
+        let mut c = [0u32, 0, text.len() as u32];
+        let mut in_word = false;
+        for &b in &text {
+            if b == b'\n' { c[0] += 1; }
+            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) { in_word = false; }
+            else if !in_word { in_word = true; c[1] += 1; }
+        }
+        for k in 0..3 { total[k] = total[k].wrapping_add(c[k]); }
+        report(c, if f == b"-" { b"" } else { &f[..] });
     }
+    if files.len() > 1 { report(total, b"total"); }
 }
 
 // Built-in Command: hexdump (Canonical hex dump)
@@ -696,6 +724,7 @@ fn cmd_mkdir(args: &[u8]) {
     dname_buf[len] = 0;
 
     let res = unsafe { vfs_mkdir(dname_buf.as_ptr()) };
+    if res != 0 { fail(); }
     if res == 0 {
         puts(b"Created directory: ");
         puts(dirname);
@@ -729,6 +758,7 @@ fn cmd_rmdir(args: &[u8]) {
     dname_buf[len] = 0;
 
     let res = unsafe { vfs_rmdir(dname_buf.as_ptr()) };
+    if res != 0 { fail(); }
     if res == 0 {
         puts(b"Removed directory: ");
         puts(dirname);
@@ -800,6 +830,7 @@ fn cmd_cd(args: &[u8]) {
     };
 
     if res != 0 {
+        fail();
         puts(b"cd: directory not found: ");
         puts(path);
         puts(b"\n");
@@ -885,6 +916,7 @@ fn cmd_ls(args: &[u8]) {
     unsafe {
         LS_COL_OFFSET = 0;
         if vfs_list_directory(path, ls_entry_callback) < 0 {
+            fail();
             puts(b"ls: cannot read directory\n");
         } else if LS_COL_OFFSET > 0 {
             print_char(b'\n');
@@ -933,40 +965,13 @@ fn cmd_less(args: &[u8]) {
         }
     }
 
+    // (less COMMAND... is handled by the shell, which pipes the output in.)
     if !target.is_empty() && bytes_read < 0 {
-        let mut command_name_end = 0;
-        while command_name_end < target.len() &&
-            target[command_name_end] != b' ' && target[command_name_end] != b'\t' {
-            command_name_end += 1;
-        }
-        let command_name = &target[..command_name_end];
-        if bytes_eq(command_name, b"less") || bytes_eq(command_name, b"LESS") {
-            puts(b"less: cannot page another less command\n");
-            return;
-        }
-
-        unsafe {
-            syscall_pipe_begin(core::ptr::null(), 0, PIPE_BUFFERS!()[0].as_mut_ptr(), PIPE_BUFFER_CAPACITY as u32);
-            PIPE_CAPTURE_ACTIVE = true;
-        }
-        let command_found = dispatch_single_command(target);
-        let command_output_len = unsafe {
-            PIPE_CAPTURE_ACTIVE = false;
-            syscall_pipe_end() as usize
-        };
-        if !command_found {
-            puts(b"less: cannot open file or run command: ");
-            puts(target);
-            puts(b"\n");
-            return;
-        }
-        unsafe {
-            for i in 0..command_output_len {
-                SHELL_FILE_BUF!()[i] = PIPE_BUFFERS!()[0][i];
-            }
-        }
-        bytes_read = command_output_len as i32;
-        display_name = b"command output";
+        fail();
+        puts(b"less: cannot open file: ");
+        puts(target);
+        puts(b"\n");
+        return;
     }
 
     let total = bytes_read as usize;
@@ -1270,6 +1275,7 @@ fn cmd_cat(args: &[u8]) {
         unsafe {
             let bytes_read = vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
             if bytes_read < 0 {
+                fail();
                 puts(b"cat: ");
                 puts(file_arg);
                 puts(b": No such file or directory\n");
@@ -1464,7 +1470,7 @@ fn cmd_stat(args: &[u8]) {
         let mut mode = 0u32; let mut uid = 0u32; let mut gid = 0u32;
         if permissions_check(path_buf.as_ptr(), 0) != 0 ||
             permissions_get(path_buf.as_ptr(), &mut mode, &mut uid, &mut gid) != 0 {
-            puts(b"stat: path not found or inaccessible\n"); return;
+            fail(); puts(b"stat: path not found or inaccessible\n"); return;
         }
         let mut file = core::mem::MaybeUninit::<VfsFile>::uninit();
         if vfs_find_file(path_buf.as_ptr(), file.as_mut_ptr()) != 0 {
@@ -1508,7 +1514,7 @@ fn cmd_access(args: &[u8]) {
     path_buf[..path.len()].copy_from_slice(path);
     if unsafe { permissions_check(path_buf.as_ptr(), requested) } == 0 {
         puts(b"allowed\n");
-    } else { puts(b"denied\n"); }
+    } else { fail(); puts(b"denied\n"); }
 }
 
 fn cmd_runas(args: &[u8]) {
@@ -1534,7 +1540,7 @@ fn cmd_runas(args: &[u8]) {
         let mut args_buf = [0u8; LINE_MAX];
         command_buf[..command.len()].copy_from_slice(command);
         args_buf[..app_args.len()].copy_from_slice(app_args);
-        set_program_environment();
+        set_program_environment(&[]);
         let _ = exec_user_command(command_buf.as_ptr(), args_buf.as_ptr());
         permissions_set_identity(old_uid, old_gid);
         let _ = permissions_set_umask(old_umask);
@@ -1555,72 +1561,6 @@ fn read_secret(prompt: &[u8]) -> ([u8; 65], usize) {
         if key >= 0x20 && key < 0x7f && len < 64 { secret[len] = key; len += 1; }
     }
     (secret, len)
-}
-
-/// Builds the environment for programs the shell starts. The shell is their
-/// terminal, so it also advertises the terminal type (TERM) and character set
-/// (LANG) that terminal.rs implements.
-fn set_program_environment() {
-    const SLOTS: usize = 11;
-    const LEN: usize = 160;
-    static mut VARS: [[u8; LEN]; SLOTS] = [[0; LEN]; SLOTS];
-
-    fn put(slot: &mut [u8; LEN], parts: &[&[u8]]) {
-        let mut n = 0;
-        for part in parts {
-            for &b in part.iter() {
-                if b == 0 || n + 1 >= LEN { break; }
-                slot[n] = b;
-                n += 1;
-            }
-        }
-        slot[n] = 0;
-    }
-
-    let mut name = [0u8; 24];
-    if !username_for_uid(unsafe { permissions_uid() }, &mut name) {
-        name[..4].copy_from_slice(b"user");
-    }
-    let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
-    let user = &name[..name_len];
-
-    // Home directory: /HOME/<NAME>, or / if it does not exist.
-    let mut home = [0u8; 64];
-    home[..6].copy_from_slice(b"/HOME/");
-    for i in 0..name_len.min(56) {
-        let c = user[i];
-        home[6 + i] = if c >= b'a' && c <= b'z' { c - 32 } else { c };
-    }
-    let mut home_len = 6 + name_len.min(56);
-    unsafe {
-        let mut probe = core::mem::MaybeUninit::<VfsFile>::uninit();
-        if vfs_find_file(home.as_ptr(), probe.as_mut_ptr()) != 0 {
-            home[1] = 0;
-            home_len = 1;
-        }
-    }
-
-    let mut cwd = [0u8; 128];
-    let cwd_len = unsafe { vfs_getcwd(cwd.as_mut_ptr(), cwd.len() as u32) };
-    let cwd_len = if cwd_len > 0 { (cwd_len as usize).min(127) } else { cwd[0] = b'/'; 1 };
-
-    unsafe {
-        let vars = &mut *core::ptr::addr_of_mut!(VARS);
-        put(&mut vars[0], &[b"PATH=/USR/BIN:/BIN:/usr/bin"]);
-        put(&mut vars[1], &[b"HOME=", &home[..home_len]]);
-        put(&mut vars[2], &[b"USER=", user]);
-        put(&mut vars[3], &[b"LOGNAME=", user]);
-        put(&mut vars[4], &[b"SHELL=/BIN/SHELL.BIN"]);
-        put(&mut vars[5], &[b"TERM=xterm"]);
-        put(&mut vars[6], &[b"LANG=C.UTF-8"]);
-        put(&mut vars[7], &[b"TMPDIR=/TMP"]);
-        put(&mut vars[8], &[b"PWD=", &cwd[..cwd_len]]);
-        // Trusted root certificates for TLS (OpenSSL convention).
-        put(&mut vars[9], &[b"SSL_CERT_FILE=/ETC/SSL/CA-CERTIFICATES.CRT"]);
-        let mut ptrs = [core::ptr::null::<u8>(); SLOTS];
-        for i in 0..10 { ptrs[i] = vars[i].as_ptr(); }
-        let _ = usercmd_set_environment(ptrs.as_ptr(), 10);
-    }
 }
 
 fn username_for_uid(uid: u32, out: &mut [u8; 24]) -> bool {
@@ -1740,22 +1680,10 @@ fn cmd_su(args: &[u8]) {
     puts(b"Switched to ");puts(&target_name[..target_name.iter().position(|&b|b==0).unwrap_or(24)]);print_char(b'\n');
 }
 
-fn cmd_sudo(args: &[u8]) {
-    let command=trim_slice(args);
-    if command.is_empty(){puts(b"Usage: sudo <command> [arguments]\n");return;}
-    let uid=unsafe{permissions_uid()};
-    if uid!=0 {
-        let mut name=[0u8;24];let mut gid=0;let mut flags=0;
-        if !username_for_uid(uid,&mut name)||unsafe{accounts_lookup(name.as_ptr(),core::ptr::null_mut(),&mut gid,&mut flags)}!=0||flags&1==0 {
-            puts(b"sudo: account is not authorized\n");return;
-        }
-        let (mut password,len)=read_secret(b"Password: ");password[len]=0;
-        if unsafe{accounts_authenticate(name.as_ptr(),password.as_ptr())}!=0 {puts(b"sudo: authentication failed\n");return;}
-    }
-    let old_uid=unsafe{permissions_uid()};let old_gid=unsafe{permissions_gid()};
-    unsafe{permissions_set_identity(0,0);}
-    dispatch_single_command(command);
-    unsafe{permissions_set_identity(old_uid,old_gid);}
+// sudo and run are carried out by the shell (CykHost::run), which can run
+// any command of the language; these entries list them in help.
+fn cmd_sudo(_args: &[u8]) {
+    puts(b"Usage: sudo <command> [arguments]\n");
 }
 
 fn cmd_login(args: &[u8]) {
@@ -2338,50 +2266,226 @@ fn cmd_nslookup(args: &[u8]) {
     }
 }
 
-fn cmd_filter(args: &[u8], mode: u8) {
-    let trimmed = trim_slice(args);
-    let (pattern, filename) = if mode == b'g' {
-        let split = trimmed.iter().position(|&b| b == b' ' || b == b'\t').unwrap_or(trimmed.len());
-        if split == trimmed.len() { (trimmed, &b""[..]) } else { (&trimmed[..split], trim_slice(&trimmed[split..])) }
-    } else { (&b""[..], trimmed) };
-    if mode == b'g' && pattern.is_empty() {
-        puts(b"Usage: grep <text> [file]\n"); return;
-    }
-    let bytes = unsafe {
-        if filename.is_empty() { syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768) }
-        else {
-            let mut path = [0u8; 64]; let n = filename.len().min(63);
-            path[..n].copy_from_slice(&filename[..n]); path[n] = 0;
-            vfs_read_file_by_name(path.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768)
-        }
-    };
-    if bytes < 0 { puts(b"grep: cannot read input\n"); return; }
-    let mut start = 0usize; let mut i = 0usize; let mut shown = 0usize;
-    while i <= bytes as usize {
-        if i == bytes as usize || unsafe { SHELL_FILE_BUF!()[i] == b'\n' } {
-            let line = unsafe { &SHELL_FILE_BUF!()[start..i] };
-            let keep = if mode == b'g' { line.windows(pattern.len()).any(|w| bytes_eq(w, pattern)) }
-                       else if mode == b'h' { shown < 10 } else { true };
-            if keep { puts(line); print_char(b'\n'); shown += 1; }
-            start = i + 1;
+/// Splits the argument string a built-in gets back into words, undoing the
+/// quoting join_args applied.
+fn split_words(args: &[u8]) -> Vec<Vec<u8>> {
+    let mut words = Vec::new();
+    let mut cur: Vec<u8> = Vec::new();
+    let mut in_word = false;
+    let mut i = 0;
+    while i < args.len() {
+        let c = args[i];
+        match c {
+            b' ' | b'\t' | b'\n' => {
+                if in_word { words.push(core::mem::take(&mut cur)); in_word = false; }
+            }
+            b'\'' => {
+                in_word = true;
+                i += 1;
+                while i < args.len() && args[i] != b'\'' { cur.push(args[i]); i += 1; }
+            }
+            b'"' => {
+                in_word = true;
+                i += 1;
+                while i < args.len() && args[i] != b'"' {
+                    if args[i] == b'\\' && i + 1 < args.len() { i += 1; }
+                    cur.push(args[i]);
+                    i += 1;
+                }
+            }
+            b'\\' if i + 1 < args.len() => { in_word = true; i += 1; cur.push(args[i]); }
+            _ => { in_word = true; cur.push(c); }
         }
         i += 1;
     }
+    if in_word { words.push(cur); }
+    words
 }
 
-fn cmd_grep(args: &[u8]) { cmd_filter(args, b'g'); }
-fn cmd_head(args: &[u8]) { cmd_filter(args, b'h'); }
-fn cmd_tail(args: &[u8]) {
-    let filename = trim_slice(args);
-    let bytes = unsafe {
-        if filename.is_empty() { syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768) }
-        else { let mut path=[0u8;64]; let n=filename.len().min(63); path[..n].copy_from_slice(&filename[..n]); path[n]=0; vfs_read_file_by_name(path.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(),32768) }
-    };
-    if bytes < 0 { puts(b"Usage: tail [file]\n"); return; }
-    let mut lines=0usize; let mut i=bytes as usize;
-    while i>0 { i-=1; if unsafe { SHELL_FILE_BUF!()[i]==b'\n' } { lines+=1; if lines==10 { i+=1; break; } } }
-    unsafe { for j in i..bytes as usize { print_char(SHELL_FILE_BUF!()[j]); } }
+fn filter_error(msg: &[&[u8]]) {
+    let mut m = Vec::new();
+    for part in msg { m.extend_from_slice(part); }
+    m.push(b'\n');
+    script::Host::err(&mut CykHost, &m);
 }
+
+/// The contents of FILE, or with "-" the pipeline's input (all of it).
+fn filter_input(name: &[u8]) -> Option<Vec<u8>> {
+    if name != b"-" { return shell_read_file(name); }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = unsafe { syscall_pipe_read(chunk.as_mut_ptr(), chunk.len() as u32) };
+        if n < 0 { return if out.is_empty() { None } else { Some(out) }; }
+        if n == 0 { return Some(out); }
+        if out.try_reserve(n as usize).is_err() { return None; }
+        out.extend_from_slice(&chunk[..n as usize]);
+    }
+}
+
+/// The lines of TEXT, without their newlines (a final newline ends the
+/// last line rather than starting an empty one).
+fn text_lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let body = if text.last() == Some(&b'\n') { &text[..text.len() - 1] } else { text };
+    body.split(|&c| c == b'\n').filter(move |_| !text.is_empty())
+}
+
+/// The number in "-n N", "-nN" or "-N" (head and tail).
+fn line_count_arg(w: &[u8]) -> Option<usize> {
+    if w.is_empty() || !w.iter().all(|c| c.is_ascii_digit()) { return None; }
+    let mut n = 0usize;
+    for &c in w { n = n.saturating_mul(10).saturating_add((c - b'0') as usize); }
+    Some(n)
+}
+
+// Built-in Command: grep [-ivcnlqhHF] [-e PATTERN]... PATTERN [FILE...]
+// PATTERN is literal text (not a regular expression).
+fn cmd_grep(args: &[u8]) {
+    let words = split_words(args);
+    let (mut icase, mut invert, mut count, mut number, mut names_only, mut quiet) = (false, false, false, false, false, false);
+    let mut with_name: Option<bool> = None;
+    let mut patterns: Vec<Vec<u8>> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        if w == b"--" { i += 1; break; }
+        if w.len() < 2 || w[0] != b'-' { break; }
+        let mut k = 1;
+        while k < w.len() {
+            match w[k] {
+                b'i' | b'y' => icase = true,
+                b'v' => invert = true,
+                b'c' => count = true,
+                b'n' => number = true,
+                b'l' => names_only = true,
+                b'q' | b's' => quiet = true,
+                b'h' => with_name = Some(false),
+                b'H' => with_name = Some(true),
+                b'F' | b'G' | b'E' => {}
+                b'e' => {
+                    if k + 1 < w.len() { patterns.push(w[k + 1..].to_vec()); }
+                    else if i + 1 < words.len() { i += 1; patterns.push(words[i].clone()); }
+                    else { filter_error(&[b"grep: -e needs a pattern"]); unsafe { BUILTIN_STATUS = 2; } return; }
+                    k = w.len();
+                    continue;
+                }
+                _ => {
+                    filter_error(&[b"usage: grep [-ivcnlqhH] [-e PATTERN] PATTERN [FILE...]"]);
+                    unsafe { BUILTIN_STATUS = 2; }
+                    return;
+                }
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    if patterns.is_empty() {
+        if i >= words.len() {
+            filter_error(&[b"usage: grep [-ivcnlqhH] [-e PATTERN] PATTERN [FILE...]"]);
+            unsafe { BUILTIN_STATUS = 2; }
+            return;
+        }
+        patterns.push(words[i].clone());
+        i += 1;
+    }
+    if icase { for p in patterns.iter_mut() { p.make_ascii_lowercase(); } }
+    let files: Vec<Vec<u8>> = if i < words.len() { words[i..].to_vec() } else { alloc::vec![b"-".to_vec()] };
+    let show_name = with_name.unwrap_or(files.len() > 1);
+    let mut any = false;
+    let mut error = false;
+    let mut lower: Vec<u8> = Vec::new();
+    'files: for f in &files {
+        let text = match filter_input(f) {
+            Some(t) => t,
+            None => {
+                if !quiet { filter_error(&[b"grep: cannot read ", if f == b"-" { b"input" } else { &f[..] }]); }
+                error = true;
+                continue;
+            }
+        };
+        let label: &[u8] = if f == b"-" { b"(standard input)" } else { f };
+        let mut matched = 0u32;
+        for (n, line) in text_lines(&text).enumerate() {
+            let hay: &[u8] = if icase {
+                lower.clear();
+                lower.extend_from_slice(line);
+                lower.make_ascii_lowercase();
+                &lower
+            } else { line };
+            let hit = patterns.iter().any(|p| p.is_empty() || (p.len() <= hay.len() && hay.windows(p.len()).any(|w| w == &p[..])));
+            if hit == invert { continue; }
+            matched += 1;
+            any = true;
+            if quiet { break 'files; }
+            if names_only { break; }
+            if count { continue; }
+            if show_name { puts(label); puts(b":"); }
+            if number { print_u32(n as u32 + 1); puts(b":"); }
+            puts(line);
+            puts(b"\n");
+        }
+        if quiet { continue; }
+        if names_only {
+            if matched > 0 { puts(label); puts(b"\n"); }
+        } else if count {
+            if show_name { puts(label); puts(b":"); }
+            print_u32(matched);
+            puts(b"\n");
+        }
+    }
+    // Status: 0 a line was selected, 1 none was, 2 an error (unless -q found one).
+    unsafe { BUILTIN_STATUS = if any && (quiet || !error) { 0 } else if error { 2 } else { 1 }; }
+}
+
+/// head and tail: [-n N | -N] [FILE...]
+fn head_tail(args: &[u8], tail: bool) {
+    let name: &[u8] = if tail { b"tail" } else { b"head" };
+    let words = split_words(args);
+    let mut n = 10usize;
+    let mut i = 0;
+    while i < words.len() {
+        let w = &words[i];
+        if w == b"--" { i += 1; break; }
+        if w.len() < 2 || w[0] != b'-' { break; }
+        let value = if w == b"-n" {
+            i += 1;
+            words.get(i).and_then(|v| line_count_arg(v))
+        } else if w.starts_with(b"-n") {
+            line_count_arg(&w[2..])
+        } else {
+            line_count_arg(&w[1..])
+        };
+        match value {
+            Some(v) => n = v,
+            None => {
+                filter_error(&[b"usage: ", name, b" [-n LINES] [FILE...]"]);
+                fail();
+                return;
+            }
+        }
+        i += 1;
+    }
+    let files: Vec<Vec<u8>> = if i < words.len() { words[i..].to_vec() } else { alloc::vec![b"-".to_vec()] };
+    for (k, f) in files.iter().enumerate() {
+        let text = match filter_input(f) {
+            Some(t) => t,
+            None => {
+                filter_error(&[name, b": cannot read ", if f == b"-" { b"input" } else { &f[..] }]);
+                fail();
+                continue;
+            }
+        };
+        if files.len() > 1 {
+            if k > 0 { puts(b"\n"); }
+            puts(b"==> "); puts(f); puts(b" <==\n");
+        }
+        let skip = if tail { text_lines(&text).count().saturating_sub(n) } else { 0 };
+        for line in text_lines(&text).skip(skip).take(n) { puts(line); puts(b"\n"); }
+    }
+}
+
+fn cmd_head(args: &[u8]) { head_tail(args, false); }
+fn cmd_tail(args: &[u8]) { head_tail(args, true); }
 
 // Built-in Command: help
 fn cmd_help(_args: &[u8]) {
@@ -2405,16 +2509,17 @@ fn cmd_help(_args: &[u8]) {
     // Also list external user commands from USERCMDS.TXT
     unsafe { list_user_commands(); }
 
+    puts(b"\nShell language (as in POSIX sh; also in scripts and /bin/sh):\n");
+    puts(b"  if/then/elif/else/fi  while/until/do/done  for x in ...; do ...; done\n");
+    puts(b"  case x in a|b) ...;; esac   name() { ...; }   local  return  break\n");
+    puts(b"  $x ${x:-default} ${#x} ${x%.c}  $(command)  $((1 + 2))  $? $# $@ $1\n");
+    puts(b"  a | b   a && b   a || b   a; b   { ...; }   ( ... )   > >> < 2> 2>&1 <<EOF\n");
+    puts(b"  test/[ ]  printf  read  set  export  unset  shift  eval  .  getopts  trap\n");
     puts(b"\n");
 }
 
-fn cmd_run(args: &[u8]) {
-    let filename = trim_slice(args);
-    if filename.is_empty() {
-        puts(b"Usage: run <script.SHE>\n");
-        return;
-    }
-    run_script(filename);
+fn cmd_run(_args: &[u8]) {
+    puts(b"Usage: run <script> [arguments]\n");
 }
 
 fn cmd_wait(_args: &[u8]) {
@@ -2538,7 +2643,7 @@ pub static COMMANDS: &[Command] = &[
     },
     Command {
         name: b"wc",
-        description: b"Count lines, words, and bytes in a file",
+        description: b"Count lines, words and bytes (wc [-lwc] [file...])",
         handler: cmd_wc,
     },
     Command {
@@ -2700,11 +2805,11 @@ pub static COMMANDS: &[Command] = &[
     Command { name: b"ping", description: b"Send ICMP echo requests to a host, address or URL", handler: cmd_ping },
     Command { name: b"nslookup", description: b"Resolve a host name with DNS", handler: cmd_nslookup },
     Command { name: b"PING", description: b"", handler: cmd_ping },
-    Command { name: b"grep", description: b"Print lines containing text (grep text [file])", handler: cmd_grep },
+    Command { name: b"grep", description: b"Print lines containing text (grep [-ivcnlq] text [file...])", handler: cmd_grep },
     Command { name: b"GREP", description: b"", handler: cmd_grep },
-    Command { name: b"head", description: b"Print the first 10 lines (head [file])", handler: cmd_head },
+    Command { name: b"head", description: b"Print the first lines (head [-n N] [file...])", handler: cmd_head },
     Command { name: b"HEAD", description: b"", handler: cmd_head },
-    Command { name: b"tail", description: b"Print the last 10 lines (tail [file])", handler: cmd_tail },
+    Command { name: b"tail", description: b"Print the last lines (tail [-n N] [file...])", handler: cmd_tail },
     Command { name: b"TAIL", description: b"", handler: cmd_tail },
     Command {
         name: b"CAT",
@@ -2722,354 +2827,677 @@ fn is_she_file(name: &[u8]) -> bool {
         (name[len - 1] == b'E' || name[len - 1] == b'e')
 }
 
-fn run_script(filename: &[u8]) {
-    if !is_she_file(filename) {
-        puts(b"CykShell: scripts must use the .SHE extension\n");
-        return;
-    }
+// =========================================================================
+// The command language (script.rs) on CykShell
+// =========================================================================
+//
+// CykShell runs everything in this one task, so a pipeline runs its stages
+// one after another, each writing into a buffer the next one reads, and
+// $(...) collects output the same way. The kernel keeps the current
+// standard input, output and error routing (syscall_pipe_*); the shell
+// saves and restores it around each nested pipeline, capture and
+// redirection.
+
+/// Mirrors syscall_pipe_state_t in src/kernel/syscall.h.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PipeState {
+    input: *const u8,
+    input_len: u32,
+    input_pos: u32,
+    output: *mut u8,
+    output_capacity: u32,
+    output_len: u32,
+    active: i32,
+    err_mode: i32,
+    err: *mut u8,
+    err_capacity: u32,
+    err_len: u32,
+}
+
+const ERR_CONSOLE: i32 = 0;
+const ERR_DISCARD: i32 = 1;
+const ERR_OUTPUT: i32 = 2;
+const ERR_BUFFER: i32 = 3;
+/// Output collected from one pipeline stage, $(...) or redirection.
+const CAPTURE_CAPACITY: usize = 65536;
+/// An empty standard input (< /dev/null and the like).
+static EMPTY_INPUT: u8 = 0;
+
+static mut INTERRUPTED: bool = false;
+static mut SCRIPT_DEPTH: u32 = 0;
+/// A line typed for `read` when standard input is the keyboard.
+static mut KEY_LINE: Vec<u8> = Vec::new();
+static mut KEY_POS: usize = 0;
+static mut LIST_NAMES: *mut Vec<Vec<u8>> = core::ptr::null_mut();
+
+fn pipe_state() -> PipeState {
+    let mut s = core::mem::MaybeUninit::<PipeState>::uninit();
     unsafe {
-        if SCRIPT_ACTIVE {
-            puts(b"CykShell: nested scripts are not supported\n");
-            return;
-        }
-        SCRIPT_ACTIVE = true;
-    }
-
-    if filename.len() >= 128 {
-        puts(b"CykShell: script path is too long\n");
-        unsafe { SCRIPT_ACTIVE = false; }
-        return;
-    }
-    let mut permission_path = [0u8; 128];
-    permission_path[..filename.len()].copy_from_slice(filename);
-    if unsafe { permissions_check(permission_path.as_ptr(), 1) } != 0 {
-        puts(b"CykShell: script permission denied\n");
-        unsafe { SCRIPT_ACTIVE = false; }
-        return;
-    }
-
-    if filename.len() >= 64 {
-        puts(b"CykShell: script path is too long\n");
-        unsafe { SCRIPT_ACTIVE = false; }
-        return;
-    }
-    let mut filename_buf = [0u8; 64];
-    for i in 0..filename.len() {
-        filename_buf[i] = filename[i];
-    }
-    filename_buf[filename.len()] = 0;
-
-    let bytes_read = unsafe {
-        vfs_read_file_by_name(filename_buf.as_ptr(), SCRIPT_BUF!().as_mut_ptr(), 32767)
-    };
-    if bytes_read < 0 {
-        puts(b"CykShell: cannot open script: ");
-        puts(filename);
-        puts(b"\n");
-        unsafe { SCRIPT_ACTIVE = false; }
-        return;
-    }
-
-    let total = bytes_read as usize;
-    unsafe { SCRIPT_BUF!()[total] = 0; }
-    let mut line_start = 0;
-    let mut index = 0;
-    while index <= total {
-        let at_end = index == total;
-        let at_newline = !at_end && unsafe { SCRIPT_BUF!()[index] == b'\n' };
-        if at_end || at_newline {
-            let line = unsafe { trim_slice(&SCRIPT_BUF!()[line_start..index]) };
-            if !line.is_empty() && line[0] != b'#' {
-                if line.len() > 127 {
-                    puts(b"CykShell: script line exceeds 127 bytes\n");
-                } else {
-                    dispatch_command(line);
-                }
-            }
-            line_start = index + 1;
-        }
-        index += 1;
-    }
-    unsafe { SCRIPT_ACTIVE = false; }
-}
-
-// AUTOEXEC.SHE is an optional, plain-text CykShell startup command list.
-// Probe first so an absent file does not produce a startup error message.
-fn run_startup_script() {
-    const AUTOEXEC_PATH: &[u8] = b"/ETC/AUTOEXEC.SHE";
-    let mut path = [0u8; 64];
-    let mut probe = [0u8; 1];
-    for i in 0..AUTOEXEC_PATH.len() { path[i] = AUTOEXEC_PATH[i]; }
-    path[AUTOEXEC_PATH.len()] = 0;
-
-    if unsafe { vfs_read_file_by_name(path.as_ptr(), probe.as_mut_ptr(), probe.len() as u32) } >= 0 {
-        run_script(AUTOEXEC_PATH);
+        syscall_pipe_get_state(s.as_mut_ptr());
+        s.assume_init()
     }
 }
 
-// Command Dispatcher
-fn dispatch_single_command(raw_line: &[u8]) -> bool {
-    let trimmed = trim_slice(raw_line);
-    if trimmed.is_empty() {
-        return true;
-    }
-
-    // Split at first space into (command, args)
-    let mut split_idx = 0;
-    while split_idx < trimmed.len() && trimmed[split_idx] != b' ' && trimmed[split_idx] != b'\t' {
-        split_idx += 1;
-    }
-
-    let mut cmd_name = &trimmed[..split_idx];
-    let args = if split_idx < trimmed.len() {
-        trim_slice(&trimmed[split_idx..])
-    } else {
-        b""
-    };
-
-    // Strip leading "./" or ".\\" path prefix if user typed e.g. "./edit.bin"
-    if cmd_name.len() >= 2 && cmd_name[0] == b'.' && (cmd_name[1] == b'/' || cmd_name[1] == b'\\') {
-        cmd_name = &cmd_name[2..];
-    }
-
-    if is_she_file(cmd_name) {
-        run_script(cmd_name);
-        return true;
-    }
-
-    // 1. Check built-in commands first
-    for cmd in COMMANDS {
-        if bytes_eq(cmd.name, cmd_name) {
-            (cmd.handler)(args);
-            return true;
-        }
-    }
-
-    // 2. Check external user commands from USERCMDS.TXT
-    //    We need null-terminated strings for the C function.
+fn set_pipe_state(s: &PipeState) {
     unsafe {
-        // Build null-terminated command name on the stack
-        let mut cmd_buf = [0u8; 128];
-        let cmd_len = if cmd_name.len() < 127 { cmd_name.len() } else { 127 };
-        let mut i = 0;
-        while i < cmd_len {
-            cmd_buf[i] = cmd_name[i];
-            i += 1;
-        }
-        cmd_buf[cmd_len] = 0;
-
-        // Build null-terminated args string on the stack
-        let mut args_buf = [0u8; LINE_MAX];
-        if args.len() >= LINE_MAX {
-            puts(b"CykShell: argument list is too long\n");
-            return false;
-        }
-        let args_len = args.len();
-        i = 0;
-        while i < args_len {
-            args_buf[i] = args[i];
-            i += 1;
-        }
-        args_buf[args_len] = 0;
-
-        set_program_environment();
-        if exec_user_command(cmd_buf.as_ptr(), args_buf.as_ptr()) != 0 {
-            return true;
-        }
+        syscall_pipe_set_state(s);
+        PIPE_CAPTURE_ACTIVE = s.active != 0 && !s.output.is_null();
     }
-
-    puts(b"CykShell: command not found: ");
-    puts(cmd_name);
-    puts(b"\nType 'help' to view available commands.\n");
-    false
 }
 
-const MAX_PIPE_STAGES: usize = 8;
-const PIPE_BUFFER_CAPACITY: usize = 32768;
+fn cpath(p: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(p.len() + 1);
+    v.extend_from_slice(p);
+    v.push(0);
+    v
+}
 
-fn dispatch_pipeline(raw_line: &[u8]) -> bool {
-    let trimmed = trim_slice(raw_line);
-    if trimmed.is_empty() {
-        return true;
-    }
+fn is_dev_null(p: &[u8]) -> bool {
+    p.len() == 9 && p.iter().zip(b"/DEV/NULL".iter()).all(|(&a, &b)| a.to_ascii_uppercase() == b)
+}
 
-    let mut stages = [(0usize, 0usize); MAX_PIPE_STAGES];
-    let mut stage_count = 0;
-    let mut stage_start = 0;
-    let mut quote = 0u8;
-    let mut index = 0;
-    while index <= trimmed.len() {
-        if index == trimmed.len() {
-            if quote != 0 {
-                puts(b"CykShell: unterminated quote in pipeline\n");
-                return false;
-            }
-            if stage_count == MAX_PIPE_STAGES {
-                puts(b"CykShell: pipeline supports at most 8 commands\n");
-                return false;
-            }
-            stages[stage_count] = (stage_start, index);
-            stage_count += 1;
-            break;
-        }
-
-        let byte = trimmed[index];
-        if quote != b'\'' && byte == b'\\' && index + 1 < trimmed.len() {
-            index += 2;   /* escaped character */
-            continue;
-        }
-        if quote != 0 {
-            if byte == quote {
-                quote = 0;
-            }
-        } else if byte == b'\'' || byte == b'"' {
-            quote = byte;
-        } else if byte == b'|' {
-            if stage_count == MAX_PIPE_STAGES - 1 {
-                puts(b"CykShell: pipeline supports at most 8 commands\n");
-                return false;
-            }
-            stages[stage_count] = (stage_start, index);
-            stage_count += 1;
-            stage_start = index + 1;
-        }
-        index += 1;
-    }
-
-    if stage_count == 1 && unsafe { !REDIRECT_ACTIVE } {
-        return dispatch_single_command(trimmed);
-    }
-
-    for &(start, end) in &stages[..stage_count] {
-        if trim_slice(&trimmed[start..end]).is_empty() {
-            puts(b"CykShell: empty command in pipeline\n");
-            return false;
-        }
-    }
-
-    let mut input_ptr = core::ptr::null();
-    let mut input_len = 0u32;
-    let mut final_output_len = 0u32;
-    let mut command_ok = true;
-    for stage_index in 0..stage_count {
-        let (start, end) = stages[stage_index];
-        let stage = trim_slice(&trimmed[start..end]);
-        let output_ptr = if stage_index + 1 < stage_count {
-            unsafe { PIPE_BUFFERS!()[stage_index % 2].as_mut_ptr() }
-        } else if unsafe { REDIRECT_ACTIVE } {
-            unsafe { PIPE_BUFFERS!()[stage_count % 2].as_mut_ptr() }
+/// Joins words into the argument string that built-ins and the program
+/// loader split again, quoting words that need it.
+fn join_args(words: &[Vec<u8>]) -> Vec<u8> {
+    let mut s = Vec::new();
+    for (i, w) in words.iter().enumerate() {
+        if i > 0 { s.push(b' '); }
+        let plain = !w.is_empty() && w.iter().all(|&c| !matches!(c, b' ' | b'\t' | b'\n' | b'\'' | b'"' | b'\\'));
+        if plain {
+            s.extend_from_slice(w);
         } else {
-            core::ptr::null_mut()
-        };
-
-        unsafe {
-            syscall_pipe_begin(
-                input_ptr,
-                input_len,
-                output_ptr,
-                if output_ptr.is_null() { 0 } else { PIPE_BUFFER_CAPACITY as u32 },
-            );
-            PIPE_CAPTURE_ACTIVE = !output_ptr.is_null();
-        }
-        if !dispatch_single_command(stage) { command_ok = false; }
-        let output_len = unsafe {
-            PIPE_CAPTURE_ACTIVE = false;
-            syscall_pipe_end()
-        };
-        if stage_index + 1 == stage_count { final_output_len = output_len; }
-
-        if stage_index + 1 < stage_count {
-            input_ptr = unsafe { PIPE_BUFFERS!()[stage_index % 2].as_ptr() };
-            input_len = output_len;
+            s.push(b'\'');
+            for &c in w.iter() {
+                if c == b'\'' { s.extend_from_slice(b"'\\''"); } else { s.push(c); }
+            }
+            s.push(b'\'');
         }
     }
+    s
+}
+
+fn shell_read_file(path: &[u8]) -> Option<Vec<u8>> {
+    let c = cpath(path);
+    let mut f = core::mem::MaybeUninit::<VfsFile>::uninit();
     unsafe {
-        if REDIRECT_ACTIVE {
-            let out = PIPE_BUFFERS!()[stage_count % 2].as_ptr();
-            let mut out_len = final_output_len as usize;
-            if REDIRECT_APPEND {
-                let old_len = vfs_read_file_by_name(REDIRECT_PATH.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
-                if old_len > 0 {
-                    let copy = (old_len as usize).min(32768usize.saturating_sub(out_len));
-                    let mut j = out_len;
-                    while j > 0 { j -= 1; PIPE_BUFFERS!()[stage_count % 2][j + copy] = *out.add(j); }
-                    PIPE_BUFFERS!()[stage_count % 2][..copy].copy_from_slice(&SHELL_FILE_BUF!()[..copy]);
-                    out_len += copy;
+        if vfs_find_file(c.as_ptr(), f.as_mut_ptr()) != 0 { return None; }
+        let size = f.assume_init().size as usize;
+        // The kernel heap is small: a file too big for it is an error, not a
+        // failed allocation (which would stop the shell).
+        let mut buf: Vec<u8> = Vec::new();
+        if buf.try_reserve_exact(size + 1).is_err() { return None; }
+        buf.resize(size + 1, 0);
+        let n = vfs_read_file_by_name(c.as_ptr(), buf.as_mut_ptr(), (size + 1) as u32);
+        if n < 0 { return None; }
+        buf.truncate(n as usize);
+        Some(buf)
+    }
+}
+
+fn shell_write_file(path: &[u8], data: &[u8], append: bool) -> bool {
+    if is_dev_null(path) { return true; }
+    let c = cpath(path);
+    let mut all;
+    let data = if append {
+        all = shell_read_file(path).unwrap_or_default();
+        all.extend_from_slice(data);
+        &all[..]
+    } else { data };
+    unsafe { vfs_write_file(c.as_ptr(), data.as_ptr(), data.len() as u32) == 0 }
+}
+
+extern "C" fn list_names_callback(name: *const u8, _size: u32, _is_dir: u8) {
+    unsafe {
+        if name.is_null() || LIST_NAMES.is_null() { return; }
+        let mut n = 0;
+        while *name.add(n) != 0 && n < 255 { n += 1; }
+        (*LIST_NAMES).push(core::slice::from_raw_parts(name, n).to_vec());
+    }
+}
+
+/// The variables programs get by default (overridden by exported shell
+/// variables). The shell is their terminal, so it also advertises the
+/// terminal type (TERM) and character set (LANG) that terminal.rs implements.
+fn default_env() -> Vec<Vec<u8>> {
+    let mut name = [0u8; 24];
+    if !username_for_uid(unsafe { permissions_uid() }, &mut name) {
+        name[..4].copy_from_slice(b"user");
+    }
+    let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+    let user = &name[..name_len];
+    // Home directory: /HOME/<NAME>, or / if it does not exist.
+    let mut home = b"/HOME/".to_vec();
+    for &c in user { home.push(c.to_ascii_uppercase()); }
+    if !home_exists(&home) { home = b"/".to_vec(); }
+    let mut cwd = [0u8; 256];
+    let cwd_len = unsafe { vfs_getcwd(cwd.as_mut_ptr(), cwd.len() as u32) };
+    let cwd: &[u8] = if cwd_len > 0 { &cwd[..cwd_len as usize] } else { b"/" };
+    let cat = |a: &[u8], b: &[u8]| { let mut v = a.to_vec(); v.extend_from_slice(b); v };
+    alloc::vec![
+        b"PATH=/USR/BIN:/BIN:/usr/bin".to_vec(),
+        cat(b"HOME=", &home),
+        cat(b"USER=", user),
+        cat(b"LOGNAME=", user),
+        b"SHELL=/BIN/SHELL.BIN".to_vec(),
+        b"TERM=xterm".to_vec(),
+        b"LANG=C.UTF-8".to_vec(),
+        b"TMPDIR=/TMP".to_vec(),
+        cat(b"PWD=", cwd),
+        // Trusted root certificates for TLS (OpenSSL convention).
+        b"SSL_CERT_FILE=/ETC/SSL/CA-CERTIFICATES.CRT".to_vec(),
+    ]
+}
+
+fn home_exists(home: &[u8]) -> bool {
+    let c = cpath(home);
+    let mut probe = core::mem::MaybeUninit::<VfsFile>::uninit();
+    unsafe { vfs_find_file(c.as_ptr(), probe.as_mut_ptr()) == 0 }
+}
+
+/// Builds the environment for the next program: the defaults, then `vars`
+/// (NAME=value strings) replacing or adding to them.
+fn set_program_environment(vars: &[Vec<u8>]) {
+    let mut env = default_env();
+    for v in vars {
+        let eq = v.iter().position(|&c| c == b'=').unwrap_or(v.len());
+        match env.iter().position(|e| e.len() > eq && e[..eq] == v[..eq] && e[eq] == b'=') {
+            Some(i) => env[i] = v.clone(),
+            None => env.push(v.clone()),
+        }
+    }
+    // The loader keeps at most 32 variables in 2 KiB.
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    let mut bytes = 0;
+    for e in env {
+        if strings.len() == 32 || bytes + e.len() + 1 > 2048 { break; }
+        bytes += e.len() + 1;
+        strings.push(cpath(&e));
+    }
+    let ptrs: Vec<*const u8> = strings.iter().map(|s| s.as_ptr()).collect();
+    unsafe { let _ = usercmd_set_environment(ptrs.as_ptr(), ptrs.len() as i32); }
+}
+
+/// Asks for the password of a sudo-capable account (root needs none).
+fn sudo_authorized() -> bool {
+    let uid = unsafe { permissions_uid() };
+    if uid == 0 { return true; }
+    let mut name = [0u8; 24];
+    let mut gid = 0;
+    let mut flags = 0;
+    if !username_for_uid(uid, &mut name) ||
+        unsafe { accounts_lookup(name.as_ptr(), core::ptr::null_mut(), &mut gid, &mut flags) } != 0 || flags & 1 == 0 {
+        puts(b"sudo: account is not authorized\n");
+        return false;
+    }
+    let (mut password, len) = read_secret(b"Password: ");
+    password[len] = 0;
+    if unsafe { accounts_authenticate(name.as_ptr(), password.as_ptr()) } != 0 {
+        puts(b"sudo: authentication failed\n");
+        return false;
+    }
+    true
+}
+
+struct CykHost;
+
+impl CykHost {
+    /// Runs a script file with its own positional parameters; `exit` in
+    /// it ends the script.
+    fn run_script(&mut self, sh: &mut script::Shell, file: &[u8], args: &[Vec<u8>]) -> i32 {
+        if unsafe { SCRIPT_DEPTH } >= 8 {
+            puts(b"CykShell: scripts nested too deeply\n");
+            return 2;
+        }
+        let c = cpath(file);
+        if file.len() >= 255 || unsafe { permissions_check(c.as_ptr(), 1) } != 0 {
+            puts(b"CykShell: script permission denied: ");
+            puts(file);
+            puts(b"\n");
+            return 126;
+        }
+        let text = match shell_read_file(file) {
+            Some(t) => t,
+            None => {
+                puts(b"CykShell: cannot open script: ");
+                puts(file);
+                puts(b"\n");
+                return 127;
+            }
+        };
+        let mut new_args = alloc::vec![file.to_vec()];
+        new_args.extend(args.iter().cloned());
+        let saved = core::mem::replace(&mut sh.args, new_args);
+        let interactive = core::mem::replace(&mut sh.interactive, false);
+        unsafe { SCRIPT_DEPTH += 1; }
+        let r = sh.exec_text(self, &text);
+        unsafe { SCRIPT_DEPTH -= 1; }
+        sh.interactive = interactive;
+        sh.args = saved;
+        match r {
+            Ok(s) => s,
+            Err(script::Flow::Exit(s)) | Err(script::Flow::Error(s)) | Err(script::Flow::Return(s)) => s,
+            Err(_) => 0,
+        }
+    }
+}
+
+impl script::Host for CykHost {
+    fn out(&mut self, b: &[u8]) {
+        unsafe {
+            if PIPE_CAPTURE_ACTIVE {
+                syscall_pipe_write(b.as_ptr(), b.len() as u32);
+            } else {
+                for &c in b { kernel_print_char(c); }
+            }
+        }
+    }
+
+    fn err(&mut self, b: &[u8]) {
+        let mut s = pipe_state();
+        if s.active != 0 {
+            match s.err_mode {
+                ERR_DISCARD => return,
+                ERR_OUTPUT if !s.output.is_null() => {
+                    unsafe { syscall_pipe_write(b.as_ptr(), b.len() as u32); }
+                    return;
+                }
+                ERR_BUFFER => {
+                    let n = b.len().min((s.err_capacity - s.err_len) as usize);
+                    if !s.err.is_null() {
+                        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), s.err.add(s.err_len as usize), n); }
+                    }
+                    s.err_len += n as u32;
+                    unsafe { syscall_pipe_set_state(&s); }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        for &c in b { unsafe { kernel_print_char(c); } }
+    }
+
+    fn read_byte(&mut self) -> Option<u8> {
+        let s = pipe_state();
+        if s.active != 0 && !s.input.is_null() {
+            let mut c = 0u8;
+            return if unsafe { syscall_pipe_read(&mut c, 1) } == 1 { Some(c) } else { None };
+        }
+        unsafe {
+            let line = &mut *core::ptr::addr_of_mut!(KEY_LINE);
+            if KEY_POS < line.len() {
+                KEY_POS += 1;
+                return Some(line[KEY_POS - 1]);
+            }
+            line.clear();
+            KEY_POS = 0;
+            loop {
+                let c = get_char();
+                match c {
+                    b'\n' | b'\r' => { kernel_print_char(b'\n'); line.push(b'\n'); break; }
+                    0x08 | 0x7f => if line.pop().is_some() { kernel_print_char(0x08); kernel_print_char(b' '); kernel_print_char(0x08); },
+                    0x04 => if line.is_empty() { return None; } else { break; },
+                    0x03 => { puts(b"^C\n"); INTERRUPTED = true; return None; }
+                    32..=126 | b'\t' => { kernel_print_char(c); line.push(c); }
+                    _ => {}
                 }
             }
-            let target = &REDIRECT_PATH[..REDIRECT_PATH.iter().position(|&b| b == 0).unwrap_or(0)];
-            let discard = target.len() == 9 && target.iter().zip(b"/DEV/NULL".iter())
-                .all(|(&a, &b)| a.to_ascii_uppercase() == b);
-            if !discard && vfs_write_file(REDIRECT_PATH.as_ptr(), out, out_len as u32) != 0 { puts(b"shell: redirection write failed\n"); }
-            REDIRECT_ACTIVE = false;
-            REDIRECT_APPEND = false;
+            KEY_POS = 1;
+            Some(line[0])
         }
     }
-    command_ok
-}
 
-/// Runs a command line: `#` starts a comment (at the start of a word, outside
-/// quotes) and `;` separates commands that run one after another.
-fn dispatch_command(raw_line: &[u8]) {
-    let mut quote = 0u8;
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < raw_line.len() {
-        let c = raw_line[i];
-        if quote != 0 {
-            if c == quote { quote = 0; }
-        } else if c == b'\\' {
-            i += 1;   /* the escaped character is literal */
-        } else if c == b'\'' || c == b'"' {
-            quote = c;
-        } else if c == b'#' && (i == 0 || raw_line[i - 1] == b' ' || raw_line[i - 1] == b'\t') {
-            break;
-        } else if c == b';' {
-            if !trim_slice(&raw_line[start..i]).is_empty() { dispatch_and_or(&raw_line[start..i]); }
-            start = i + 1;
+    fn run(&mut self, sh: &mut script::Shell, argv: &[Vec<u8>], env: &[Vec<u8>], _exec: bool) -> i32 {
+        let mut name: &[u8] = &argv[0];
+        // "./edit.bin" names the program in this directory.
+        if name.len() > 2 && name[0] == b'.' && (name[1] == b'/' || name[1] == b'\\') && !name[2..].contains(&b'/') {
+            name = &name[2..];
         }
-        i += 1;
+        if is_she_file(name) {
+            return self.run_script(sh, name, &argv[1..]);
+        }
+        if name == b"run" || name == b"RUN" {
+            if argv.len() < 2 {
+                puts(b"Usage: run <script> [arguments]\n");
+                return 2;
+            }
+            return self.run_script(sh, &argv[1], &argv[2..]);
+        }
+        if name == b"sudo" || name == b"SUDO" {
+            if argv.len() < 2 {
+                puts(b"Usage: sudo <command> [arguments]\n");
+                return 2;
+            }
+            if !sudo_authorized() { return 1; }
+            let (uid, gid) = unsafe { (permissions_uid(), permissions_gid()) };
+            unsafe { permissions_set_identity(0, 0); }
+            let st = sh.run_argv(self, &argv[1..]);
+            unsafe { permissions_set_identity(uid, gid); }
+            return st;
+        }
+        if (name == b"less" || name == b"LESS") && argv.len() >= 2 && self.stat(&argv[1]).is_none() {
+            // less COMMAND...: page the command's output
+            let (_, out) = {
+                let words = &argv[1..];
+                self.capture(sh, &mut |sh: &mut script::Shell, h: &mut dyn script::Host| sh.run_argv(h, words))
+            };
+            let outer = pipe_state();
+            let mut s = outer;
+            s.active = 1;
+            s.input = if out.is_empty() { &EMPTY_INPUT } else { out.as_ptr() };
+            s.input_len = out.len() as u32;
+            s.input_pos = 0;
+            set_pipe_state(&s);
+            cmd_less(b"");
+            set_pipe_state(&outer);
+            return 0;
+        }
+        for cmd in COMMANDS {
+            if bytes_eq(cmd.name, name) {
+                let args = join_args(&argv[1..]);
+                unsafe { BUILTIN_STATUS = 0; }
+                (cmd.handler)(&args);
+                return unsafe { BUILTIN_STATUS };
+            }
+        }
+        // A program.
+        let args = join_args(&argv[1..]);
+        if name.len() >= 127 || args.len() >= 8000 {
+            self.err(b"CykShell: command line is too long\n");
+            return 126;
+        }
+        let cmd = cpath(name);
+        let cargs = cpath(&args);
+        set_program_environment(&sh.environ(env));
+        if unsafe { exec_user_command(cmd.as_ptr(), cargs.as_ptr()) } == 0 {
+            let mut m = b"CykShell: command not found: ".to_vec();
+            m.extend_from_slice(name);
+            m.extend_from_slice(b"\nType 'help' to view available commands.\n");
+            self.err(&m);
+            return 127;
+        }
+        let st = unsafe { usercmd_last_status() } & 0xff;
+        if st == 130 { unsafe { INTERRUPTED = true; } }
+        st
     }
-    let end = if i < raw_line.len() { i } else { raw_line.len() };
-    if start < end && !trim_slice(&raw_line[start..end]).is_empty() { dispatch_and_or(&raw_line[start..end]); }
+
+    fn pipeline(&mut self, sh: &mut script::Shell, n: usize, stage: &mut dyn FnMut(&mut script::Shell, &mut dyn script::Host, usize) -> i32) -> i32 {
+        let mut outer = pipe_state();
+        let mut prev: Option<Vec<u8>> = None;
+        let mut st = 0;
+        for i in 0..n {
+            let last = i + 1 == n;
+            let mut s = outer;
+            s.active = 1;
+            if let Some(p) = &prev {
+                s.input = if p.is_empty() { &EMPTY_INPUT } else { p.as_ptr() };
+                s.input_len = p.len() as u32;
+                s.input_pos = 0;
+            }
+            let mut buf: Vec<u8> = Vec::new();
+            if !last {
+                buf = Vec::with_capacity(CAPTURE_CAPACITY);
+                s.output = buf.as_mut_ptr();
+                s.output_capacity = CAPTURE_CAPACITY as u32;
+                s.output_len = 0;
+                if s.err_mode == ERR_OUTPUT { s.err_mode = ERR_CONSOLE; }
+            }
+            set_pipe_state(&s);
+            st = stage(sh, self, i);
+            let after = pipe_state();
+            if i == 0 { outer.input_pos = after.input_pos; }
+            if last { outer.output_len = after.output_len; }
+            if outer.err_mode == ERR_BUFFER { outer.err_len = after.err_len; }
+            set_pipe_state(&outer);
+            if !last {
+                unsafe { buf.set_len((after.output_len as usize).min(CAPTURE_CAPACITY)); }
+                prev = Some(buf);
+            }
+            if unsafe { INTERRUPTED } { break; }
+        }
+        st
+    }
+
+    fn capture(&mut self, sh: &mut script::Shell, f: &mut dyn FnMut(&mut script::Shell, &mut dyn script::Host) -> i32) -> (i32, Vec<u8>) {
+        let mut outer = pipe_state();
+        let mut buf: Vec<u8> = Vec::with_capacity(CAPTURE_CAPACITY);
+        let mut s = outer;
+        s.active = 1;
+        s.output = buf.as_mut_ptr();
+        s.output_capacity = CAPTURE_CAPACITY as u32;
+        s.output_len = 0;
+        if s.err_mode == ERR_OUTPUT { s.err_mode = ERR_CONSOLE; }
+        set_pipe_state(&s);
+        let st = f(sh, self);
+        let after = pipe_state();
+        outer.input_pos = after.input_pos;
+        if outer.err_mode == ERR_BUFFER { outer.err_len = after.err_len; }
+        set_pipe_state(&outer);
+        unsafe { buf.set_len((after.output_len as usize).min(CAPTURE_CAPACITY)); }
+        (st, buf)
+    }
+
+    fn redirect(&mut self, sh: &mut script::Shell, io: &[script::Io], keep: bool, f: &mut dyn FnMut(&mut script::Shell, &mut dyn script::Host) -> script::R) -> script::R {
+        use script::IoKind;
+        if keep && !io.is_empty() {
+            self.err(b"CykShell: exec redirections are not supported\n");
+            return Ok(1);
+        }
+        let mut outer = pipe_state();
+        let mut s = outer;
+        s.active = 1;
+        let mut input: Option<Vec<u8>> = None;
+        let mut out_file: Option<(Vec<u8>, bool)> = None;
+        let mut out_discard = false;
+        let mut out_to_err = false;
+        let mut err_file: Option<(Vec<u8>, bool)> = None;
+        for r in io {
+            match (r.fd, &r.kind) {
+                (0, IoKind::Read(p)) | (0, IoKind::ReadWrite(p)) => {
+                    match if is_dev_null(p) { Some(Vec::new()) } else { shell_read_file(p) } {
+                        Some(d) => input = Some(d),
+                        None => {
+                            let mut m = b"CykShell: cannot open ".to_vec();
+                            m.extend_from_slice(p);
+                            m.push(b'\n');
+                            self.err(&m);
+                            return Ok(1);
+                        }
+                    }
+                }
+                (0, IoKind::Here(d)) => input = Some(d.clone()),
+                (0, IoKind::Close) => input = Some(Vec::new()),
+                (1, IoKind::Write(p)) | (1, IoKind::Append(p)) | (1, IoKind::ReadWrite(p)) => {
+                    let append = matches!(r.kind, IoKind::Append(_));
+                    out_to_err = false;
+                    if is_dev_null(p) { out_discard = true; out_file = None; } else { out_discard = false; out_file = Some((p.clone(), append)); }
+                }
+                (1, IoKind::Close) => { out_discard = true; out_file = None; }
+                (1, IoKind::Dup(2)) => { out_to_err = true; out_discard = false; out_file = None; }
+                (2, IoKind::Write(p)) | (2, IoKind::Append(p)) | (2, IoKind::ReadWrite(p)) => {
+                    let append = matches!(r.kind, IoKind::Append(_));
+                    if is_dev_null(p) { s.err_mode = ERR_DISCARD; err_file = None; } else { s.err_mode = ERR_BUFFER; err_file = Some((p.clone(), append)); }
+                }
+                (2, IoKind::Close) => { s.err_mode = ERR_DISCARD; err_file = None; }
+                (2, IoKind::Dup(1)) => {
+                    // 2>&1: errors go where output goes now
+                    if out_discard { s.err_mode = ERR_DISCARD; }
+                    else if let Some(f) = &out_file { s.err_mode = ERR_BUFFER; err_file = Some(f.clone()); }
+                    else { s.err_mode = ERR_OUTPUT; }
+                }
+                _ => {}
+            }
+        }
+        if let Some(d) = &input {
+            s.input = if d.is_empty() { &EMPTY_INPUT } else { d.as_ptr() };
+            s.input_len = d.len() as u32;
+            s.input_pos = 0;
+        }
+        let mut out_buf: Vec<u8> = Vec::new();
+        if out_file.is_some() || out_discard {
+            out_buf = Vec::with_capacity(CAPTURE_CAPACITY);
+            s.output = out_buf.as_mut_ptr();
+            s.output_capacity = CAPTURE_CAPACITY as u32;
+            s.output_len = 0;
+        } else if out_to_err {
+            s.output = core::ptr::null_mut();
+            s.output_capacity = 0;
+            s.output_len = 0;
+        }
+        let mut err_buf: Vec<u8> = Vec::new();
+        let err_same_file = match (&out_file, &err_file) { (Some(a), Some(b)) => a.0 == b.0, _ => false };
+        if err_same_file {
+            // >file 2>&1: one buffer for both
+            s.err_mode = ERR_OUTPUT;
+        } else if err_file.is_some() {
+            err_buf = Vec::with_capacity(CAPTURE_CAPACITY);
+            s.err = err_buf.as_mut_ptr();
+            s.err_capacity = CAPTURE_CAPACITY as u32;
+            s.err_len = 0;
+        }
+        set_pipe_state(&s);
+        let r = f(sh, self);
+        let after = pipe_state();
+        if input.is_none() { outer.input_pos = after.input_pos; }
+        if out_file.is_none() && !out_discard && !out_to_err { outer.output_len = after.output_len; }
+        if err_file.is_none() && outer.err_mode == ERR_BUFFER && s.err_mode == ERR_BUFFER { outer.err_len = after.err_len; }
+        set_pipe_state(&outer);
+        if let Some((p, append)) = &out_file {
+            unsafe { out_buf.set_len((after.output_len as usize).min(CAPTURE_CAPACITY)); }
+            if !shell_write_file(p, &out_buf, *append) {
+                let mut m = b"CykShell: cannot write ".to_vec();
+                m.extend_from_slice(p);
+                m.push(b'\n');
+                self.err(&m);
+            }
+        }
+        if let (Some((p, append)), false) = (&err_file, err_same_file) {
+            unsafe { err_buf.set_len((after.err_len as usize).min(CAPTURE_CAPACITY)); }
+            shell_write_file(p, &err_buf, *append);
+        }
+        r
+    }
+
+    fn wait(&mut self, _sh: &mut script::Shell, _pid: i32) -> i32 {
+        cmd_wait(b"");
+        0
+    }
+
+    fn list_dir(&mut self, dir: &[u8]) -> Option<Vec<Vec<u8>>> {
+        let mut names: Vec<Vec<u8>> = Vec::new();
+        let c = cpath(dir);
+        let r = unsafe {
+            LIST_NAMES = &mut names;
+            let r = vfs_list_directory(c.as_ptr(), list_names_callback);
+            LIST_NAMES = core::ptr::null_mut();
+            r
+        };
+        if r < 0 { None } else { Some(names) }
+    }
+
+    fn stat(&mut self, path: &[u8]) -> Option<script::Stat> {
+        let c = cpath(path);
+        let mut f = core::mem::MaybeUninit::<VfsFile>::uninit();
+        unsafe {
+            if vfs_find_file(c.as_ptr(), f.as_mut_ptr()) != 0 { return None; }
+            let f = f.assume_init();
+            let (mut mode, mut uid, mut gid) = (0u32, 0u32, 0u32);
+            let dir = if permissions_get(c.as_ptr(), &mut mode, &mut uid, &mut gid) == 0 {
+                mode & 0o170000 == 0o040000
+            } else {
+                f.attributes & 0x10 != 0
+            };
+            Some(script::Stat { dir, size: f.size as u64, mode })
+        }
+    }
+
+    fn access(&mut self, path: &[u8], mode: u32) -> bool {
+        let c = cpath(path);
+        unsafe { permissions_check(c.as_ptr(), mode) == 0 }
+    }
+
+    fn chdir(&mut self, path: &[u8]) -> bool {
+        let c = cpath(path);
+        unsafe { vfs_chdir(c.as_ptr()) == 0 }
+    }
+
+    fn getcwd(&mut self) -> Vec<u8> {
+        let mut buf = [0u8; 256];
+        let n = unsafe { vfs_getcwd(buf.as_mut_ptr(), buf.len() as u32) };
+        if n > 0 { buf[..n as usize].to_vec() } else { b"/".to_vec() }
+    }
+
+    fn read_file(&mut self, path: &[u8]) -> Option<Vec<u8>> {
+        shell_read_file(path)
+    }
+
+    fn lookup(&mut self, _sh: &script::Shell, name: &[u8]) -> Option<Vec<u8>> {
+        if COMMANDS.iter().any(|c| bytes_eq(c.name, name)) || name == b"run" || name == b"sudo" {
+            return Some(Vec::new());
+        }
+        let upper: Vec<u8> = name.iter().map(|c| c.to_ascii_uppercase()).collect();
+        let mut candidates: Vec<Vec<u8>> = Vec::new();
+        if name.contains(&b'/') {
+            candidates.push(name.to_vec());
+            let mut b = name.to_vec();
+            b.extend_from_slice(b".BIN");
+            candidates.push(b);
+        } else {
+            for dir in [&b"/USR/BIN/"[..], &b"/BIN/"[..]] {
+                let mut p = dir.to_vec();
+                p.extend_from_slice(&upper);
+                candidates.push(p.clone());
+                p.extend_from_slice(b".BIN");
+                candidates.push(p);
+            }
+        }
+        candidates.into_iter().find(|p| self.stat(p).map(|s| !s.dir).unwrap_or(false))
+    }
+
+    fn default_var(&mut self, name: &[u8]) -> Option<Vec<u8>> {
+        for e in default_env() {
+            if e.len() > name.len() && e.starts_with(name) && e[name.len()] == b'=' {
+                return Some(e[name.len() + 1..].to_vec());
+            }
+        }
+        None
+    }
+
+    fn interrupted(&mut self, looping: bool) -> bool {
+        unsafe {
+            if !INTERRUPTED && (looping || SCRIPT_DEPTH > 0) {
+                // Ctrl+C reaches the shell as a key while no program runs.
+                while has_key() != 0 {
+                    if get_char() == 0x03 {
+                        puts(b"^C\n");
+                        INTERRUPTED = true;
+                    }
+                }
+            }
+            INTERRUPTED
+        }
+    }
+
+    fn isatty(&mut self, fd: i32) -> bool {
+        let s = pipe_state();
+        match fd {
+            0 => s.active == 0 || s.input.is_null(),
+            1 => s.active == 0 || s.output.is_null(),
+            2 => s.active == 0 || s.err_mode == ERR_CONSOLE,
+            _ => false,
+        }
+    }
+
+    fn max_depth(&self) -> u32 { 24 }
+    fn fold_case(&self) -> bool { true }
+    fn as_dyn(&mut self) -> &mut dyn script::Host { self }
 }
 
-fn dispatch_and_or(raw_line: &[u8]) {
-    let line = trim_slice(raw_line);
-    let mut start = 0usize;
-    let mut quote = 0u8;
-    let mut previous_ok = true;
-    let mut next_condition = 0u8;
-    let mut i = 0usize;
-    while i <= line.len() {
-        let end = i == line.len();
-        let op = if end { 0 } else if quote == 0 && line[i] == b'&' && i+1 < line.len() && line[i+1] == b'&' { b'&' }
-                 else if quote == 0 && line[i] == b'|' && i+1 < line.len() && line[i+1] == b'|' { b'|' } else { 0 };
-        if !end && quote != b'\'' && line[i] == b'\\' && i + 1 < line.len() { i += 2; continue; }
-        if !end && quote == 0 && (line[i] == b'\'' || line[i] == b'"') { quote = line[i]; }
-        else if !end && quote != 0 && line[i] == quote { quote = 0; }
-        if end || op != 0 {
-            let mut segment = trim_slice(&line[start..i]);
-            let should_run = next_condition == 0 || (next_condition == b'&' && previous_ok) || (next_condition == b'|' && !previous_ok);
-            if segment.is_empty() { puts(b"CykShell: missing command near conditional operator\n"); return; }
-            let mut redirect_pos = None; let mut q = 0u8; let mut k=0;
-            while k<segment.len() { let c=segment[k]; if q!=b'\'' && c==b'\\' { k+=2; continue; } if q!=0 { if c==q {q=0;} } else if c==b'\''||c==b'"' {q=c;} else if c==b'>' { redirect_pos=Some((k, k+1<segment.len() && segment[k+1]==b'>')); break; } k+=1; }
-            if should_run { if let Some((pos, append)) = redirect_pos {
-                let mut name_start=pos+if append {2} else {1};
-                let command=trim_slice(&segment[..pos]);
-                while name_start<segment.len() && (segment[name_start]==b' '||segment[name_start]==b'\t') {name_start+=1;}
-                let name=trim_slice(&segment[name_start..]);
-                if command.is_empty() || name.is_empty() || name.len()>63 { puts(b"Usage: command >|>> file\n"); return; }
-                unsafe { REDIRECT_PATH=[0;64]; REDIRECT_PATH[..name.len()].copy_from_slice(name); REDIRECT_PATH[name.len()]=0; REDIRECT_ACTIVE=true; REDIRECT_APPEND=append; }
-                segment=command;
-            } }
-            if should_run { previous_ok = dispatch_pipeline(segment); }
-            if end { break; }
-            next_condition = op;
-            i += 1;
-            start = i + 1;
-        }
-        i += 1;
+/// Runs the shell's startup file, /ETC/AUTOEXEC.SHE, if there is one.
+fn run_startup_script(sh: &mut script::Shell) {
+    const AUTOEXEC_PATH: &[u8] = b"/ETC/AUTOEXEC.SHE";
+    if CykHost.stat(AUTOEXEC_PATH).is_some() {
+        let _ = CykHost.run_script(sh, AUTOEXEC_PATH, &[]);
     }
 }
 
@@ -3325,15 +3753,24 @@ pub extern "C" fn shell_main() -> ! {
     // The shell is the terminal for the programs it runs.
     terminal::init();
     puts(b"\n========================================\n");
-    puts_color(b" CykOS Interactive Shell (CykShell v0.2)\n", 0x0A); // VGA Green
+    puts_color(b" CykOS Interactive Shell (CykShell v0.3)\n", 0x0A); // VGA Green
     puts(b" Type 'help' for available commands.\n");
     puts(b"========================================\n\n");
 
-    run_startup_script();
+    // The command language's state: variables, functions, options.
+    let mut sh = script::Shell::new(b"CykShell");
+    run_startup_script(&mut sh);
     run_login_manager();
+    sh.interactive = true;
+    // Lines of a command that is not finished yet (if ... fi, a quote).
+    let mut pending: Vec<u8> = Vec::new();
 
     loop {
-        print_shell_prompt();
+        if pending.is_empty() {
+            print_shell_prompt();
+        } else {
+            puts(b"> ");
+        }
 
         let mut start_x: i32 = 0;
         let mut start_y: i32 = 0;
@@ -3386,6 +3823,7 @@ pub extern "C" fn shell_main() -> ! {
                 puts(b"^C\n");
                 line_len = 0;
                 cursor_pos = 0;
+                pending.clear();
                 break;
             } else if c == 0x0C { // Ctrl+L: same clear action, then restore prompt and edit line
                 cmd_clear(b"");
@@ -3577,7 +4015,17 @@ pub extern "C" fn shell_main() -> ! {
         }
 
         unsafe {
-            dispatch_command(&LINE_BUF!()[..line_len]);
+            if line_len == 0 && pending.is_empty() { continue; }
+            pending.extend_from_slice(&LINE_BUF!()[..line_len]);
+            pending.push(b'\n');
+        }
+        if script::incomplete(&pending) { continue; }
+        let text = core::mem::take(&mut pending);
+        unsafe { INTERRUPTED = false; }
+        if sh.run(&mut CykHost, &text).is_err() {
+            // `exit` typed at the prompt ends the session, as it always has.
+            sh.exit_trap(&mut CykHost);
+            cmd_shutdown(b"");
         }
     }
 }

@@ -100,6 +100,8 @@ struct tm* gmtime(const time_t* timep) {
     g_tm_buf.tm_mon = mon;
     g_tm_buf.tm_mday = (int)days + 1;
     g_tm_buf.tm_isdst = 0;
+    g_tm_buf.tm_gmtoff = 0;
+    g_tm_buf.tm_zone = "UTC";
     return &g_tm_buf;
 }
 

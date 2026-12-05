@@ -33,6 +33,10 @@ struct winsize {
 #define TIOCNOTTY   0x5422
 #define TIOCGPTN    0x80045430 /* pty master: the number N of /dev/pts/N */
 #define TIOCSPTLCK  0x40045431 /* pty master: lock (1) or unlock (0) the slave */
+/* CykOS: the number of interrupt keys (Ctrl+C, Ctrl+\) typed at this terminal
+ * since the last call, then reset. The keys stop every program on the terminal
+ * but its session leader, which can poll this to notice them. */
+#define TIOCCYKINTR 0x80045470
 
 int ioctl(int fd, unsigned long request, ...);
 

@@ -540,6 +540,11 @@ if __name__ == "__main__":
     # POSIX programs (make, system(), scripts) run the shell as /bin/sh.
     if "USR/BIN/SH.BIN" in sample_files:
         sample_files["BIN/SH"] = sample_files["USR/BIN/SH.BIN"]
+        # sh also runs its builtins as programs when called by their names
+        # (make runs "echo ..." without a shell). Like the toolchain's GCC and
+        # AS they carry no .BIN suffix: make's PATH search adds none.
+        for tool in ["ECHO", "PRINTF", "TEST", "[", "TRUE", "FALSE", "PWD"]:
+            sample_files[f"USR/BIN/{tool}"] = sample_files["USR/BIN/SH.BIN"]
 
     directories = ["BIN", "BOOT/DRIVERS", "ETC", "ETC/SSL", "HOME/USER", "MNT", "TMP", "USR/BIN", "USR/BIN/TESTS", "USR/LIB", "USR/SHARE/DOC", "USR/SHARE/GAMES/DOOM", "USR/SHARE/SOUNDFONTS", "VAR/LOG", "usr", "usr/bin", "usr/include", "usr/lib", "usr/libexec", "tmp"]
     dir_set = set(directories)

@@ -130,6 +130,11 @@ static char* g_pipe_output;
 static unsigned int g_pipe_output_capacity;
 static unsigned int g_pipe_output_len;
 static int g_pipe_active;
+/* Where standard error goes while g_pipe_active (SYSCALL_PIPE_ERR_*). */
+static int g_pipe_err_mode;
+static char* g_pipe_err;
+static unsigned int g_pipe_err_capacity;
+static unsigned int g_pipe_err_len;
 
 #define DEFERRED_CONSOLE_CAPACITY 4096
 typedef struct {
@@ -819,6 +824,7 @@ void syscall_pipe_begin(const char* input, unsigned int input_len, char* output,
     g_pipe_output_capacity = output_capacity;
     g_pipe_output_len = 0;
     g_pipe_active = 1;
+    g_pipe_err_mode = SYSCALL_PIPE_ERR_CONSOLE;
 }
 
 unsigned int syscall_pipe_end(void) {
@@ -830,7 +836,72 @@ unsigned int syscall_pipe_end(void) {
     g_pipe_output_capacity = 0;
     g_pipe_output_len = 0;
     g_pipe_active = 0;
+    g_pipe_err_mode = SYSCALL_PIPE_ERR_CONSOLE;
     return output_len;
+}
+
+/* The shell nests captures (a pipeline stage that runs $(...)): it saves the
+ * whole state, sets its own and puts the old one back. */
+void syscall_pipe_get_state(syscall_pipe_state_t* state) {
+    state->input = g_pipe_input;
+    state->input_len = g_pipe_input_len;
+    state->input_pos = g_pipe_input_pos;
+    state->output = g_pipe_output;
+    state->output_capacity = g_pipe_output_capacity;
+    state->output_len = g_pipe_output_len;
+    state->active = g_pipe_active;
+    state->err_mode = g_pipe_err_mode;
+    state->err = g_pipe_err;
+    state->err_capacity = g_pipe_err_capacity;
+    state->err_len = g_pipe_err_len;
+}
+
+void syscall_pipe_set_state(const syscall_pipe_state_t* state) {
+    g_pipe_input = state->input;
+    g_pipe_input_len = state->input_len;
+    g_pipe_input_pos = state->input_pos;
+    g_pipe_output = state->output;
+    g_pipe_output_capacity = state->output_capacity;
+    g_pipe_output_len = state->output_len;
+    g_pipe_active = state->active;
+    g_pipe_err_mode = state->err_mode;
+    g_pipe_err = state->err;
+    g_pipe_err_capacity = state->err_capacity;
+    g_pipe_err_len = state->err_len;
+}
+
+/* Writes to standard error, as the shell routed it. Returns 0 when the
+ * data should go to the console instead. */
+static int syscall_pipe_write_err(const char* data, unsigned int length) {
+    if (!g_pipe_active) return 0;
+    switch (g_pipe_err_mode) {
+    case SYSCALL_PIPE_ERR_DISCARD:
+        return 1;
+    case SYSCALL_PIPE_ERR_OUTPUT:
+        if (!g_pipe_output) return 0;   /* stdout is the console too */
+        syscall_pipe_write(data, length);
+        return 1;
+    case SYSCALL_PIPE_ERR_BUFFER: {
+        unsigned int available = g_pipe_err_capacity - g_pipe_err_len;
+        unsigned int n = length < available ? length : available;
+        if (g_pipe_err && n) memcpy(g_pipe_err + g_pipe_err_len, data, n);
+        g_pipe_err_len += n;
+        return 1;
+    }
+    default:
+        return 0;
+    }
+}
+
+/* Standard error as a program's write(2, ...) sees it: where the shell
+ * routed it, else the console. */
+void syscall_write_stderr(const char* data, unsigned int length) {
+    if (!data || !length || syscall_pipe_write_err(data, length)) return;
+    if (syscall_graphics_mode_active()) {
+        syscall_defer_console_write(data, length, 1);
+    } else {
+        syscall_console_write(data, length, 1);
+    }
 }
 
 unsigned int syscall_pipe_write(const char* data, unsigned int length) {
@@ -2016,7 +2087,16 @@ static void syscall_dispatch(registers_t* regs) {
                 }
             } else if (fd == FD_STDOUT) {
                 if (g_pipe_active && g_pipe_output) {
-                    regs->eax = syscall_pipe_write(buf, (unsigned int)count);
+                    /* The write that fills the capture buffer succeeds (the
+                     * rest is dropped); once it is full, writes fail with
+                     * EPIPE, as when a pipe's reader has gone, so a program
+                     * writing without end ("yes | head") stops. */
+                    if (count && g_pipe_output_len >= g_pipe_output_capacity) {
+                        regs->eax = (unsigned int)-32;   /* -EPIPE */
+                    } else {
+                        (void)syscall_pipe_write(buf, (unsigned int)count);
+                        regs->eax = (unsigned int)count;
+                    }
                 } else if (syscall_graphics_mode_active()) {
                     syscall_defer_console_write(buf, (unsigned int)count, 0);
                     regs->eax = (unsigned int)count;
@@ -2025,11 +2105,7 @@ static void syscall_dispatch(registers_t* regs) {
                     regs->eax = (unsigned int)count;
                 }
             } else if (fd == FD_STDERR) {
-                if (syscall_graphics_mode_active()) {
-                    syscall_defer_console_write(buf, (unsigned int)count, 1);
-                } else {
-                    syscall_console_write(buf, (unsigned int)count, 1);
-                }
+                syscall_write_stderr(buf, (unsigned int)count);
                 regs->eax = (unsigned int)count;
             } else {
                 regs->eax = (unsigned int)-1;

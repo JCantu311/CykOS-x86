@@ -303,6 +303,15 @@ int memcmp(const void* s1, const void* s2, size_t n) {
     return 0;
 }
 
+/* bcmp (strings.h): zero when the buffers are equal. */
+int bcmp(const void* s1, const void* s2, size_t n) {
+    return memcmp(s1, s2, n) != 0;
+}
+
+void bzero(void* s, size_t n) {
+    memset(s, 0, n);
+}
+
 void* memchr(const void* s, int c, size_t n) {
     const unsigned char* p = (const unsigned char*)s;
     unsigned char ch = (unsigned char)c;

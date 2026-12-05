@@ -20,6 +20,30 @@ unsigned int syscall_pipe_write(const char* data, unsigned int length);
 int syscall_pipe_read(char* data, unsigned int length);
 int syscall_pipe_active(void);
 int syscall_pipe_output_active(void);
+/* Standard error while a shell pipe is active. */
+#define SYSCALL_PIPE_ERR_CONSOLE 0
+#define SYSCALL_PIPE_ERR_DISCARD 1
+#define SYSCALL_PIPE_ERR_OUTPUT  2   /* into the stdout pipe (2>&1) */
+#define SYSCALL_PIPE_ERR_BUFFER  3   /* into err (2>file) */
+/* Mirrored by PipeState in src/user/shell.rs. */
+typedef struct {
+    const char* input;
+    unsigned int input_len;
+    unsigned int input_pos;
+    char* output;
+    unsigned int output_capacity;
+    unsigned int output_len;
+    int active;
+    int err_mode;
+    char* err;
+    unsigned int err_capacity;
+    unsigned int err_len;
+} syscall_pipe_state_t;
+/* Writes to standard error, following the shell's redirection (2>file,
+ * 2>/dev/null, 2>&1) like a program's write(2, ...). */
+void syscall_write_stderr(const char* data, unsigned int length);
+void syscall_pipe_get_state(syscall_pipe_state_t* state);
+void syscall_pipe_set_state(const syscall_pipe_state_t* state);
 void syscall_flush_deferred_console(void);
 /* Releases the display server's hold on the screen and returns to text mode. */
 void syscall_restore_console(void);

@@ -100,6 +100,15 @@ update_file() {
     cmp -s "$1" "$2" || cp "$1" "$2"
 }
 update_file "${PORT}/surface_cykos.c" "${WORK}/src/libnsfb/src/surface/cykos.c"
+# The Duktape API on QuickJS-ng, in place of Duktape itself.
+JSDIR="${WORK}/src/netsurf/content/handlers/javascript/duktape"
+update_file "${PORT}/js/duktape.c" "${JSDIR}/duktape.c"
+update_file "${PORT}/js/duktape.h" "${JSDIR}/duktape.h"
+# The fuller DOM (js/dom.js) runs in every page after NetSurf's polyfills.
+cat "${SRC}/netsurf/content/handlers/javascript/duktape/polyfill.js" "${PORT}/js/dom.js" \
+    > "${WORK}/polyfill.js.new"
+update_file "${WORK}/polyfill.js.new" "${JSDIR}/polyfill.js"
+rm -f "${WORK}/polyfill.js.new"
 # NetSurf's makefiles do not track changed compiler flags: a changed
 # configuration rebuilds the browser (not the libraries) from scratch.
 if ! cmp -s "${PORT}/Makefile.config" "${WORK}/src/netsurf/Makefile.config"; then

@@ -65,6 +65,7 @@
 #define TIOCNOTTY  0x5422u
 #define TIOCGPTN   0x80045430u
 #define TIOCSPTLCK 0x40045431u
+#define TIOCCYKINTR 0x80045470u  /* CykOS: read and clear the interrupt count */
 
 #define POLL_IN  0x01
 #define POLL_OUT 0x04
@@ -78,6 +79,7 @@ typedef struct {
     int locked;                 /* the slave cannot be opened yet */
     int hung_up;                /* the master is gone */
     unsigned int leader;        /* session leader: spared by the interrupt keys */
+    unsigned int interrupts;    /* interrupt keys typed since TIOCCYKINTR last read them */
     unsigned int owner_uid;
     unsigned char termios[36];
     unsigned short winsize[4];
@@ -401,7 +403,10 @@ int pty_write(int id, int master, const void* buffer, unsigned int length, int n
                 signal = pty_input_byte(p, in[done++]);
                 if (signal) break;
             }
-            if (signal) syscall_pty_stop_users(id, p->leader, 0, signal);
+            if (signal) {
+                p->interrupts++;
+                syscall_pty_stop_users(id, p->leader, 0, signal);
+            }
         } else {
             if (p->hung_up) return done ? (int)done : -EIO;
             while (done < length && pty_output_byte(p, in[done])) done++;
@@ -439,6 +444,7 @@ unsigned int pty_ioctl_size(unsigned int request) {
         case TERM_TIOCGWINSZ: case TERM_TIOCSWINSZ:
             return TERM_WINSIZE_SIZE;
         case TERM_FIONREAD: case TERM_TIOCGPGRP: case TERM_TIOCSPGRP: case TIOCGPTN: case TIOCSPTLCK:
+        case TIOCCYKINTR:
             return 4u;
         default:
             return 0u;   /* value argument, or none */
@@ -505,6 +511,13 @@ int pty_ioctl(int id, int master, unsigned int request, void* arg, unsigned int 
         case TIOCSPTLCK:
             if (!master) return -ENOTTY;
             p->locked = *(const int*)arg != 0;
+            return 0;
+        case TIOCCYKINTR:
+            /* The session leader is spared by the interrupt keys (there is no
+             * signal delivery); it polls this count to stop what it is doing,
+             * as a shell running a loop does. */
+            *(unsigned int*)arg = p->interrupts;
+            p->interrupts = 0;
             return 0;
         default:
             return -ENOTTY;

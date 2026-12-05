@@ -490,6 +490,9 @@ static void test_shell(void) {
 }
 
 int main(void) {
+    /* Line by line even into a file: the tests fork, and a child would
+     * otherwise write the output still buffered again when it exits. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     printf("systest: kernel and libc regression checks\n");
     test_fstat();
     test_file_writes();

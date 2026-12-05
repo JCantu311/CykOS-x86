@@ -118,6 +118,8 @@ RUST_APP_SRCS := $(filter-out apps/cykos.rs,$(shell find apps -type f -name '*.r
 RUST_APP_BINS := $(foreach s,$(RUST_APP_SRCS),bin/$(shell basename $(s) .rs | tr '[:lower:]' '[:upper:]').BIN)
 ifneq ($(wildcard src/user/edit.rs),)
 RUST_APP_BINS += bin/EDIT.BIN
+# /bin/sh: the CykShell command language as a program (rule below).
+RUST_APP_BINS += bin/SH.BIN
 endif
 
 # POSIX libc & C userland apps
@@ -220,13 +222,22 @@ bin/stage2.bin: src/boot/stage2.asm | bin/.dirs-ready
 bin/%.o: src/kernel/%.c | bin/.dirs-ready
 	"$(CC)" $(COMMON_CFLAGS) -c $< -o $@
 
+# The UEFI framebuffer console's font (cykastd.c), from Spleen 8x16.
+bin/gen/console_font.h: third_party/spleen-2.1.0/spleen-8x16.psfu tools/psf2console.py | bin/.dirs-ready
+	@mkdir -p bin/gen
+	@python3 tools/psf2console.py $< $@
+bin/cykastd.o: bin/gen/console_font.h
+bin/cykastd.o: COMMON_CFLAGS += -Ibin/gen
+
 bin/%.o: src/storage/%.c | bin/.dirs-ready
 	"$(CC)" $(COMMON_CFLAGS) -c $< -o $@
 
 # Level 3 CykShell (Rust)
-bin/libshell.a: src/user/shell.rs src/user/terminal.rs bin/.rust-target-ready
+# Optimised for size: the shell is part of the kernel image (see the image
+# size limits in config/linker.ld).
+bin/libshell.a: src/user/shell.rs src/user/terminal.rs src/user/script.rs bin/.rust-target-ready
 	@echo "Compiling Level 3 CykShell (Rust)..."
-	@rustc --target $(SHELL_RUST_TARGET) -O -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib $< -o $@
+	@rustc --target $(SHELL_RUST_TARGET) -C opt-level=s -C overflow-checks=no -C relocation-model=static -C panic=abort --crate-type=staticlib $< -o $@
 
 # Link Level 1 Kernel (BIOS flat binary) and UEFI ELF32 Multiboot2 kernel
 bin/KERNEL.BIN: $(KERNEL_LINK_OBJS) bin/libshell.a config/linker.ld
@@ -320,6 +331,17 @@ $(foreach s,$(RUST_APP_SRCS),$(eval $(call RUST_APP_RULE,bin/$(shell basename $(
 ifneq ($(wildcard src/user/edit.rs),)
 $(eval $(call RUST_APP_RULE,bin/EDIT.BIN,src/user/edit.rs,EDIT))
 endif
+
+# /bin/sh shares CykShell's interpreter (src/user/script.rs) and runs
+# programs through the C library (fork, execve, pipe), so it links with
+# libc.a like the C programs.
+bin/SH.BIN: src/user/sh.rs src/user/script.rs bin/libc.a src/user/static_elf.ld bin/.rust-target-ready
+	@echo "  Compiling Rust App: src/user/sh.rs -> $@ (static, libc)"
+	@rustc --target i686-unknown-linux-gnu -C opt-level=s -C debuginfo=0 -C overflow-checks=no \
+		-C relocation-model=pic -C panic=abort --cfg cykos --crate-type=staticlib src/user/sh.rs -o $@.a
+	@"$(LD)" -m elf_i386 -T src/user/static_elf.ld -e _start --gc-sections -s -u _start \
+		--start-group $@.a bin/libc.a --end-group -o $@
+	@rm -f $@.a
 
 # POSIX C Standard Library (libc.a)
 bin/libc_objs/%.o: libc/src/%.c | bin/.dirs-ready
@@ -488,6 +510,14 @@ FT_SRCS := $(addprefix $(FT_DIR)/,base/ftsystem.c base/ftinit.c base/ftdebug.c b
 	autofit/autofit.c truetype/truetype.c cff/cff.c psaux/psaux.c psnames/psnames.c \
 	pshinter/pshinter.c sfnt/sfnt.c smooth/smooth.c cache/ftcache.c gzip/ftgzip.c)
 $(eval $(call PORT_LIB_RULE,freetype,$(FT_DIR),$(FT_SRCS),-DFT2_BUILD_LIBRARY '-DFT_CONFIG_MODULES_H=<ftmodule.h>' -Iports/freetype -Ithird_party/freetype-2.15.0/include))
+
+# QuickJS-ng JavaScript engine (third_party/quickjs-ng-0.18.0), used by
+# NetSurf through the Duktape API layer in ports/netsurf/js. CykOS processes
+# are single-threaded: __DJGPP selects QuickJS's build without threads or
+# atomics.
+QJS_DIR := third_party/quickjs-ng-0.18.0
+QJS_SRCS := $(addprefix $(QJS_DIR)/,quickjs.c libregexp.c libunicode.c dtoa.c)
+$(eval $(call PORT_LIB_RULE,quickjs,$(QJS_DIR),$(QJS_SRCS),-std=gnu11 -D__DJGPP -DNDEBUG -I$(QJS_DIR)))
 
 IMAGE_LIBS := bin/libpng.a bin/libjpeg.a bin/libwebp.a
 IMAGE_INCLUDES := -Iports/libpng -I$(PNG_DIR) -Iports/libjpeg-turbo -I$(JPEG_DIR) -I$(WEBP_DIR)
@@ -740,8 +770,8 @@ bin/MAKE.BIN: $(MAKE_OBJS) bin/libc.a toolchain/cykos-high.ld
 # a desktop window. Built by NetSurf's own makefiles through
 # ports/netsurf/build.sh, which also collects its resources in
 # bin/netsurf/res (installed as /usr/share/netsurf).
-NETSURF_PORT_FILES := $(wildcard ports/netsurf/*)
-NETSURF_LIBS := bin/libcurl.a bin/libwolfssl.a bin/libpng.a bin/libjpeg.a bin/libwebp.a bin/libexpat.a bin/libfreetype.a \
+NETSURF_PORT_FILES := $(wildcard ports/netsurf/* ports/netsurf/js/*)
+NETSURF_LIBS := bin/libcurl.a bin/libwolfssl.a bin/libpng.a bin/libjpeg.a bin/libwebp.a bin/libexpat.a bin/libfreetype.a bin/libquickjs.a \
 	bin/libz.a bin/libbrotlidec.a bin/libzstd.a bin/libcykwin.a bin/libcykgfx.a bin/libc.a bin/libc_objs/crt0.o
 
 bin/NETSURF.BIN: $(NETSURF_PORT_FILES) $(NETSURF_LIBS) toolchain/cykos-high.ld toolchain/i686-cykos-gcc | bin/.dirs-ready

@@ -98,28 +98,9 @@ static int g_uefi_framebuffer_xrgb;   /* pixels are 0x00RRGGBB */
  * the UEFI entry object provides the strong definition used by its image. */
 __attribute__((weak)) unsigned int multiboot_info_pointer = 0;
 
-static const unsigned char g_font_upper[26][5] = {
-    {0x7E,0x11,0x11,0x11,0x7E},{0x7F,0x49,0x49,0x49,0x36},
-    {0x3E,0x41,0x41,0x41,0x22},{0x7F,0x41,0x41,0x22,0x1C},
-    {0x7F,0x49,0x49,0x49,0x41},{0x7F,0x09,0x09,0x09,0x01},
-    {0x3E,0x41,0x49,0x49,0x7A},{0x7F,0x08,0x08,0x08,0x7F},
-    {0x00,0x41,0x7F,0x41,0x00},{0x20,0x40,0x41,0x3F,0x01},
-    {0x7F,0x08,0x14,0x22,0x41},{0x7F,0x40,0x40,0x40,0x40},
-    {0x7F,0x02,0x0C,0x02,0x7F},{0x7F,0x04,0x08,0x10,0x7F},
-    {0x3E,0x41,0x41,0x41,0x3E},{0x7F,0x09,0x09,0x09,0x06},
-    {0x3E,0x41,0x51,0x21,0x5E},{0x7F,0x09,0x19,0x29,0x46},
-    {0x46,0x49,0x49,0x49,0x31},{0x01,0x01,0x7F,0x01,0x01},
-    {0x3F,0x40,0x40,0x40,0x3F},{0x1F,0x20,0x40,0x20,0x1F},
-    {0x3F,0x40,0x38,0x40,0x3F},{0x63,0x14,0x08,0x14,0x63},
-    {0x07,0x08,0x70,0x08,0x07},{0x61,0x51,0x49,0x45,0x43}
-};
-static const unsigned char g_font_digits[10][5] = {
-    {0x3E,0x51,0x49,0x45,0x3E},{0x00,0x42,0x7F,0x40,0x00},
-    {0x42,0x61,0x51,0x49,0x46},{0x21,0x41,0x45,0x4B,0x31},
-    {0x18,0x14,0x12,0x7F,0x10},{0x27,0x45,0x45,0x45,0x39},
-    {0x3C,0x4A,0x49,0x49,0x30},{0x01,0x71,0x09,0x05,0x03},
-    {0x36,0x49,0x49,0x49,0x36},{0x06,0x49,0x49,0x29,0x1E}
-};
+/* The framebuffer console's font (UEFI boot): Spleen 8x16 in code page 437
+ * order, generated from third_party/spleen-2.1.0 by tools/psf2console.py. */
+#include "console_font.h"
 
 static unsigned int console_rgb(unsigned char color) {
     static const unsigned int palette[16] = {
@@ -192,36 +173,7 @@ static unsigned int framebuffer_text_y(void) {
 }
 
 static const unsigned char* framebuffer_glyph(unsigned char ch) {
-    static const unsigned char blank[5] = {0,0,0,0,0};
-    static const unsigned char question[5] = {0x02,0x01,0x51,0x09,0x06};
-    static const unsigned char punctuation[16][5] = {
-        {0,0,0x5F,0,0}, {0,0x07,0,0x07,0}, {0x14,0x7F,0x14,0x7F,0x14},
-        {0x24,0x2A,0x7F,0x2A,0x12}, {0x23,0x13,0x08,0x64,0x62},
-        {0x36,0x49,0x55,0x22,0x50}, {0,0x05,0x03,0,0},
-        {0,0x1C,0x22,0x41,0}, {0,0x41,0x22,0x1C,0},
-        {0x14,0x08,0x3E,0x08,0x14}, {0x08,0x08,0x3E,0x08,0x08},
-        {0,0x50,0x30,0,0}, {0x08,0x08,0x08,0x08,0x08},
-        {0,0x60,0x60,0,0}, {0x20,0x10,0x08,0x04,0x02},
-        {0x02,0x04,0x08,0x10,0x20}
-    };
-    if (ch >= 'a' && ch <= 'z') ch = (unsigned char)(ch - 'a' + 'A');
-    if (ch >= 'A' && ch <= 'Z') return g_font_upper[ch - 'A'];
-    if (ch >= '0' && ch <= '9') return g_font_digits[ch - '0'];
-    if (ch == ' ') return blank;
-    switch (ch) {
-        case '!': return punctuation[0]; case '"': return punctuation[1];
-        case '#': return punctuation[2]; case '$': return punctuation[3];
-        case '%': return punctuation[4]; case '&': return punctuation[5];
-        case '\'': return punctuation[6]; case '(': return punctuation[7];
-        case ')': return punctuation[8]; case '*': return punctuation[9];
-        case '+': return punctuation[10]; case ',': return punctuation[11];
-        case '-': return punctuation[12]; case '.': return punctuation[13];
-        case '/': return punctuation[14]; case '\\': return punctuation[15];
-        case ':': return question; case ';': return question; case '<': return question;
-        case '=': return question; case '>': return question; case '?': return question;
-        case '[': return question; case ']': return question; case '_': return question;
-        case '|': return question; default: return question;
-    }
+    return g_console_font[ch];
 }
 
 static void framebuffer_draw_char(char character, unsigned char color) {
@@ -233,10 +185,9 @@ static void framebuffer_draw_char(char character, unsigned char color) {
     for (unsigned int row = 0; row < 16u; ++row) {
         volatile unsigned int* pixels = (volatile unsigned int*)((unsigned char*)g_uefi_framebuffer +
             (top + row) * g_uefi_framebuffer_pitch) + left;
-        unsigned int glyph_row = row / 2u;
+        unsigned int bits = glyph[row];
         for (unsigned int column = 0; column < 8u; ++column) {
-            unsigned int on = column > 0 && column < 6 &&
-                (glyph[column - 1u] & (1u << glyph_row));
+            unsigned int on = bits & (0x80u >> column);
             pixels[column] = on ? rgb : 0;
         }
     }
@@ -365,10 +316,9 @@ static void framebuffer_draw_cell(int x, int y, unsigned char character, unsigne
     for (unsigned int row = 0; row < 16u; ++row) {
         volatile unsigned int* pixels = (volatile unsigned int*)((unsigned char*)g_uefi_framebuffer +
             (top + row) * g_uefi_framebuffer_pitch) + left;
-        unsigned int glyph_row = row / 2u;
+        unsigned int bits = glyph[row];
         for (unsigned int column = 0; column < 8u; ++column) {
-            unsigned int on = column > 0 && column < 6 &&
-                (glyph[column - 1u] & (1u << glyph_row));
+            unsigned int on = bits & (0x80u >> column);
             pixels[column] = on ? fg : bg;
         }
     }
