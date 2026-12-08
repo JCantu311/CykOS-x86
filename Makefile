@@ -6189,8 +6189,8 @@ configdata.pm: $(SRCDIR)/Configure $(SRCDIR)/config \
                ../.cache/cykos-ports/build/openssl-3.4.1/providers/implementations/storemgmt/build.info \
                ../.cache/cykos-ports/build/openssl-3.4.1/providers/implementations/kem/build.info \
                ../.cache/cykos-ports/build/openssl-3.4.1/providers/implementations/rands/seeding/build.info \
-               /home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf \
-               /home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf
+               ~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf \
+               ~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf
 	@echo "Detected changed: $?"
 	$(PERL) configdata.pm -r
 	@echo "**************************************************"

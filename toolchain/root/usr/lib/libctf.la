@@ -17,7 +17,7 @@ old_library='libctf.a'
 inherited_linker_flags=''
 
 # Libraries that this one depends upon.
-dependency_libs=' -L/home/cyka/.cache/cykos-toolchain/build/binutils/libctf/../libiberty '/usr/lib'/libbfd.la -L/home/cyka/.cache/cykos-toolchain/build/binutils/zlib -liberty -lz'
+dependency_libs=' '/usr/lib'/libbfd.la -liberty -lz'
 
 # Names of additional weak libraries provided by this library
 weak_library_names=''

@@ -18,23 +18,23 @@ our @EXPORT = qw(
     $VERSION @LDLIBS
 );
 
-our @PREFIX                     = ( '/home/cyka/CykOS-x86' );
-our @libdir                     = ( '/home/cyka/CykOS-x86' );
-our @BINDIR                     = ( '/home/cyka/CykOS-x86/apps' );
+our @PREFIX                     = ( '.' );
+our @libdir                     = ( '.' );
+our @BINDIR                     = ( './apps' );
 our @BINDIR_REL_PREFIX          = ( 'apps' );
-our @LIBDIR                     = ( '/home/cyka/CykOS-x86' );
+our @LIBDIR                     = ( '.' );
 our @LIBDIR_REL_PREFIX          = ( '' );
-our @INCLUDEDIR                 = ( '/home/cyka/CykOS-x86/include', '/home/cyka/CykOS-x86/../.cache/cykos-ports/build/openssl-3.4.1/include' );
+our @INCLUDEDIR                 = ( './include', './../.cache/cykos-ports/build/openssl-3.4.1/include' );
 our @INCLUDEDIR_REL_PREFIX      = ( 'include', '../.cache/cykos-ports/build/openssl-3.4.1/include' );
-our @APPLINKDIR                 = ( '/home/cyka/CykOS-x86/ms' );
+our @APPLINKDIR                 = ( './ms' );
 our @APPLINKDIR_REL_PREFIX      = ( 'ms' );
-our @ENGINESDIR                 = ( '/home/cyka/CykOS-x86/engines' );
+our @ENGINESDIR                 = ( './engines' );
 our @ENGINESDIR_REL_LIBDIR      = ( 'engines' );
-our @MODULESDIR                 = ( '/home/cyka/CykOS-x86/providers' );
+our @MODULESDIR                 = ( './providers' );
 our @MODULESDIR_REL_LIBDIR      = ( 'providers' );
-our @PKGCONFIGDIR               = ( '/home/cyka/CykOS-x86' );
+our @PKGCONFIGDIR               = ( '.' );
 our @PKGCONFIGDIR_REL_LIBDIR    = ( '.' );
-our @CMAKECONFIGDIR             = ( '/home/cyka/CykOS-x86' );
+our @CMAKECONFIGDIR             = ( '.' );
 our @CMAKECONFIGDIR_REL_LIBDIR  = ( '.' );
 our $VERSION                    = '3.4.1';
 our @LDLIBS                     =

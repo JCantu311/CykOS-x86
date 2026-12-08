@@ -163,8 +163,8 @@ our %config = (
         "-Wa,--noexecstack"
     ],
     "conf_files" => [
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf",
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf"
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf",
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf"
     ],
     "cppflags" => [],
     "cxxflags" => [],
@@ -291,12 +291,12 @@ our %target = (
     "RANLIB" => "ranlib",
     "RC" => "windres",
     "_conf_fname_int" => [
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf",
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf",
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf",
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf",
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf",
-        "/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations/shared-info.pl"
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf",
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/00-base-templates.conf",
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf",
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf",
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/10-main.conf",
+        "~/.cache/cykos-ports/build/openssl-3.4.1/Configurations/shared-info.pl"
     ],
     "asm_arch" => "x86_64",
     "bin_cflags" => "",
@@ -35854,8 +35854,8 @@ unless (caller) {
     use File::Copy;
     use Pod::Usage;
 
-    use lib '/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/util/perl';
-    use OpenSSL::fallback '/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/external/perl/MODULES.txt';
+    use lib '~/.cache/cykos-ports/build/openssl-3.4.1/util/perl';
+    use OpenSSL::fallback '~/.cache/cykos-ports/build/openssl-3.4.1/external/perl/MODULES.txt';
 
     my $here = dirname($0);
 
@@ -35882,7 +35882,7 @@ unless (caller) {
             );
 
         use lib '.';
-        use lib '/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations';
+        use lib '~/.cache/cykos-ports/build/openssl-3.4.1/Configurations';
         use gentemplate;
 
         open my $buildfile_template_fh, ">$buildfile_template"
@@ -35899,8 +35899,8 @@ unless (caller) {
 
         my $prepend = <<'_____';
 use File::Spec::Functions;
-use lib '/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/util/perl';
-use lib '/home/cyka/.cache/cykos-ports/build/openssl-3.4.1/Configurations';
+use lib '~/.cache/cykos-ports/build/openssl-3.4.1/util/perl';
+use lib '~/.cache/cykos-ports/build/openssl-3.4.1/Configurations';
 use lib '.';
 use platform;
 _____

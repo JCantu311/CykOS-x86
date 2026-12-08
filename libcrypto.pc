@@ -1,4 +1,4 @@
-prefix=/home/cyka/CykOS-x86
+prefix=.
 exec_prefix=${prefix}
 libdir=${exec_prefix}
 includedir=${prefix}/include ${prefix}/../.cache/cykos-ports/build/openssl-3.4.1/include 
