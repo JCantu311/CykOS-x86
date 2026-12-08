@@ -1,6 +1,10 @@
 #ifndef _PWD_H
 #define _PWD_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* User database. Accounts are kept by the kernel and not readable by
  * programs, so getpwuid()/getpwnam() describe only the logged-in user, from
  * the USER and HOME environment variables the shell sets; other users are
@@ -20,5 +24,11 @@ struct passwd {
 
 struct passwd* getpwuid(uid_t uid);
 struct passwd* getpwnam(const char* name);
+int getpwuid_r(uid_t uid, struct passwd* pwd, char* buf, size_t buflen, struct passwd** result);
+int getpwnam_r(const char* name, struct passwd* pwd, char* buf, size_t buflen, struct passwd** result);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _PWD_H */

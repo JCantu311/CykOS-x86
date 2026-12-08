@@ -6,6 +6,8 @@
 #include <unistd.h>
 #include "syscall.h"
 
+int mprotect(void* addr, size_t length, int prot);
+
 /* A private mapping of a regular file: the kernel maps only anonymous memory
  * and shared memory objects, so read the file into fresh memory. */
 static void* mmap_file_copy(void* addr, size_t length, int prot, int flags, int fd, off_t offset) {
@@ -29,6 +31,7 @@ static void* mmap_file_copy(void* addr, size_t length, int prot, int flags, int 
         done += (size_t)n;
     }
     lseek(fd, saved, SEEK_SET);
+    if (!(prot & PROT_WRITE)) mprotect(p, length, prot);
     return p;
 }
 
@@ -50,6 +53,14 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, long offset) 
         errno = -res;
         return MAP_FAILED;
     }
+    /* The kernel maps memory readable and writable; narrow it. */
+    if ((prot & (PROT_READ | PROT_WRITE)) != (PROT_READ | PROT_WRITE) &&
+        mprotect((void*)res, length, prot) != 0) {
+        int saved = errno;
+        munmap((void*)res, length);
+        errno = saved;
+        return MAP_FAILED;
+    }
     return (void*)res;
 }
 
@@ -59,6 +70,62 @@ int munmap(void* addr, size_t length) {
         errno = EINVAL;
         return -1;
     }
+    return 0;
+}
+
+int mprotect(void* addr, size_t length, int prot) {
+    int res = __syscall3(SYS_MPROTECT, (int)addr, (int)length, prot);
+    if (res < 0) {
+        errno = -res;
+        return -1;
+    }
+    return 0;
+}
+
+int madvise(void* addr, size_t length, int advice) {
+    int res = __syscall3(SYS_MADVISE, (int)addr, (int)length, advice);
+    if (res < 0) {
+        errno = -res;
+        return -1;
+    }
+    return 0;
+}
+
+int posix_madvise(void* addr, size_t length, int advice) {
+    /* POSIX_MADV_DONTNEED keeps the contents, unlike MADV_DONTNEED. */
+    if (advice == POSIX_MADV_DONTNEED) return 0;
+    return madvise(addr, length, advice) == 0 ? 0 : errno;
+}
+
+int msync(void* addr, size_t length, int flags) {
+    (void)length;
+    if (((unsigned long)addr & 4095u) || (flags & ~(MS_ASYNC | MS_INVALIDATE | MS_SYNC)) ||
+        ((flags & MS_ASYNC) && (flags & MS_SYNC))) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+
+int mlock(const void* addr, size_t length) { (void)addr; (void)length; return 0; }
+int munlock(const void* addr, size_t length) { (void)addr; (void)length; return 0; }
+int mlockall(int flags) {
+    if (!flags || (flags & ~(MCL_CURRENT | MCL_FUTURE))) {
+        errno = EINVAL;
+        return -1;
+    }
+    return 0;
+}
+int munlockall(void) { return 0; }
+
+int mincore(void* addr, size_t length, unsigned char* vec) {
+    if ((unsigned long)addr & 4095u) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (length && madvise(addr, length, MADV_NORMAL) != 0) return -1;   /* ENOMEM if unmapped */
+    size_t pages = (length + 4095u) / 4096u;
+    for (size_t i = 0; i < pages; i++) vec[i] = 1;
     return 0;
 }
 
@@ -97,5 +164,7 @@ int shm_unlink(const char* name) {
 
 int memfd_create(const char* name, unsigned int flags) {
     int res = __syscall2(SYS_MEMFD_CREATE, (int)(name ? name : ""), (int)flags);
-    return res < 0 ? __syscall_fail(res, ENOMEM) : res;
+    if (res < 0) return __syscall_fail(res, ENOMEM);
+    if (flags & MFD_CLOEXEC) fcntl(res, F_SETFD, FD_CLOEXEC);
+    return res;
 }

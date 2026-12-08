@@ -11,6 +11,34 @@
 
 #include "server.h"
 
+/* The client's user, from the connection, and whether it is trusted: the
+ * screen and the other programs' windows are the user's, so only programs of
+ * the same user (or root) may capture the screen, watch and act on windows,
+ * or set the wallpaper. (The kernel keeps one user identity for the whole
+ * system today, so every client is trusted until it keeps one per process.) */
+static void client_identify(client_t* c) {
+    struct ucred cred;
+    socklen_t len = sizeof(cred);
+    c->trusted = 0;
+    c->uid = (uid_t)-1;
+    c->gid = (gid_t)-1;
+    if (getsockopt(c->fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) < 0 || len < sizeof(cred)) return;
+    c->uid = cred.uid;
+    c->gid = cred.gid;
+    c->trusted = cred.uid == 0 || cred.uid == getuid();
+}
+
+/* Whether the client may read the file at path (the server may be able to
+ * when it may not). */
+static int client_may_read(const client_t* c, const char* path) {
+    struct stat st;
+    if (stat(path, &st) < 0) return 1; /* fails later anyway */
+    if (c->uid == 0) return 1;
+    if (c->uid == st.st_uid) return (st.st_mode & S_IRUSR) != 0;
+    if (c->gid == st.st_gid) return (st.st_mode & S_IRGRP) != 0;
+    return (st.st_mode & S_IROTH) != 0;
+}
+
 #define MAX_FDS_PER_MESSAGE 4
 
 int client_listen(server_t* s) {
@@ -52,6 +80,7 @@ void client_accept(server_t* s) {
         fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
         fcntl(fd, F_SETFD, FD_CLOEXEC);
         c->fd = fd;
+        client_identify(c);
         s->clients[slot] = c;
     }
 }
@@ -304,6 +333,19 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
         handle_create(s, c, (const cykwin_req_create_t*)data);
         return;
     }
+    if (!c->trusted && (h->type == CYKWIN_REQ_CAPTURE || h->type == CYKWIN_REQ_SUBSCRIBE ||
+                        h->type == CYKWIN_REQ_WINDOW_ACTION || h->type == CYKWIN_REQ_SET_WALLPAPER)) {
+        if (h->type == CYKWIN_REQ_CAPTURE) {
+            /* the client waits for the answer */
+            cykwin_ev_capture_done_t done;
+            done.serial = ((const cykwin_req_capture_t*)data)->serial;
+            done.status = -EPERM;
+            client_send(c, &done, CYKWIN_EV_CAPTURE_DONE, sizeof(done), 0);
+        } else {
+            send_error(c, 0, CYKWIN_ERROR_DENIED, "only the session's user may do this");
+        }
+        return;
+    }
     if (h->type == CYKWIN_REQ_CAPTURE) {
         handle_capture(s, c, (const cykwin_req_capture_t*)data, fd);
         return;
@@ -320,6 +362,10 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
         char path[sizeof(m->path)];
         memcpy(path, m->path, sizeof(path));
         path[sizeof(path) - 1] = 0;
+        if (!client_may_read(c, path)) {
+            send_error(c, 0, CYKWIN_ERROR_DENIED, "the wallpaper file is not readable");
+            return;
+        }
         gfx_surface_t* image = wallpaper_create(path, s->width, s->height);
         if (image) {
             gfx_surface_destroy(s->wallpaper);

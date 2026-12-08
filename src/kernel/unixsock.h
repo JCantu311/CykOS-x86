@@ -39,6 +39,7 @@ int unix_pair(int type, int* a_out, int* b_out);
 void unix_ref(int id);
 void unix_unref(int id);
 int unix_type(int id);
+int unix_is_listening(int id);
 
 int unix_bind(int id, const unix_addr_t* addr);
 int unix_listen(int id, int backlog);

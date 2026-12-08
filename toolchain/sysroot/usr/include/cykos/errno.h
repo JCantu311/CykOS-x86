@@ -3,6 +3,10 @@
 #ifndef _CYKOS_ERRNO_H
 #define _CYKOS_ERRNO_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define EPERM        1  /* Operation not permitted */
 #define ENOENT       2  /* No such file or directory */
 #define ESRCH        3  /* No such process */
@@ -69,5 +73,35 @@
 #define EHOSTUNREACH 113 /* No route to host */
 #define EALREADY    114  /* Operation already in progress */
 #define EINPROGRESS 115  /* Operation now in progress */
+
+/* The rest of the POSIX error numbers, with their Linux values. */
+#define ENOTBLK     15   /* Block device required */
+#define ENOMSG      42   /* No message of desired type */
+#define EIDRM       43   /* Identifier removed */
+#define ENOSTR      60   /* Device not a stream */
+#define ENODATA     61   /* No data available */
+#define ETIME       62   /* Timer expired */
+#define ENOSR       63   /* Out of streams resources */
+#define EREMOTE     66   /* Object is remote */
+#define ENOLINK     67   /* Link has been severed */
+#define ECOMM       70   /* Communication error on send */
+#define EPROTO      71   /* Protocol error */
+#define EMULTIHOP   72   /* Multihop attempted */
+#define EBADMSG     74   /* Bad message */
+#define EUSERS      87   /* Too many users */
+#define ESOCKTNOSUPPORT 94 /* Socket type not supported */
+#define EPFNOSUPPORT 96  /* Protocol family not supported */
+#define ENETRESET   102  /* Network dropped connection on reset */
+#define ESHUTDOWN   108  /* Cannot send after transport endpoint shutdown */
+#define ETOOMANYREFS 109 /* Too many references */
+#define ESTALE      116  /* Stale file handle */
+#define EDQUOT      122  /* Disk quota exceeded */
+#define ECANCELED   125  /* Operation canceled */
+#define EOWNERDEAD  130  /* Owner died */
+#define ENOTRECOVERABLE 131 /* State not recoverable */
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _CYKOS_ERRNO_H */

@@ -1,6 +1,10 @@
 #ifndef _STRING_H
 #define _STRING_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stddef.h>
 
 size_t strlen(const char* s);
@@ -32,5 +36,22 @@ int    memcmp(const void* s1, const void* s2, size_t n);
 void*  memchr(const void* s, int c, size_t n);
 void*  memrchr(const void* s, int c, size_t n);   /* GNU */
 char*  strchrnul(const char* s, int c);           /* GNU */
+size_t strxfrm(char* dest, const char* src, size_t n);
+size_t strnlen(const char* s, size_t max);
+char*  stpcpy(char* dest, const char* src);
+char*  stpncpy(char* dest, const char* src, size_t n);
+size_t strlcpy(char* dest, const char* src, size_t size);    /* BSD */
+size_t strlcat(char* dest, const char* src, size_t size);    /* BSD */
+char*  strsep(char** stringp, const char* delim);            /* BSD */
+char*  strcasestr(const char* haystack, const char* needle); /* GNU */
+void*  memmem(const void* haystack, size_t hlen, const void* needle, size_t nlen); /* GNU */
+void*  mempcpy(void* dest, const void* src, size_t n);       /* GNU */
+int    strerror_r(int errnum, char* buf, size_t buflen);
+char*  strsignal(int sig);
+void   explicit_bzero(void* s, size_t n);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

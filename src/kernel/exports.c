@@ -54,7 +54,7 @@ static const kernel_export_t g_kernel_exports[] = {
     KERNEL_EXPORT(keyboard_irq_has_scancode),
     KERNEL_EXPORT(keyboard_irq_read_scancode),
     KERNEL_EXPORT(keyboard_irq_inject_scancode),
-    KERNEL_EXPORT(paging_map_mmio_range),
+    KERNEL_EXPORT(paging_ioremap),
     KERNEL_EXPORT(paging_set_write_combining),
     KERNEL_EXPORT(console_firmware_framebuffer),
     KERNEL_EXPORT(pci_read_config_byte),
@@ -73,7 +73,7 @@ void kernel_module_services_keepalive(void) {
     volatile unsigned int services[] = {
         (unsigned int)idt_get_millis,
         (unsigned int)keyboard_irq_inject_scancode,
-        (unsigned int)paging_map_mmio_range,
+        (unsigned int)paging_ioremap,
         (unsigned int)paging_set_write_combining,
         (unsigned int)console_firmware_framebuffer,
         (unsigned int)pci_read_config_byte,

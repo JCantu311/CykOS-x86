@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 typedef struct {
     const char* str;     /* string source, or NULL */
@@ -255,15 +256,29 @@ static int scan(input_t* in, const char* fmt, va_list ap_in) {
                 char* out = suppress ? NULL : va_arg(ap, char*);
                 wchar_t* wout = NULL;
                 if (length == LEN_L) { wout = (wchar_t*)out; out = NULL; }
-                int n = 0, at_eof = 0;
+                /* n counts input bytes; with %l the multibyte characters
+                 * are decoded and stored from wn on. */
+                int n = 0, wn = 0, at_eof = 0;
+                mbstate_t st = {0, 0};
                 while (n < limit) {
                     int c = in_get(in);
                     if (c == EOF) { at_eof = 1; break; }
                     if (conv == 's' ? isspace(c) : conv == '[' ? !set[c] : 0) { in_unget(in, c); break; }
                     if (out) out[n] = (char)c;
-                    if (wout) wout[n] = (wchar_t)c;
                     n++;
+                    if (length == LEN_L) {
+                        char ch = (char)c;
+                        wchar_t wc;
+                        size_t r = mbrtowc(&wc, &ch, 1, &st);
+                        if (r == (size_t)-1) { ok = 0; break; }
+                        if (r != (size_t)-2) {
+                            if (wout) wout[wn] = wc;
+                            wn++;
+                        }
+                    }
                 }
+                if (!ok) break;
+                if (length == LEN_L && !mbsinit(&st)) { ok = 0; break; }
                 if (n == 0 && at_eof) {   /* input failure */
                     va_end(ap);
                     return converted ? assigned : EOF;
@@ -271,7 +286,7 @@ static int scan(input_t* in, const char* fmt, va_list ap_in) {
                 if (n == 0 || (conv == 'c' && n < limit)) { ok = 0; break; }
                 if (conv != 'c') {
                     if (out) out[n] = '\0';
-                    if (wout) wout[n] = 0;
+                    if (wout) wout[wn] = 0;
                 }
                 if (!suppress) assigned++;
                 break;

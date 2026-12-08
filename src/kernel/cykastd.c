@@ -90,6 +90,7 @@ int console_is_suspended(void) {
     return g_console_suspended;
 }
 static volatile unsigned int* g_uefi_framebuffer;
+static unsigned int g_uefi_framebuffer_physical;
 static unsigned int g_uefi_framebuffer_pitch;
 static unsigned int g_uefi_framebuffer_width;
 static unsigned int g_uefi_framebuffer_height;
@@ -136,15 +137,16 @@ void uefi_console_init(void) {
                 height < VGA_HEIGHT * 16u || pitch < width * 4u ||
                 height > 0xFFFFFFFFu / pitch) return;
             unsigned int length = pitch * height;
-            if (address > 0xFFFFFFFFu - length ||
-                paging_map_mmio_range(address, length) != 0) return;
+            void* mapped = address > 0xFFFFFFFFu - length ? (void*)0 : paging_ioremap(address, length);
+            if (!mapped) return;
             /* A framebuffer in RAM (ramfb, some laptops) must never be
              * handed out by the page allocator. */
             paging_reserve_physical(address, length);
             /* Direct RGB with red at bit 16, green at 8 and blue at 0. */
             g_uefi_framebuffer_xrgb = size >= 38u && bytes[29] == 1 && bytes[32] == 16 && bytes[33] == 8 &&
                                       bytes[34] == 8 && bytes[35] == 8 && bytes[36] == 0 && bytes[37] == 8;
-            g_uefi_framebuffer = (volatile unsigned int*)address;
+            g_uefi_framebuffer = (volatile unsigned int*)mapped;
+            g_uefi_framebuffer_physical = address;
             g_uefi_framebuffer_pitch = pitch;
             g_uefi_framebuffer_width = width;
             g_uefi_framebuffer_height = height;
@@ -157,7 +159,7 @@ void uefi_console_init(void) {
 int console_firmware_framebuffer(unsigned int* address, unsigned int* pitch, unsigned int* width,
                                  unsigned int* height) {
     if (!g_uefi_framebuffer || !g_uefi_framebuffer_xrgb) return -1;
-    if (address) *address = (unsigned int)g_uefi_framebuffer;
+    if (address) *address = g_uefi_framebuffer_physical;   /* physical */
     if (pitch) *pitch = g_uefi_framebuffer_pitch;
     if (width) *width = g_uefi_framebuffer_width;
     if (height) *height = g_uefi_framebuffer_height;

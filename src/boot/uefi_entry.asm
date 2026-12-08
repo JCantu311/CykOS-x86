@@ -25,6 +25,13 @@ extern __bss_end
 %define E820_COUNT_ADDR       0x000004FC
 %define E820_MAP_ADDR         0x00000500
 %define E820_LIMIT            64 ; E820_ENTRY_LIMIT in src/kernel/e820.h
+; GRUB knows nothing of the kernel's stack (0x180000-0x400000) and heap
+; (0x400000-0x800000): the Multiboot information and the live disk image
+; module may lie there. They are moved out before either is used.
+%define KERNEL_STACK_BOTTOM   0x00180000
+%define KERNEL_HEAP_END       0x00800000 ; HEAP_MAX_ADDR in src/kernel/heap.h
+%define LIVE_RAMDISK_BASE     0x02000000 ; as in src/storage/ext2.c
+%define MB_INFO_COPY_SIZE     16384
 
 multiboot_entry:
     cli
@@ -43,7 +50,6 @@ multiboot_entry:
     mov fs, ax
     mov gs, ax
     mov ss, ax
-    mov esp, 0x00400000
 
     ; GRUB zeroes the BSS segment already; clear it here too so the kernel
     ; does not depend on that (it lives in its own segment at 0x10000).
@@ -53,8 +59,13 @@ multiboot_entry:
     xor eax, eax
     rep stosb
 
+    ; A stack in the BSS until the boot data is out of the kernel's way.
+    mov esp, boot_stack_top
+    call mb_copy_info
     call mb_copy_memory_map
     call mb_find_image_module
+    call mb_relocate_module
+    mov esp, 0x00400000
 
     call require_sse2
 
@@ -197,6 +208,98 @@ mb_find_image_module:
     popad
     ret
 
+; ---------------------------------------------------------------------------
+; Keeps a copy of the Multiboot2 information in the BSS (the kernel reads its
+; framebuffer tag after the heap is in use).
+; ---------------------------------------------------------------------------
+mb_copy_info:
+    pushad
+    mov esi, [multiboot_info_pointer]
+    test esi, esi
+    jz .done
+    mov ecx, [esi]
+    cmp ecx, MB_INFO_COPY_SIZE
+    ja .done
+    mov edi, mb_info_copy
+    rep movsb
+    mov dword [multiboot_info_pointer], mb_info_copy
+.done:
+    popad
+    ret
+
+; ---------------------------------------------------------------------------
+; Moves the live disk image module to LIVE_RAMDISK_BASE (where ext2 copies it
+; anyway) when it overlaps the kernel's stack or heap.
+; ---------------------------------------------------------------------------
+mb_relocate_module:
+    pushad
+    cmp dword [MULTIBOOT_INFO_ADDR], MULTIBOOT_DISK_MAGIC
+    jne .done
+    mov esi, [MULTIBOOT_INFO_ADDR + 4]  ; start
+    mov ecx, [MULTIBOOT_INFO_ADDR + 8]  ; bytes
+    mov eax, esi
+    add eax, ecx                        ; end
+    jc .done
+    cmp esi, KERNEL_HEAP_END
+    jae .done                           ; above the heap
+    cmp eax, KERNEL_STACK_BOTTOM
+    jbe .done                           ; below the stack
+    mov edx, LIVE_RAMDISK_BASE
+    add edx, ecx                        ; end of the destination
+    jc .done
+    call mb_ramdisk_usable
+    jc .done                            ; nowhere to go: ext2 reports it
+    ; The source starts below the destination: copy from the end down, as
+    ; the two may overlap.
+    lea esi, [esi + ecx - 1]
+    mov edi, LIVE_RAMDISK_BASE
+    lea edi, [edi + ecx - 1]
+    std
+    rep movsb
+    cld
+    mov dword [MULTIBOOT_INFO_ADDR + 4], LIVE_RAMDISK_BASE
+.done:
+    popad
+    ret
+
+; CF clear when [LIVE_RAMDISK_BASE, EDX) lies in one usable memory map entry.
+mb_ramdisk_usable:
+    push eax
+    push ecx
+    push esi
+    mov ecx, [E820_COUNT_ADDR]
+    mov esi, E820_MAP_ADDR
+.next:
+    test ecx, ecx
+    jz .no
+    cmp dword [esi + 16], 1             ; usable RAM
+    jne .skip
+    cmp dword [esi + 4], 0              ; starts above 4 GiB
+    jne .skip
+    mov eax, [esi]
+    cmp eax, LIVE_RAMDISK_BASE
+    ja .skip
+    cmp dword [esi + 12], 0
+    jne .yes                            ; 4 GiB or longer
+    add eax, [esi + 8]
+    jc .yes
+    cmp eax, edx
+    jae .yes
+.skip:
+    add esi, 24
+    dec ecx
+    jmp .next
+.no:
+    stc
+    jmp .ret
+.yes:
+    clc
+.ret:
+    pop esi
+    pop ecx
+    pop eax
+    ret
+
 align 8
 mb_gdt:
     dq 0
@@ -254,3 +357,9 @@ require_sse2:
     jmp .stop
 .message:
     db "CykOS requires a CPU with SSE2 (Pentium 4 / Athlon 64 or newer). System halted.", 0
+
+section .bss
+alignb 16
+mb_info_copy: resb MB_INFO_COPY_SIZE
+boot_stack: resb 4096
+boot_stack_top:

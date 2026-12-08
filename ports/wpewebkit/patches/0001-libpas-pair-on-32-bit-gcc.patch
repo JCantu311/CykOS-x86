@@ -1,0 +1,32 @@
+diff --git a/Source/bmalloc/libpas/src/libpas/pas_utils.h b/Source/bmalloc/libpas/src/libpas/pas_utils.h
+index 433b26f0..6b4f3cf8 100644
+--- a/Source/bmalloc/libpas/src/libpas/pas_utils.h
++++ b/Source/bmalloc/libpas/src/libpas/pas_utils.h
+@@ -950,11 +950,17 @@ static inline uintptr_t pas_pair_high(pas_pair pair)
+ 
+ #else
+ 
++#if defined(__SIZEOF_INT128__)
+ typedef __uint128_t pas_pair;
++#else
++/* 32-bit targets without a 128-bit type: both halves in one 64-bit word,
++ * which the __atomic builtins handle (CMPXCHG8B on x86). */
++typedef uint64_t pas_pair;
++#endif
+ 
+ static inline pas_pair pas_pair_create(uintptr_t low, uintptr_t high)
+ {
+-    return ((pas_pair)low) | ((pas_pair)(high) << 64);
++    return ((pas_pair)low) | ((pas_pair)(high) << (sizeof(uintptr_t) * 8));
+ }
+ 
+ static inline uintptr_t pas_pair_low(pas_pair pair)
+@@ -964,7 +970,7 @@ static inline uintptr_t pas_pair_low(pas_pair pair)
+ 
+ static inline uintptr_t pas_pair_high(pas_pair pair)
+ {
+-    return pair >> 64;
++    return pair >> (sizeof(uintptr_t) * 8);
+ }
+ 
+ #endif

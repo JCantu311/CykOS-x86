@@ -187,9 +187,10 @@ static int xhci_handoff_legacy(unsigned int base, unsigned int hccparams) {
     return 0;
 }
 
-int xhci_init(unsigned int capability_base) {
+int xhci_init(unsigned long long physical_base) {
     g_ready = 0;
-    if (!capability_base || paging_map_mmio_range(capability_base, 0x20000u) != 0) return -1;
+    unsigned int capability_base = physical_base ? (unsigned int)paging_ioremap(physical_base, 0x20000u) : 0;
+    if (!capability_base) return -1;
     if (!g_dma_state) {
         unsigned int allocation = (unsigned int)malloc(sizeof(xhci_dma_state_t) + 63u);
         if (!allocation) return -1;
@@ -219,12 +220,11 @@ int xhci_init(unsigned int capability_base) {
     if (scratch_count > XHCI_MAX_SCRATCHPADS) return -1;
 
     if (xhci_handoff_legacy(capability_base, hcc1) != 0) return -1;
-    g_op = (volatile unsigned int*)(capability_base + cap_length);
-    g_runtime = (volatile unsigned int*)(capability_base + rtsoff);
-    g_doorbells = (volatile unsigned int*)(capability_base + dboff);
-    if (paging_map_mmio_range((unsigned int)g_op, 0x1000u) != 0 ||
-        paging_map_mmio_range((unsigned int)g_runtime, 0x1000u) != 0 ||
-        paging_map_mmio_range((unsigned int)g_doorbells, 0x1000u) != 0) return -1;
+    /* Within the first 128 KiB these share the mapping above. */
+    g_op = (volatile unsigned int*)paging_ioremap(physical_base + cap_length, 0x1000u);
+    g_runtime = (volatile unsigned int*)paging_ioremap(physical_base + rtsoff, 0x1000u);
+    g_doorbells = (volatile unsigned int*)paging_ioremap(physical_base + dboff, 0x1000u);
+    if (!g_op || !g_runtime || !g_doorbells) return -1;
 
     g_op[0] &= ~1u;
     if (xhci_wait_reg(&g_op[1], 1u, 1u, 1000u) != 0) return -1;

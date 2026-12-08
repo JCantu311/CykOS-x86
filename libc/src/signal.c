@@ -1,92 +1,91 @@
 #include <signal.h>
 #include <errno.h>
 #include <string.h>
-#include <stdlib.h>
+#include "syscall.h"
 
-/* Minimal signal() / sigaction() stubs for CykOS.
- * CykOS currently has no kernel-level signal delivery.
- * These are needed to compile programs like GCC/TCC that
- * register cleanup handlers with signal(SIGINT, ...) etc.
- */
+#define SIGNAL_STRINGIFY_INNER(value) #value
+#define SIGNAL_STRINGIFY(value) SIGNAL_STRINGIFY_INNER(value)
 
-static sighandler_t g_handlers[32];
-static int g_handlers_init = 0;
+static void __attribute__((naked, noreturn, used)) __cykos_sigreturn(void) {
+    __asm__ volatile("movl $" SIGNAL_STRINGIFY(SYS_SIGRETURN) ", %eax\n\tint $0x80\n\tud2");
+}
 
-static void signal_ensure_init(void) {
-    if (!g_handlers_init) {
-        g_handlers_init = 1;
-        for (int i = 0; i < 32; i++)
-            g_handlers[i] = SIG_DFL;
-    }
+static int signal_syscall_result(int result) {
+    if (__syscall_is_error(result))
+        return __syscall_fail(result, EINVAL);
+    return result;
 }
 
 sighandler_t signal(int signum, sighandler_t handler) {
-    signal_ensure_init();
-    if (signum < 1 || signum >= 32 || signum == SIGKILL) {
-        errno = EINVAL;
+    struct sigaction action;
+    struct sigaction old_action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = handler;
+    action.sa_flags = SA_RESTART;
+    action.sa_restorer = __cykos_sigreturn;
+    if (sigaction(signum, &action, &old_action) < 0)
         return SIG_ERR;
-    }
-    sighandler_t old = g_handlers[signum];
-    g_handlers[signum] = handler;
-    return old;
+    return old_action.sa_handler;
 }
 
-int sigaction(int signum, const struct sigaction* act,
-              struct sigaction* oldact)
-{
-    signal_ensure_init();
-    if (signum < 1 || signum >= 32 || signum == SIGKILL) {
+int sigaction(int signum, const struct sigaction* action,
+              struct sigaction* old_action) {
+    if (signum < 1 || signum >= NSIG || signum == SIGKILL || signum == SIGSTOP) {
         errno = EINVAL;
         return -1;
     }
-    if (oldact) {
-        memset(oldact, 0, sizeof(*oldact));
-        oldact->sa_handler = g_handlers[signum];
+
+    struct sigaction local_action;
+    if (action) {
+        local_action = *action;
+        if (local_action.sa_handler != SIG_DFL &&
+            local_action.sa_handler != SIG_IGN && !local_action.sa_restorer)
+            local_action.sa_restorer = __cykos_sigreturn;
+        action = &local_action;
     }
-    if (act) {
-        g_handlers[signum] = act->sa_handler;
-    }
-    return 0;
+
+    return signal_syscall_result(__syscall3(
+        SYS_SIGACTION, signum, (int)action, (int)old_action));
 }
 
 int raise(int sig) {
-    signal_ensure_init();
-    if (sig < 1 || sig >= 32) {
+    if (sig < 1 || sig >= NSIG) {
         errno = EINVAL;
         return -1;
     }
-    if (sig == SIGABRT) {
-        abort();
-    }
-    sighandler_t h = g_handlers[sig];
-    if (h == SIG_DFL || h == SIG_IGN) return 0;
-    h(sig);
-    return 0;
+    return signal_syscall_result(__syscall2(SYS_TKILL,
+        __syscall0(SYS_GETTID), sig));
 }
 
 int sigemptyset(sigset_t* set) {
-    if (!set) return -1;
+    if (!set) {
+        errno = EINVAL;
+        return -1;
+    }
     *set = 0;
     return 0;
 }
 
 int sigfillset(sigset_t* set) {
-    if (!set) return -1;
+    if (!set) {
+        errno = EINVAL;
+        return -1;
+    }
     *set = ~(sigset_t)0;
     return 0;
 }
 
 int sigaddset(sigset_t* set, int signum) {
-    if (!set || signum < 1 || signum >= 32) {
+    if (!set || signum < 1 || signum >= NSIG) {
         errno = EINVAL;
         return -1;
     }
-    *set |= (1u << signum);
+    *set |= 1u << signum;
     return 0;
 }
 
 int sigdelset(sigset_t* set, int signum) {
-    if (!set || signum < 1 || signum >= 32) {
+    if (!set || signum < 1 || signum >= NSIG) {
         errno = EINVAL;
         return -1;
     }
@@ -95,7 +94,7 @@ int sigdelset(sigset_t* set, int signum) {
 }
 
 int sigismember(const sigset_t* set, int signum) {
-    if (!set || signum < 1 || signum >= 32) {
+    if (!set || signum < 1 || signum >= NSIG) {
         errno = EINVAL;
         return -1;
     }
@@ -103,13 +102,40 @@ int sigismember(const sigset_t* set, int signum) {
 }
 
 int sigprocmask(int how, const sigset_t* set, sigset_t* oldset) {
-    (void)how; (void)set;
-    if (oldset) *oldset = 0;
-    return 0;
+    return signal_syscall_result(__syscall3(
+        SYS_SIGPROCMASK, how, (int)set, (int)oldset));
 }
 
 int kill(pid_t pid, int sig) {
-    (void)pid;
-    if (sig == 0) return 0;
-    return raise(sig);
+    if (sig < 0 || sig >= NSIG) {
+        errno = EINVAL;
+        return -1;
+    }
+    return signal_syscall_result(__syscall2(SYS_KILL, (int)pid, sig));
+}
+
+int sigaltstack(const stack_t* ss, stack_t* old) {
+    static stack_t g_stack = { NULL, SS_DISABLE, 0 };
+    if (old) *old = g_stack;
+    if (ss) {
+        if (!(ss->ss_flags & SS_DISABLE) && ss->ss_size < MINSIGSTKSZ) {
+            errno = ENOMEM;
+            return -1;
+        }
+        g_stack = *ss;
+    }
+    return 0;
+}
+
+int sigpending(sigset_t* set) {
+    return signal_syscall_result(__syscall1(SYS_SIGPENDING, (int)set));
+}
+
+int sigsuspend(const sigset_t* mask) {
+    return signal_syscall_result(__syscall1(SYS_SIGSUSPEND, (int)mask));
+}
+
+int pthread_sigmask(int how, const sigset_t* set, sigset_t* oldset) {
+    int result = sigprocmask(how, set, oldset);
+    return result == 0 ? 0 : errno;
 }

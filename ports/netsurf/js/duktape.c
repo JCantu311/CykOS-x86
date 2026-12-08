@@ -77,6 +77,10 @@ typedef struct duk_heap {
 	JSAtom fin_atom;        /* hidden property holding a finalizer */
 	int depth;              /* calls into JavaScript in progress */
 	bool in_jobs, reaping;
+	/* Promises rejected without a handler yet, reported once the job
+	 * queue is empty if still unhandled. */
+	struct { JSValue promise, reason; } rejected[16];
+	int nrejected;
 } duk_heap;
 
 #define MIRROR_MAX 4
@@ -446,7 +450,36 @@ static JSValue dukfunc_call(JSContext *jc, JSValueConst func_obj, JSValueConst t
 	struct dukfunc *f = JS_GetOpaque(func_obj, dukfunc_class_id);
 	duk_context *c = JS_GetContextOpaque(jc);
 	if (f == NULL || c == NULL) return JS_ThrowTypeError(jc, "not a function");
-	return invoke_c(c, f->fn, f->nargs, this_val, argc, argv, (flags & JS_CALL_FLAG_CONSTRUCTOR) != 0);
+	if (!(flags & JS_CALL_FLAG_CONSTRUCTOR))
+		return invoke_c(c, f->fn, f->nargs, this_val, argc, argv, false);
+
+	/* new F(...): as in Duktape, `this` is a new object inheriting from
+	 * new.target.prototype (this_val is new.target here), and the result
+	 * is that object unless F returns another one. */
+	JSValue proto = JS_GetPropertyStr(jc, this_val, "prototype");
+	if (JS_IsException(proto)) return proto;
+	JSValue obj = JS_NewObjectClass(jc, dukobj_class_id);
+	if (JS_IsException(obj)) {
+		JS_FreeValue(jc, proto);
+		return obj;
+	}
+	struct dukobj *d = calloc(1, sizeof(*d));
+	if (d == NULL) {
+		JS_FreeValue(jc, proto);
+		JS_FreeValue(jc, obj);
+		return JS_ThrowOutOfMemory(jc);
+	}
+	d->heap = c->heap;
+	JS_SetOpaque(obj, d);
+	if (JS_IsObject(proto)) JS_SetPrototype(jc, obj, proto);
+	JS_FreeValue(jc, proto);
+	JSValue r = invoke_c(c, f->fn, f->nargs, obj, argc, argv, true);
+	if (JS_IsException(r) || JS_IsObject(r)) {
+		JS_FreeValue(jc, obj);
+		return r;
+	}
+	JS_FreeValue(jc, r);
+	return obj;
 }
 
 /* ---- contexts --------------------------------------------------------------- */
@@ -520,23 +553,70 @@ static void reap_threads(duk_heap *h)
 	if (freed) JS_RunGC(h->rt);
 }
 
+static void rejection_tracker(JSContext *jc, JSValueConst promise, JSValueConst reason,
+			      bool is_handled, void *opaque)
+{
+	duk_heap *h = opaque;
+	if (is_handled) {
+		for (int i = 0; i < h->nrejected; i++) {
+			if (JS_VALUE_GET_PTR(h->rejected[i].promise) != JS_VALUE_GET_PTR(promise)) continue;
+			JS_FreeValueRT(h->rt, h->rejected[i].promise);
+			JS_FreeValueRT(h->rt, h->rejected[i].reason);
+			h->rejected[i] = h->rejected[--h->nrejected];
+			return;
+		}
+		return;
+	}
+	if (h->nrejected == (int)(sizeof(h->rejected) / sizeof(h->rejected[0]))) return;
+	h->rejected[h->nrejected].promise = JS_DupValue(jc, promise);
+	h->rejected[h->nrejected].reason = JS_DupValue(jc, reason);
+	h->nrejected++;
+}
+
+/* Prints a value with its stack, if it has one, after PREFIX. */
+static void report_error(JSContext *jc, const char *prefix, JSValueConst e)
+{
+	const char *s = JS_ToCString(jc, e);
+	JSValue st = JS_IsObject(e) ? JS_GetPropertyStr(jc, e, "stack") : JS_UNDEFINED;
+	const char *ss = JS_IsString(st) ? JS_ToCString(jc, st) : NULL;
+	fprintf(stderr, "netsurf: %s: %s\n%s", prefix, s ? s : "?", ss ? ss : "");
+	if (ss) JS_FreeCString(jc, ss);
+	if (s) JS_FreeCString(jc, s);
+	JS_FreeValue(jc, st);
+	if (JS_HasException(jc)) JS_FreeValue(jc, JS_GetException(jc));
+}
+
+static void report_rejections(duk_heap *h)
+{
+	while (h->nrejected > 0) {
+		int i = --h->nrejected;
+		report_error(h->main->jc, "uncaught (in promise)", h->rejected[i].reason);
+		JS_FreeValueRT(h->rt, h->rejected[i].promise);
+		JS_FreeValueRT(h->rt, h->rejected[i].reason);
+	}
+}
+
 static void run_jobs(duk_heap *h)
 {
 	JSContext *jc;
 	if (h->in_jobs) return;
 	h->in_jobs = true;
+	/* Jobs run script code: count them as a call into JavaScript so the
+	 * time limit of the call that queued them applies (a promise chain
+	 * that keeps queueing itself would otherwise never stop). */
+	h->depth++;
 	for (;;) {
 		int r = JS_ExecutePendingJob(h->rt, &jc);
 		if (r == 0) break;
 		if (r < 0) {
 			JSValue e = JS_GetException(jc);
-			const char *s = JS_ToCString(jc, e);
-			fprintf(stderr, "netsurf: uncaught error in a JavaScript job: %s\n", s ? s : "?");
-			if (s) JS_FreeCString(jc, s);
+			report_error(jc, "uncaught error in a JavaScript job", e);
 			JS_FreeValue(jc, e);
 		}
 	}
+	h->depth--;
 	h->in_jobs = false;
+	report_rejections(h);
 }
 
 duk_context *duk_create_heap(duk_alloc_function alloc_func, duk_realloc_function realloc_func,
@@ -557,6 +637,7 @@ duk_context *duk_create_heap(duk_alloc_function alloc_func, duk_realloc_function
 	/* Programs get a 1 MiB stack; leave half of it to NetSurf. */
 	JS_SetMaxStackSize(h->rt, 512 * 1024);
 	JS_SetInterruptHandler(h->rt, interrupt_handler, h);
+	JS_SetHostPromiseRejectionTracker(h->rt, rejection_tracker, h);
 
 	JSClassDef objdef = { .class_name = "Object", .finalizer = dukobj_finalizer };
 	JSClassDef fundef = { .class_name = "Function", .finalizer = dukfunc_finalizer, .call = dukfunc_call };
@@ -586,6 +667,11 @@ void duk_destroy_heap(duk_context *ctx)
 	duk_heap *h = ctx->heap;
 	for (duk_context *t = h->threads; t != NULL; t = t->next) t->dead = true;
 	reap_threads(h);
+	for (int i = 0; i < h->nrejected; i++) {
+		JS_FreeValueRT(h->rt, h->rejected[i].promise);
+		JS_FreeValueRT(h->rt, h->rejected[i].reason);
+	}
+	h->nrejected = 0;
 	free_thread_ctx(h->main);
 	JS_RunGC(h->rt);
 	JS_FreeAtomRT(h->rt, h->fin_atom);
@@ -1169,6 +1255,9 @@ duk_idx_t duk_push_c_function(duk_context *ctx, duk_c_function func, duk_idx_t n
 	d->fn = func;
 	d->nargs = nargs;
 	JS_SetOpaque(f, d);
+	/* Duktape's C functions can all be called with new (and extended:
+	 * class X extends HTMLElement). */
+	JS_SetConstructorBit(ctx->jc, f, true);
 	JS_DefinePropertyValueStr(ctx->jc, f, "length", JS_NewInt32(ctx->jc, nargs < 0 ? 0 : nargs),
 				  JS_PROP_CONFIGURABLE);
 	push_val(ctx, f);
@@ -1195,6 +1284,30 @@ void *duk_push_buffer(duk_context *ctx, duk_size_t size, duk_bool_t dynamic)
 	uint8_t *p = JS_GetArrayBuffer(ctx->jc, &got, ab);
 	push_val(ctx, ab);
 	return p;
+}
+
+/* The memory of an ArrayBuffer made from a malloc() block. */
+static void *owned_buffer_realloc(JSRuntime *rt, void *opaque, void *ptr, size_t size)
+{
+	(void)rt;
+	(void)opaque;
+	if (size == 0) {
+		free(ptr);
+		return NULL;
+	}
+	return realloc(ptr, size);
+}
+
+void duk_cykos_push_owned_buffer(duk_context *ctx, void *buf, duk_size_t size)
+{
+	/* No throw: callers may run outside a protected call. */
+	JSValue ab = JS_NewArrayBuffer(ctx->jc, buf, size, 0, owned_buffer_realloc, NULL, false);
+	if (JS_IsException(ab)) {
+		free(buf);
+		JS_FreeValue(ctx->jc, JS_GetException(ctx->jc));
+		ab = JS_UNDEFINED;
+	}
+	push_val(ctx, ab);
 }
 
 void duk_push_buffer_object(duk_context *ctx, duk_idx_t idx_buffer, duk_size_t byte_offset,

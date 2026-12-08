@@ -1,6 +1,10 @@
 #ifndef _CYKOS_SYSCALL_H
 #define _CYKOS_SYSCALL_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* CykOS system call numbers: the single definition of the int 0x80 ABI.
  * Shared by the kernel (src/kernel/syscall.h), the C library, C programs and
  * ports. Arguments go in ebx, ecx, edx, esi; the result returns in eax.
@@ -18,6 +22,7 @@
 #define SYS_CHDIR         12 /* POSIX chdir(path) */
 #define SYS_LSEEK         19 /* POSIX lseek(fd, offset, whence) */
 #define SYS_GETPID        20 /* POSIX getpid() */
+#define SYS_GETPPID       64 /* POSIX getppid() */
 #define SYS_DUP           41 /* POSIX dup(oldfd) */
 #define SYS_PIPE          42 /* POSIX pipe(pipefd[2]) */
 #define SYS_UMASK         60 /* POSIX umask(mask) */
@@ -74,6 +79,14 @@
 #define SYS_MMAP          211 /* Anonymous virtual memory mapping */
 #define SYS_MUNMAP        212 /* Unmap virtual memory range */
 #define SYS_LISTDIR       213 /* List directory entries into user buffer */
+#define SYS_LISTDIR_FROM  214 /* The same, starting at entry arg4 */
+#define SYS_THREAD_CREATE 215 /* (eip, esp, tls_base): start a thread; returns its TID */
+#define SYS_THREAD_EXIT   216 /* (clear_tid): store 0 there, futex-wake it, end the thread */
+#define SYS_FUTEX         217 /* (addr, op, value, timeout_ms): FUTEX_WAIT 0 / FUTEX_WAKE 1 */
+#define SYS_GETTID        218 /* thread ID (the PID for a process's first thread) */
+#define SYS_MPROTECT      125 /* (addr, length, prot), as Linux i386 */
+#define SYS_MADVISE       219 /* (addr, length, advice), as Linux i386 */
+#define SYS_MEMINFO       243 /* (unsigned[2]): physical pages, free pages */
 #define SYS_CHMOD         15
 #define SYS_CHOWN         182
 #define SYS_ACCESS        33
@@ -126,5 +139,28 @@
 #define SYS_RECVMSG       372 /* Linux recvmsg(fd, msghdr*, flags) */
 #define SYS_MEMFD_CREATE  356 /* Linux memfd_create(name, flags) -> fd of an empty shared memory
                                  object */
+#define SYS_SIGACTION    244 /* (signal, action*, old_action*) */
+#define SYS_SIGPROCMASK  245 /* (how, set*, old_set*) */
+#define SYS_SIGPENDING   246 /* (set*) */
+#define SYS_SIGSUSPEND   247 /* (mask*) */
+#define SYS_SIGRETURN    248 /* Restores the interrupted user context */
+#define SYS_TKILL        249 /* (tid, signal): thread-directed signal */
+#define SYS_KILL         250 /* (pid, signal): process-directed signal */
+#define SYS_TLS_MODULE_INFO 251 /* (module_id, cykos_tls_module_info_t*) */
+
+typedef struct {
+    unsigned int image;
+    unsigned int file_size;
+    unsigned int memory_size;
+    unsigned int alignment;
+} cykos_tls_module_info_t;
+
+#define CYKOS_TLS_MAIN_MODULE 1u
+#define CYKOS_TLS_DSO_MODULE_BASE 2u
+#define CYKOS_TLS_MAX_DSO_MODULES 8u
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _CYKOS_SYSCALL_H */

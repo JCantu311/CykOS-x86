@@ -515,7 +515,9 @@ int pty_ioctl(int id, int master, unsigned int request, void* arg, unsigned int 
         case TIOCCYKINTR:
             /* The session leader is spared by the interrupt keys (there is no
              * signal delivery); it polls this count to stop what it is doing,
-             * as a shell running a loop does. */
+             * as a shell running a loop does. Only the leader may read (and so
+             * clear) it: another program could otherwise hide a ^C from it. */
+            if (master || !p->leader || caller != p->leader) return -EACCES;   /* -EPERM is -1: libc reads it as EIO */
             *(unsigned int*)arg = p->interrupts;
             p->interrupts = 0;
             return 0;

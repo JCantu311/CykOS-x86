@@ -431,3 +431,11 @@ FodyWeavers.xsd
 
 # Official VS Code C# Dev Kit Extension exclusion
 #*.lscache
+
+# i686-cykos cross toolchain (built by toolchain/build-cross-toolchain.sh)
+toolchain/cross/
+# Over GitHub's 100 MB file limit; build-cross-toolchain.sh downloads it.
+toolchain/src/gcc-16.2.0.tar.xz
+toolchain/native-root/
+toolchain/ports-root/
+HANDOFF.md

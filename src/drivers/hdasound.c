@@ -750,16 +750,17 @@ static int hdasound_init(void) {
 
     unsigned int bar0 = pci_read_config_dword(bus, slot, func, PCI_BAR0);
     unsigned int bar1 = pci_read_config_dword(bus, slot, func, PCI_BAR1);
-    if ((bar0 & 1u) || (((bar0 >> 1) & 3u) == 2u && bar1 != 0)) {
-        print_color_string("[SOUND] HDA: registers are not in 32-bit memory space.\n", VGA_YELLOW);
+    if (bar0 & 1u) {
+        print_color_string("[SOUND] HDA: registers are not in memory space.\n", VGA_YELLOW);
         return 0;
     }
-    unsigned int base = bar0 & ~0xFu;
-    if (!base || paging_map_mmio_range(base, 0x4000u) != 0) {
+    unsigned long long base = bar0 & ~0xFu;
+    if (((bar0 >> 1) & 3u) == 2u) base |= (unsigned long long)bar1 << 32;   /* 64-bit BAR */
+    g_mmio = base ? (volatile unsigned char*)paging_ioremap(base, 0x4000u) : 0;
+    if (!g_mmio) {
         print_color_string("[SOUND] HDA: cannot map controller registers.\n", VGA_YELLOW);
         return 0;
     }
-    g_mmio = (volatile unsigned char*)base;
     unsigned short cmd = pci_read_config_word(bus, slot, func, PCI_COMMAND);
     pci_write_config_word(bus, slot, func, PCI_COMMAND, (unsigned short)(cmd | 0x0406u) /* memory, bus master, no INTx: polled */);
 

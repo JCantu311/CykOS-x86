@@ -38,17 +38,24 @@ static void run_legacy_array(cykos_init_fn* begin, cykos_init_fn* end) {
     }
 }
 
+static void run_finalizers(void) {
+    run_fini_array();
+    run_legacy_array(__dtors_start, __dtors_end);
+}
+
 __attribute__((section(".entry"), used))
 int _start(int argc, char** argv, char** envp) {
     if (envp) {
         __cykos_init_env(envp);
     }
+    /* Registered first, so exit() runs the destructors after every
+     * atexit() handler and C++ static destructor, whether the program
+     * returns from main or calls exit(). */
+    atexit(run_finalizers);
     run_init_array(__preinit_array_start, __preinit_array_end);
     run_init_array(__init_array_start, __init_array_end);
     run_legacy_array(__ctors_start, __ctors_end);
     int ret = main(argc, argv, envp ? envp : environ);
-    run_fini_array();
-    run_legacy_array(__dtors_start, __dtors_end);
     exit(ret);
     return ret;
 }

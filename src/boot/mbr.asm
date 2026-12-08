@@ -9,11 +9,27 @@ start:
     mov sp, 0x7C00
     sti
     mov [boot_drive], dl
+    mov ah, 0x41                    ; INT 13h extensions present?
+    mov bx, 0x55AA
+    int 0x13
+    jc disk_error
+    cmp bx, 0xAA55
+    jne disk_error
+    mov byte [retries], 3
+.read:
+    mov word [dap+2], 16            ; the BIOS may change it on failure
     mov si, dap
     mov ah, 0x42
     mov dl, [boot_drive]
     int 0x13
-    jc disk_error
+    jnc .loaded
+    xor ah, ah                      ; reset the drive and try again
+    mov dl, [boot_drive]
+    int 0x13
+    dec byte [retries]
+    jnz .read
+    jmp disk_error
+.loaded:
     mov dl, [boot_drive]
     jmp 0x0000:0x8000
 disk_error:
@@ -31,6 +47,7 @@ disk_error:
     hlt
     jmp .halt
 boot_drive: db 0
+retries: db 0
 align 4
 dap:
     db 0x10, 0

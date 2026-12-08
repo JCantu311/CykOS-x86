@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 #define MAX_ENV_VARS 64
 
@@ -176,6 +177,27 @@ int mkostemp(char* tmpl, int flags) {
     }
     errno = EEXIST;
     return -1;
+}
+
+/* mkdtemp(): a new directory, mode 0700, named from tmpl's XXXXXX. */
+char* mkdtemp(char* tmpl) {
+    if (!tmpl) { errno = EINVAL; return NULL; }
+    size_t len = strlen(tmpl);
+    if (len < 6 || strcmp(tmpl + len - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    for (int attempt = 0; attempt < 100; attempt++) {
+        unsigned int n = g_mkstemp_seq++;
+        for (int i = 5; i >= 0; i--) {
+            tmpl[len - 6 + (size_t)i] = (char)('0' + (n % 10u));
+            n /= 10u;
+        }
+        if (mkdir(tmpl, 0700) == 0) return tmpl;
+        if (errno != EEXIST) return NULL;
+    }
+    errno = EEXIST;
+    return NULL;
 }
 
 char* mktemp(char* tmpl) {

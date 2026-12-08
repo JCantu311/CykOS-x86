@@ -7,20 +7,57 @@ OUTPUT_FORMAT("elf32-i386")
 OUTPUT_ARCH(i386)
 ENTRY(_start)
 
+/* Code and read-only data load read/execute, everything after them
+ * read/write; the TLS template is also described by its own header. */
+PHDRS
+{
+    text  PT_LOAD FILEHDR PHDRS FLAGS(5);   /* headers mapped: __ehdr_start */
+    data  PT_LOAD FLAGS(6);
+    tls   PT_TLS FLAGS(4);
+    stack PT_GNU_STACK FLAGS(6);
+}
+
 SECTIONS
 {
-    . = 0x04000000;
+    . = 0x04000000 + SIZEOF_HEADERS;
 
     .text ALIGN(4096) : {
         *(.entry)
         *(.text .text.*)
-    }
+    } :text
 
     .rodata ALIGN(4096) : {
         *(.rodata .rodata.*)
     }
 
-    .data ALIGN(4096) : {
+    /* C++ exception handling: crtbegin.o registers this section's frame
+     * descriptions with the libgcc unwinder and crtend.o terminates it.
+     * Programs without crtbegin.o just carry their unwind tables. */
+    .eh_frame : {
+        KEEP(*(.eh_frame))
+        *(.eh_frame.*)
+    }
+    .gcc_except_table : {
+        *(.gcc_except_table .gcc_except_table.*)
+    }
+
+    /* Thread-local storage template (the PT_TLS segment): .tdata holds
+     * initial values, .tbss the zero-filled rest. The kernel copies it for
+     * the first thread and libc for each new one. It opens the writable
+     * segment, and .data first skips .tbss's size, so the whole template
+     * lies inside a loaded segment. -fdata-sections objects (libstdc++)
+     * use the .tdata.* / .tbss.* names. */
+    . = ALIGN(4096);   /* the writable segment starts on its own page */
+    .tdata : {
+        *(.tdata .tdata.* .gnu.linkonce.td.*)
+    } :data :tls
+    .tbss : {
+        *(.tbss .tbss.* .gnu.linkonce.tb.*)
+        *(.tcommon)
+    } :data :tls
+
+    .data : {
+        . += SIZEOF(.tbss);
         __preinit_array_start = .;
         KEEP(*(.preinit_array))
         __preinit_array_end = .;
@@ -40,7 +77,7 @@ SECTIONS
         __dtors_end = .;
         *(.data .data.*)
         *(.got .got.* .got.plt)
-    }
+    } :data
 
     .bss ALIGN(4096) : {
         *(COMMON)
@@ -50,6 +87,5 @@ SECTIONS
     /DISCARD/ : {
         *(.comment)
         *(.note*)
-        *(.eh_frame*)
     }
 }

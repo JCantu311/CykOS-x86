@@ -8,3 +8,4 @@ SOUNDTEST static
 LUA static
 DLTEST dynamic
 HIGHTEST high
+THREADTEST high

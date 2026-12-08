@@ -1,9 +1,12 @@
 #ifndef _LANGINFO_H
 #define _LANGINFO_H
 
-/* Locale information (POSIX nl_langinfo). The C library has one locale,
- * "C"/"POSIX", with a single-byte ASCII character set; nl_langinfo()
- * returns that locale's values. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Locale information (POSIX nl_langinfo). Every locale formats like "C";
+ * CODESET is "UTF-8" unless LC_CTYPE is "C" (see setlocale). */
 
 typedef int nl_item;
 
@@ -22,5 +25,9 @@ enum {
 };
 
 char* nl_langinfo(nl_item item);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _LANGINFO_H */

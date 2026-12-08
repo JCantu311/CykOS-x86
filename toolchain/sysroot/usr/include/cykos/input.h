@@ -15,6 +15,10 @@
 #ifndef CYKOS_INPUT_H
 #define CYKOS_INPUT_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #define CYK_INPUT_DEVICE "/dev/input"
 
 typedef struct {
@@ -164,5 +168,9 @@ typedef struct {
 #define CYK_KEY_PREVIOUSSONG 165
 #define CYK_KEY_STOPCD 166
 #define CYK_KEY_MAX 255
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

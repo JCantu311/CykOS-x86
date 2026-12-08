@@ -7,12 +7,14 @@
  * decimal digits with a base-10000 big integer. Only 32-bit division is used,
  * because C programs link without libgcc. Positional arguments (%1$d, %*2$d)
  * are supported. */
+#include <limits.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <wchar.h>
 #include "bignum.h"
 
 /* ---- output targets ---------------------------------------------------- */
@@ -653,21 +655,43 @@ static int format(out_t* o, const char* fmt, va_list ap) {
                 break;
             }
             case 'c': {
-                char ch = (char)v.ll;   /* %lc: wint_t, narrowed */
+                if (length == LEN_L) {           /* %lc: a wint_t, encoded */
+                    char mb[MB_LEN_MAX];
+                    mbstate_t st = {0, 0};
+                    size_t n = wcrtomb(mb, (wchar_t)v.ll, &st);
+                    if (n == (size_t)-1) { o->error = 1; break; }
+                    sp.prec = -1;
+                    fmt_string(o, sp, mb, (int)n);
+                    break;
+                }
+                char ch = (char)v.ll;
                 fmt_string(o, sp, &ch, 1);
                 break;
             }
             case 's': {
-                if (length == LEN_L) {
+                if (length == LEN_L) {           /* %ls: encoded, at most prec bytes */
                     const wchar_t* ws = (const wchar_t*)v.p;
-                    char narrow[256];
-                    int n = 0;
                     if (!ws) { fmt_string(o, sp, "(null)", sp.prec >= 0 && sp.prec < 6 ? sp.prec : 6); break; }
-                    while (ws[n] && n < (int)sizeof(narrow) && (sp.prec < 0 || n < sp.prec)) {
-                        narrow[n] = ws[n] < 256 ? (char)ws[n] : '?';
-                        n++;
+                    mbstate_t st = {0, 0};
+                    size_t total = 0;
+                    for (const wchar_t* p = ws; *p; p++) {
+                        char mb[MB_LEN_MAX];
+                        size_t n = wcrtomb(mb, *p, &st);
+                        if (n == (size_t)-1) { o->error = 1; break; }
+                        if (sp.prec >= 0 && total + n > (size_t)sp.prec) break;
+                        total += n;
                     }
-                    fmt_string(o, sp, narrow, n);
+                    if (o->error) break;
+                    char small[256];
+                    char* buf = total < sizeof(small) ? small : malloc(total + 1);
+                    if (!buf) { o->error = 1; break; }
+                    size_t at = 0;
+                    st.count = 0;
+                    for (const wchar_t* p = ws; *p && at < total; p++)
+                        at += wcrtomb(buf + at, *p, &st);
+                    sp.prec = -1;
+                    fmt_string(o, sp, buf, (int)total);
+                    if (buf != small) free(buf);
                     break;
                 }
                 const char* s = (const char*)v.p;

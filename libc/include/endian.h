@@ -1,6 +1,10 @@
 #ifndef _ENDIAN_H
 #define _ENDIAN_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Byte order (glibc/BSD <endian.h>). CykOS runs on little-endian x86. */
 
 #include <stdint.h>
@@ -28,5 +32,9 @@
 #define htole64(x) ((uint64_t)(x))
 #define be64toh(x) __builtin_bswap64((uint64_t)(x))
 #define le64toh(x) ((uint64_t)(x))
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _ENDIAN_H */

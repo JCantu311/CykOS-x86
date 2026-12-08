@@ -59,6 +59,11 @@ def format_disk(image_path, files_to_add=None, directories_to_add=None):
         directories_to_add = []
 
     default_mb = 256 if os.path.isdir("toolchain/root") else 80
+    # Grow the image with its contents: the files, ext2's 1 KiB blocks and
+    # metadata (about 1/8 more), the boot volume, and 96 MiB to spare.
+    content_mb = sum(len(data) for data in files_to_add.values()) // (1024 * 1024)
+    needed_mb = 1 + 16 + content_mb * 9 // 8 + 96
+    default_mb = max(default_mb, (needed_mb + 63) // 64 * 64)
     TOTAL_SIZE_MB = int(os.environ.get("CYKOS_IMAGE_SIZE_MB", str(default_mb)))
     TOTAL_SECTORS = TOTAL_SIZE_MB * 1024 * 1024 // 512
 
@@ -477,7 +482,7 @@ if __name__ == "__main__":
     # Keep diagnostics and demonstration programs separate from normal apps.
     test_binaries = {
         "HELLO.BIN", "SYSDEMO.BIN", "POSIXTEST.BIN", "SOUNDTEST.BIN", "GFXDEMO.BIN", "NETTEST.BIN", "TERMTEST.BIN", "AUDIOTEST.BIN", "PIPETEST.BIN", "TIMETEST.BIN", "TLSTEST.BIN", "GFXHIRES.BIN", "MOUSETEST.BIN", "FBTEST.BIN", "INPUTTEST.BIN", "SHMTEST.BIN", "UNIXTEST.BIN", "PTYTEST.BIN", "GFXTEST.BIN", "WINTEST.BIN",
-        "IDPROBE.BIN", "SYSTEST.BIN"
+        "IDPROBE.BIN", "SYSTEST.BIN", "THREADTEST.BIN", "CXXTEST.BIN", "CXXTHR.BIN"
     }
 
     # Automatically scan bin/ and apps/bin/ for all user binaries
@@ -638,19 +643,82 @@ if __name__ == "__main__":
             ensure_parent_dirs(dest_path)
             with open(src_path, "rb") as lf:
                 sample_files[dest_path] = lf.read()
+    # libc holds the maths, threads, clock and dlopen functions; -lm,
+    # -lpthread, -lrt and -ldl must still find a library.
+    for lib in ("m", "pthread", "rt", "dl"):
+        sample_files.setdefault(f"usr/lib/lib{lib}.a", b"!<arch>\n")
 
-    # Bundle cross-compiled native toolchain (Binutils + GCC) if present
-    if os.path.isdir("toolchain/root"):
-        tc_count = 0
-        for root_dir, _, files in os.walk("toolchain/root"):
+    # Git, cross-built by ports/git/build.sh into bin/git/stage.
+    git_stage = os.path.join("bin", "git", "stage")
+    if os.path.isdir(git_stage):
+        git_count = 0
+        for root_dir, _, files in os.walk(git_stage):
             for fname in files:
                 fpath = os.path.join(root_dir, fname)
-                rel = os.path.relpath(fpath, "toolchain/root").replace("\\", "/")
+                rel = os.path.relpath(fpath, git_stage).replace("\\", "/")
+                if rel.startswith("usr/share/man/") or rel.startswith("usr/share/doc/"):
+                    continue
+                ensure_parent_dirs(rel)
+                with open(fpath, "rb") as gf:
+                    sample_files[rel] = gf.read()
+                git_count += 1
+        print(f"[makeext2] Bundled {git_count} Git file(s) from {git_stage}.")
+
+    # Bundle the native toolchain (Binutils + GCC): GCC 16 with C++ from
+    # toolchain/build-native-toolchain.sh when it has been built, otherwise
+    # the older C-only GCC in toolchain/root.
+    native_root = "toolchain/native-root" if os.path.isdir("toolchain/native-root/usr/bin") else "toolchain/root"
+    if os.path.isdir(native_root):
+        tc_count = 0
+        for root_dir, _, files in os.walk(native_root):
+            for fname in files:
+                fpath = os.path.join(root_dir, fname)
+                rel = os.path.relpath(fpath, native_root).replace("\\", "/")
                 ensure_parent_dirs(rel)
                 with open(fpath, "rb") as tf:
                     sample_files[rel] = tf.read()
                 tc_count += 1
-        print(f"[makeext2] Bundled {tc_count} toolchain file(s) from toolchain/root.")
+        print(f"[makeext2] Bundled {tc_count} toolchain file(s) from {native_root}.")
+
+    # Programs from the ports in toolchain/ports-root (ports/lib.sh), such
+    # as jsc. Only CykOS executables: the libraries and headers there are
+    # for building, and usr/bin also holds build scripts like icu-config.
+    ports_bin = "toolchain/ports-root/usr/bin"
+    if os.path.isdir(ports_bin):
+        port_count = 0
+        for fname in sorted(os.listdir(ports_bin)):
+            fpath = os.path.join(ports_bin, fname)
+            if not os.path.isfile(fpath):
+                continue
+            with open(fpath, "rb") as pf:
+                data = pf.read()
+            if not data.startswith(b"\x7fELF"):
+                continue
+            rel = f"usr/bin/{fname}"
+            ensure_parent_dirs(rel)
+            sample_files[rel] = data
+            port_count += 1
+        print(f"[makeext2] Bundled {port_count} program(s) from {ports_bin}.")
+
+    # Shared port libraries are loaded by the kernel ELF loader from /USR/LIB.
+    ports_lib = "toolchain/ports-root/usr/lib"
+    if os.path.isdir(ports_lib):
+        library_count = 0
+        for fname in sorted(os.listdir(ports_lib)):
+            if ".so" not in fname:
+                continue
+            fpath = os.path.join(ports_lib, fname)
+            if not os.path.isfile(fpath):
+                continue
+            with open(fpath, "rb") as sf:
+                data = sf.read()
+            if not data.startswith(b"\x7fELF"):
+                continue
+            dest = f"USR/LIB/{fname.upper()}"
+            ensure_parent_dirs(dest)
+            sample_files[dest] = data
+            library_count += 1
+        print(f"[makeext2] Bundled {library_count} shared port library file(s) from {ports_lib}.")
 
     format_disk(target_img, sample_files, directories)
 

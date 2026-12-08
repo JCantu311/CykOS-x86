@@ -1,6 +1,10 @@
 #ifndef _SYS_STAT_H
 #define _SYS_STAT_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <sys/types.h>
 
 struct stat {
@@ -69,5 +73,13 @@ int access(const char* path, int mode);
 #define X_OK 1
 #define W_OK 2
 #define R_OK 4
+
+int fstatat(int dirfd, const char* path, struct stat* buf, int flags);
+int mkdirat(int dirfd, const char* path, mode_t mode);
+int fchmodat(int dirfd, const char* path, mode_t mode, int flags);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

@@ -1,6 +1,10 @@
 #ifndef _SPAWN_H
 #define _SPAWN_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* posix_spawn(): fork + file actions + exec. If the program cannot be
  * executed, the child exits with status 127 (POSIX allows this instead of an
  * error return). */
@@ -51,5 +55,9 @@ int posix_spawnattr_getsigmask(const posix_spawnattr_t* attr, sigset_t* mask);
 int posix_spawnattr_setsigmask(posix_spawnattr_t* attr, const sigset_t* mask);
 int posix_spawnattr_getsigdefault(const posix_spawnattr_t* attr, sigset_t* mask);
 int posix_spawnattr_setsigdefault(posix_spawnattr_t* attr, const sigset_t* mask);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _SPAWN_H */

@@ -354,6 +354,7 @@ static const unsigned short g_hires_sizes[][2] = {
 static int g_dispi_available;
 static unsigned int g_lfb_physical;
 static unsigned int g_lfb_mapped;            /* bytes mapped so far */
+static volatile unsigned char* g_lfb_base;   /* kernel address of the mapped video memory */
 static unsigned int g_vram_bytes;
 static volatile unsigned char* g_lfb;
 static unsigned int g_hr_width, g_hr_height, g_hr_pitch;
@@ -453,9 +454,9 @@ static int firmware_set_mode(int mode) {
     unsigned int width, height;
     if (mode_size(mode, &width, &height) != 0 || width > g_fw_width || height > g_fw_height) return -1;
     for (unsigned int y = 0; y < g_fw_height; y++)
-        memset((void*)(g_lfb_physical + y * g_fw_pitch), 0, g_fw_width * 4u);
+        memset((void*)(g_lfb_base + y * g_fw_pitch), 0, g_fw_width * 4u);
     unsigned int left = (g_fw_width - width) / 2u, top = (g_fw_height - height) / 2u;
-    g_lfb = (volatile unsigned char*)(g_lfb_physical + top * g_fw_pitch + left * 4u);
+    g_lfb = g_lfb_base + top * g_fw_pitch + left * 4u;
     g_hr_width = width;
     g_hr_height = height;
     g_hr_pitch = g_fw_pitch;
@@ -472,9 +473,11 @@ static int hires_set_mode(int mode) {
     if (bytes > g_vram_bytes) return -1;
     if (bytes > g_lfb_mapped) {
         unsigned int map = (bytes + 0xFFFFFu) & ~0xFFFFFu;
-        if (paging_map_mmio_range(g_lfb_physical, map) != 0) return -1;
+        volatile unsigned char* mapped = (volatile unsigned char*)paging_ioremap(g_lfb_physical, map);
+        if (!mapped) return -1;
         g_lfb_mapped = map;
-        g_lfb = (volatile unsigned char*)g_lfb_physical;
+        g_lfb_base = mapped;
+        g_lfb = mapped;
     }
     dispi_write(DISPI_ENABLE, 0);
     dispi_write(DISPI_XRES, (unsigned short)width);
@@ -858,7 +861,8 @@ static int gfx_init(void) {
         g_lfb_physical = fw_address;
         g_vram_bytes = fw_pitch * fw_height;
         (void)paging_set_write_combining(fw_address, g_vram_bytes);
-        if (paging_map_mmio_range(fw_address, g_vram_bytes) != 0) g_fw_fb = 0, g_lfb_physical = 0;
+        g_lfb_base = (volatile unsigned char*)paging_ioremap(fw_address, g_vram_bytes);
+        if (!g_lfb_base) g_fw_fb = 0, g_lfb_physical = 0;
     }
     if (!g_fw_fb) {
         capture_text_mode();

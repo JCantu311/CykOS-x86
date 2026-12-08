@@ -83,8 +83,8 @@ typedef uint64_t           uintmax_t;
 #define PTRDIFF_MAX INT32_MAX
 #define SIG_ATOMIC_MIN INT32_MIN
 #define SIG_ATOMIC_MAX INT32_MAX
-#define WCHAR_MIN  0               /* wchar_t is unsigned short */
-#define WCHAR_MAX  65535
+#define WCHAR_MIN  __WCHAR_MIN__   /* wchar_t is a 32-bit code point */
+#define WCHAR_MAX  __WCHAR_MAX__
 #define WINT_MIN   INT32_MIN       /* wint_t is int */
 #define WINT_MAX   INT32_MAX
 

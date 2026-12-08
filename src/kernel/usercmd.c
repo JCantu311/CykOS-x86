@@ -20,11 +20,13 @@
 #define USERCMDS_OLD_FALLBACK "/CYKOS/USERCMDS.TXT"
 #define USER_BIN_DIR      "/USR/BIN/"
 #define LEGACY_BIN_DIR    "/CYKOS/"
+#define POSIX_BIN_DIR     "/usr/bin/"
 #define USER_APP_BASE     0x180000  // RAM arena above the BIOS/VGA memory hole
 #define USER_APP_MAX_SIZE 0x90000   // 576 KB, fixed app arena ends at 0x210000
 #define USER_DYNAMIC_APP_BASE 0x300000
 #define USER_DYNAMIC_APP_MAX_SIZE 0x100000
-#define USER_MAX_DYN_MODULES 8
+#define USER_HIGH_DYNAMIC_APP_MAX_SIZE 0x02000000u
+#define USER_MAX_DYN_MODULES CYKOS_TLS_MAX_DSO_MODULES
 #define USER_MAX_DT_NEEDED   8
 #define USER_SHELL_STACK_BASE 0x210000
 #define USER_SHELL_STACK_SIZE 0x20000
@@ -43,16 +45,19 @@
 #define USER_HIGH_ELF_MIN  0x04000000u
 #define USER_HIGH_ELF_LIMIT 0x30000000u
 /* mmap, shared memory and framebuffer mappings of high-address programs
- * (~496 MiB: a window server maps every client's buffers); their heap may
- * grow from the end of the ELF up to here (~960 MiB). */
+ * (about 2 GiB); their heap may grow from the end of the ELF up to here. */
 #define USER_HIGH_MMAP_BASE 0x40000000u
-#define USER_HIGH_MMAP_LIMIT 0x5EFF0000u
+/* The mmap window runs past the TLS block and main stack (whose places
+ * libc's pthread.c knows) to the end of user space; the hole scan steps
+ * over them. */
+#define USER_HIGH_MMAP_LIMIT 0xC0000000u
 #define USER_HIGH_STACK_BASE 0x5F000000u
 #define USER_HIGH_STACK_SIZE 0x00100000u /* 1 MiB stack for large toolchains (GCC) */
 #define USER_HIGH_TLS_BASE 0x5EFF0000u
 #define USER_HIGH_TLS_SIZE 0x00010000u
-#define USER_TLS_TCB_SIZE 16u
+#define USER_TLS_TCB_SIZE 36u   /* TCB words, TLS template descriptor, and DTV */
 #define USER_APP_FILE_MAX  0x2000000  // Lift binary file limit to 32 MiB
+#define USER_HIGH_FILE_MAX 0x10000000 // High ELFs are streamed by segment, never staged whole
 #define USER_PATH_MAX     64
 static volatile int g_usercmd_cancel_requested;
 static volatile int g_usercmd_abort_requested;
@@ -91,6 +96,9 @@ extern unsigned char __shell_image_limit[];
 #define ELF_R_386_GLOB_DAT 6
 #define ELF_R_386_JMP_SLOT 7
 #define ELF_R_386_RELATIVE 8
+#define ELF_R_386_TLS_DTPMOD32 35
+#define ELF_R_386_TLS_DTPOFF32 36
+#define ELF_STT_TLS 6
 
 typedef struct __attribute__((packed)) {
     unsigned char ident[16];
@@ -193,6 +201,11 @@ typedef struct {
     const char* strtab;
     unsigned int str_size;
     const unsigned int* hash;
+    unsigned int tls_image;
+    unsigned int tls_file_size;
+    unsigned int tls_memory_size;
+    unsigned int tls_alignment;
+    unsigned int tls_module_id;
 } dyn_module_t;
 
 static char dyn_to_upper(char c) {
@@ -228,9 +241,9 @@ static unsigned int elf_sysv_hash(const char* name) {
     return h;
 }
 
-static int dyn_lookup_in_module(const dyn_module_t* mod, const char* name, unsigned int* out_addr) {
-    if (!mod || !mod->used || !mod->symtab || !mod->strtab || !name) return -1;
-
+static const elf32_sym_t* dyn_find_symbol_in_module(const dyn_module_t* mod,
+                                                     const char* name) {
+    if (!mod || !mod->used || !mod->symtab || !mod->strtab || !name) return (void*)0;
     if (mod->hash && mod->hash[0] > 0) {
         unsigned int nbucket = mod->hash[0];
         unsigned int nchain = mod->hash[1];
@@ -244,18 +257,11 @@ static int dyn_lookup_in_module(const dyn_module_t* mod, const char* name, unsig
                 const char* sname = mod->strtab + sym->name;
                 unsigned int n = 0;
                 while (sname[n] && name[n] && sname[n] == name[n]) n++;
-                if (sname[n] == '\0' && name[n] == '\0') {
-                    if (sym->shndx == ELF_SHN_ABS) {
-                        *out_addr = sym->value;
-                    } else {
-                        *out_addr = mod->load_bias + sym->value;
-                    }
-                    return 0;
-                }
+                if (sname[n] == '\0' && name[n] == '\0') return sym;
             }
             idx = chains[idx];
         }
-        return -1;
+        return (void*)0;
     }
 
     for (unsigned int i = 1; i < mod->sym_count; i++) {
@@ -264,8 +270,27 @@ static int dyn_lookup_in_module(const dyn_module_t* mod, const char* name, unsig
         const char* sname = mod->strtab + sym->name;
         unsigned int n = 0;
         while (sname[n] && name[n] && sname[n] == name[n]) n++;
-        if (sname[n] == '\0' && name[n] == '\0') {
-            *out_addr = (sym->shndx == ELF_SHN_ABS) ? sym->value : (mod->load_bias + sym->value);
+        if (sname[n] == '\0' && name[n] == '\0') return sym;
+    }
+    return (void*)0;
+}
+
+static int dyn_lookup_in_module(const dyn_module_t* mod, const char* name, unsigned int* out_addr) {
+    const elf32_sym_t* sym = dyn_find_symbol_in_module(mod, name);
+    if (!sym || !out_addr) return -1;
+    *out_addr = sym->shndx == ELF_SHN_ABS ? sym->value : mod->load_bias + sym->value;
+    return 0;
+}
+
+static int dyn_lookup_global_tls(const dyn_module_t* modules, unsigned int module_count,
+                                 const char* name, const dyn_module_t** out_module,
+                                 const elf32_sym_t** out_symbol) {
+    if (!modules || !name || !out_module || !out_symbol) return -1;
+    for (unsigned int i = 0; i < module_count; i++) {
+        const elf32_sym_t* sym = dyn_find_symbol_in_module(&modules[i], name);
+        if (sym) {
+            *out_module = &modules[i];
+            *out_symbol = sym;
             return 0;
         }
     }
@@ -331,6 +356,7 @@ static int resolve_elf_relocations(unsigned int load_bias,
                                    unsigned int sym_vaddr, unsigned int sym_count,
                                    unsigned int str_vaddr, unsigned int str_size,
                                    const dyn_module_t* modules, unsigned int module_count,
+                                   unsigned int module_id,
                                    int* has_kernel_import) {
     if (rel_size == 0) return 0;
     if (rel_entry_size != sizeof(elf32_rel_t) || rel_size % rel_entry_size != 0 ||
@@ -348,6 +374,37 @@ static int resolve_elf_relocations(unsigned int load_bias,
         unsigned int* place = (unsigned int*)(load_bias + rels[i].offset);
         if (type == ELF_R_386_RELATIVE) {
             *place += load_bias;
+            continue;
+        }
+        if (type == ELF_R_386_TLS_DTPMOD32 || type == ELF_R_386_TLS_DTPOFF32) {
+            if (!modules || !module_id || symbol_index >= sym_count) return -1;
+            unsigned int target_module_id = module_id;
+            unsigned int target_offset = 0;
+            if (symbol_index != 0) {
+                elf32_sym_t* symbol = &symbols[symbol_index];
+                const dyn_module_t* owner = (void*)0;
+                const elf32_sym_t* owner_symbol = symbol;
+                if (symbol->shndx == ELF_SHN_UNDEF) {
+                    if (symbol->name >= str_size) return -1;
+                    const char* name = strings + symbol->name;
+                    if (dyn_lookup_global_tls(modules, module_count, name,
+                                              &owner, &owner_symbol) != 0) return -1;
+                } else {
+                    for (unsigned int m = 0; m < module_count; m++) {
+                        if (modules[m].tls_module_id == module_id) {
+                            owner = &modules[m];
+                            break;
+                        }
+                    }
+                }
+                if (!owner || !owner->tls_module_id ||
+                    (owner_symbol->info & 0xFu) != ELF_STT_TLS ||
+                    owner_symbol->value >= owner->tls_memory_size) return -1;
+                target_module_id = owner->tls_module_id;
+                target_offset = owner_symbol->value;
+            }
+            if (type == ELF_R_386_TLS_DTPMOD32) *place = target_module_id;
+            else *place += target_offset;
             continue;
         }
         if (type != ELF_R_386_32 && type != ELF_R_386_PC32 &&
@@ -405,8 +462,18 @@ static int load_elf_et_dyn_internal(const char* mod_name,
     unsigned int max_vaddr = 0;
     unsigned int dynamic_vaddr = 0;
     unsigned int dynamic_size = 0;
+    elf32_phdr_t tls = {0};
+    int saw_tls = 0;
+    int has_tls = 0;
     int executable_segment = 0;
     for (unsigned int i = 0; i < eh->phnum; i++) {
+        if (ph[i].type == ELF_PT_TLS) {
+            if (saw_tls || ph[i].filesz > ph[i].memsz ||
+                ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz) return -1;
+            saw_tls = 1;
+            tls = ph[i];
+            has_tls = ph[i].memsz != 0;
+        }
         if (ph[i].type == ELF_PT_DYNAMIC) {
             dynamic_vaddr = ph[i].vaddr;
             dynamic_size = ph[i].memsz;
@@ -419,6 +486,25 @@ static int load_elf_et_dyn_internal(const char* mod_name,
         if (ph[i].vaddr + ph[i].memsz > max_vaddr) max_vaddr = ph[i].vaddr + ph[i].memsz;
         if (ph[i].flags & ELF_PF_X) executable_segment = 1;
     }
+    if (has_tls) {
+        unsigned int alignment = tls.align > 1u ? tls.align : 1u;
+        int tls_loaded = 0;
+        if ((alignment & (alignment - 1u)) != 0) return -1;
+        for (unsigned int i = 0; i < eh->phnum; i++) {
+            if (ph[i].type == ELF_PT_LOAD && tls.vaddr >= ph[i].vaddr &&
+                tls.vaddr <= ph[i].vaddr + ph[i].memsz &&
+                tls.memsz <= ph[i].vaddr + ph[i].memsz - tls.vaddr) {
+                unsigned int relative = tls.vaddr - ph[i].vaddr;
+                if (relative <= ph[i].filesz &&
+                    tls.filesz <= ph[i].filesz - relative &&
+                    tls.offset == ph[i].offset + relative) {
+                    tls_loaded = 1;
+                    break;
+                }
+            }
+        }
+        if (!tls_loaded) return -1;
+    }
     if (min_vaddr == 0xFFFFFFFFu || max_vaddr <= min_vaddr ||
         min_vaddr > min_vaddr_limit || max_vaddr - min_vaddr > capacity ||
         !executable_segment || !dynamic_vaddr || !dynamic_size ||
@@ -430,6 +516,7 @@ static int load_elf_et_dyn_internal(const char* mod_name,
     if (load_bias > 0xFFFFFFFFu - max_vaddr ||
         capacity > 0xFFFFFFFFu - load_base ||
         load_bias + max_vaddr > load_base + capacity) return -1;
+    unsigned int dyn_limit = load_base + capacity;
 
     if (zero_elf_bss(ph, eh->phnum, load_bias) != 0 ||
         copy_elf_load_segments(file, ph, eh->phnum, load_bias) != 0) return -1;
@@ -505,6 +592,13 @@ static int load_elf_et_dyn_internal(const char* mod_name,
         mod->strtab = (const char*)(load_bias + str_vaddr);
         mod->str_size = str_size;
         mod->hash = hash;
+        if (has_tls) {
+            mod->tls_image = load_bias + tls.vaddr;
+            mod->tls_file_size = tls.filesz;
+            mod->tls_memory_size = tls.memsz;
+            mod->tls_alignment = tls.align > 1u ? tls.align : 1u;
+            mod->tls_module_id = CYKOS_TLS_DSO_MODULE_BASE + (unsigned int)slot;
+        }
     }
     if (out_slot) *out_slot = slot;
 
@@ -515,7 +609,7 @@ static int load_elf_et_dyn_internal(const char* mod_name,
         if (modules && module_count && dyn_find_loaded(modules, *module_count, dep_name) >= 0) {
             continue;
         }
-        if (!next_addr || *next_addr >= USER_DYNAMIC_APP_BASE + USER_DYNAMIC_APP_MAX_SIZE) {
+        if (!next_addr || *next_addr >= dyn_limit) {
             return -1;
         }
         unsigned char* dep_file = (unsigned char*)0;
@@ -524,7 +618,7 @@ static int load_elf_et_dyn_internal(const char* mod_name,
             return -1;
         }
         unsigned int dep_base = *next_addr;
-        unsigned int dep_cap = (USER_DYNAMIC_APP_BASE + USER_DYNAMIC_APP_MAX_SIZE) - dep_base;
+        unsigned int dep_cap = dyn_limit - dep_base;
         int dep_res = load_elf_et_dyn_internal(dep_name, dep_file, dep_size,
                                                (unsigned char*)dep_base, dep_cap,
                                                USER_APP_BASE, (void*)0,
@@ -537,10 +631,14 @@ static int load_elf_et_dyn_internal(const char* mod_name,
     unsigned int mod_cnt = module_count ? *module_count : 0;
     if (resolve_elf_relocations(load_bias, min_vaddr, max_vaddr, rel_vaddr, rel_size,
                                 rel_entry_size, sym_vaddr, symbol_count,
-                                str_vaddr, str_size, modules, mod_cnt, has_kernel_import) != 0 ||
+                                str_vaddr, str_size, modules, mod_cnt,
+                                slot >= 0 ? CYKOS_TLS_DSO_MODULE_BASE + (unsigned int)slot : 0,
+                                has_kernel_import) != 0 ||
         resolve_elf_relocations(load_bias, min_vaddr, max_vaddr, plt_rel_vaddr, plt_rel_size,
                                 sizeof(elf32_rel_t), sym_vaddr, symbol_count,
-                                str_vaddr, str_size, modules, mod_cnt, has_kernel_import) != 0) return -1;
+                                str_vaddr, str_size, modules, mod_cnt,
+                                slot >= 0 ? CYKOS_TLS_DSO_MODULE_BASE + (unsigned int)slot : 0,
+                                has_kernel_import) != 0) return -1;
 
     if (entry_out) {
         if (!image_range(eh->entry, 1, min_vaddr, max_vaddr)) return -1;
@@ -640,7 +738,8 @@ static int probe_high_elf32(const vfs_file_t* app_file, unsigned int* min_vaddr_
     elf32_phdr_t tls = {0};
     for (unsigned int i = 0; i < eh.phnum; i++) {
         if (ph[i].type == ELF_PT_DYNAMIC) has_dyn = 1;
-        if (ph[i].type == ELF_PT_TLS) {
+        /* An empty PT_TLS (a linker script that always declares one) is no TLS. */
+        if (ph[i].type == ELF_PT_TLS && ph[i].memsz != 0) {
             unsigned int alignment = ph[i].align > 1u ? ph[i].align : 1u;
             if (has_tls || ph[i].filesz > ph[i].memsz ||
                 ph[i].offset > app_file->size ||
@@ -721,10 +820,20 @@ static int load_high_elf32_streaming(const vfs_file_t* app_file, paging_space_t*
                 (void*)USER_HIGH_TLS_BASE, tls.filesz) != (int)tls.filesz) return -1;
         tls_base += tls_data_size;
     }
+    /* i386 TLS variant II: %gs:0 points at the TCB just above the TLS block.
+     * tcb[1] is libc's thread pointer (0: the main thread); tcb[3] points
+     * at the descriptor of the TLS template, which libc copies for each new
+     * thread: { image address, image size, block size, alignment }. */
     unsigned int* tcb = (unsigned int*)tls_base;
     tcb[0] = tls_base;
-    tcb[1] = 0; /* CykOS currently supports static TLS for one user thread. */
+    tcb[1] = 0;
     tcb[2] = tls_base;
+    tcb[3] = tls_base + 16u;
+    tcb[4] = tls.memsz ? tls.vaddr : 0;
+    tcb[5] = tls.filesz;
+    tcb[6] = tls.memsz;
+    tcb[7] = tls.align > 1u ? tls.align : 1u;
+    tcb[8] = 0;
     if (min_vaddr_out) *min_vaddr_out = alloc_start;
     if (max_vaddr_out) *max_vaddr_out = alloc_end;
     if (entry_out) *entry_out = eh.entry;
@@ -830,7 +939,7 @@ void usercmd_request_app_abort(void) {
 
 int usercmd_kill_process(unsigned int pid, int exit_status) {
     if (!pid) return -1;
-    if (g_usercmd_app_started && pid == g_user_process.pid && sched_current_pid() != pid) {
+    if (g_usercmd_app_started && pid == g_user_process.pid && sched_current_tid() != 1u) {
         usercmd_request_app_abort();   /* the foreground program: stopped as Ctrl+C would */
         return 0;
     }
@@ -854,6 +963,7 @@ void usercmd_apply_pending_app_abort(registers_t* regs) {
 }
 
 static void usercmd_cleanup_vm_space(void) {
+    if (g_user_process.vm_space) sched_end_group_threads(g_user_process.pid);
     sched_set_current_tls_base(0);
     gdt_reset_user_tls();
     memset(g_user_process.dyn_modules, 0, sizeof(g_user_process.dyn_modules));
@@ -874,10 +984,13 @@ static void usercmd_cleanup_vm_space(void) {
 unsigned int usercmd_dlopen(const char* path, int flags) {
     (void)flags;
     if (!path || !path[0] || !g_user_process.vm_space) return 0;
+    unsigned int dyn_size = g_user_process.is_high_process
+        ? USER_HIGH_DYNAMIC_APP_MAX_SIZE : USER_DYNAMIC_APP_MAX_SIZE;
+    unsigned int dyn_limit = USER_DYNAMIC_APP_BASE + dyn_size;
 
     if (!g_user_process.dyn_arena_mapped) {
         if (paging_alloc_user_range(g_user_process.vm_space, USER_DYNAMIC_APP_BASE,
-                                    USER_DYNAMIC_APP_MAX_SIZE) != 0) {
+                                    dyn_size) != 0) {
             return 0;
         }
         g_user_process.dyn_arena_mapped = 1;
@@ -891,7 +1004,7 @@ unsigned int usercmd_dlopen(const char* path, int flags) {
     }
 
     if (g_user_process.dyn_module_count >= USER_MAX_DYN_MODULES ||
-        g_user_process.dyn_next_addr >= USER_DYNAMIC_APP_BASE + USER_DYNAMIC_APP_MAX_SIZE) {
+        g_user_process.dyn_next_addr >= dyn_limit) {
         return 0;
     }
 
@@ -902,7 +1015,7 @@ unsigned int usercmd_dlopen(const char* path, int flags) {
     }
 
     unsigned int base = g_user_process.dyn_next_addr;
-    unsigned int cap = (USER_DYNAMIC_APP_BASE + USER_DYNAMIC_APP_MAX_SIZE) - base;
+    unsigned int cap = dyn_limit - base;
     int slot = -1;
     int has_kernel_import = 0;
     int res = load_elf_et_dyn_internal(path, file, file_size, (unsigned char*)base, cap,
@@ -940,6 +1053,19 @@ int usercmd_dlclose(int handle) {
     dyn_module_t* mod = &g_user_process.dyn_modules[handle - 1];
     if (!mod->used) return -1;
     if (mod->refcount > 0) mod->refcount--;
+    return 0;
+}
+
+int usercmd_tls_module_info(unsigned int module_id, cykos_tls_module_info_t* info) {
+    if (!info || module_id < CYKOS_TLS_DSO_MODULE_BASE) return -1;
+    unsigned int index = module_id - CYKOS_TLS_DSO_MODULE_BASE;
+    if (index >= g_user_process.dyn_module_count) return -1;
+    const dyn_module_t* mod = &g_user_process.dyn_modules[index];
+    if (!mod->used || mod->tls_module_id != module_id || !mod->tls_memory_size) return -1;
+    info->image = mod->tls_image;
+    info->file_size = mod->tls_file_size;
+    info->memory_size = mod->tls_memory_size;
+    info->alignment = mod->tls_alignment;
     return 0;
 }
 
@@ -1178,6 +1304,11 @@ static int str_casecmp(const char* a, const char* b) {
     return (unsigned char)uc(*a) - (unsigned char)uc(*b);
 }
 
+static int has_slash(const char* s) {
+    for (; *s; s++) if (*s == '/' || *s == '\\') return 1;
+    return 0;
+}
+
 static int build_path(const char* directory, const char* filename, char* output, int capacity) {
     int index = 0;
     while (directory[index] && index < capacity - 1) {
@@ -1325,7 +1456,12 @@ int exec_user_command(const char* cmd_name, const char* args) {
                 i++;
             }
             target_file[i] = '\0';
+        } else if (!has_slash(cmd_name) &&
+                   build_path(POSIX_BIN_DIR, cmd_name, target_file, sizeof(target_file)) == 0 &&
+                   vfs_find_file(target_file, &probe) == 0) {
+            /* A POSIX program installed as /usr/bin/<cmd> (on the shell's PATH). */
         } else {
+            target_file[0] = '\0';
             /* <cmd>.BIN, then <cmd>.COM, in the current directory, /USR/BIN
              * and the legacy directory. Names are not limited to 8.3. */
             char test_bin[64];
@@ -1424,7 +1560,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
         print_string("\n");
         return 1;
     }
-    if (app_entry.size > USER_APP_FILE_MAX) {
+    if (app_entry.size > USER_HIGH_FILE_MAX) {
         g_usercmd_active = 0;
         print_color_string("CykShell: executable file is too large: ", VGA_RED);
         print_string(target_file);
@@ -1476,7 +1612,8 @@ int exec_user_command(const char* cmd_name, const char* args) {
         g_usercmd_image_base = loaded_min;
         g_usercmd_image_size = loaded_max - loaded_min;
     } else {
-        staged_image = (unsigned char*)malloc(app_entry.size);
+        staged_image = app_entry.size <= USER_APP_FILE_MAX ?
+            (unsigned char*)malloc(app_entry.size) : (unsigned char*)0;
         if (!staged_image) {
             g_usercmd_active = 0;
             print_color_string("CykShell: not enough memory to load: ", VGA_RED);
@@ -2043,7 +2180,7 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     vfs_file_t app_entry;
     if (vfs_find_file(st->kpath, &app_entry) != 0 ||
         app_entry.size < sizeof(elf32_ehdr_t) ||
-        app_entry.size > USER_APP_FILE_MAX) {
+        app_entry.size > USER_HIGH_FILE_MAX) {
         free(st);
         return -1;
     }
@@ -2085,7 +2222,8 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
             return -1;
         }
     } else {
-        unsigned char* staged = (unsigned char*)malloc(app_entry.size);
+        unsigned char* staged = app_entry.size <= USER_APP_FILE_MAX ?
+            (unsigned char*)malloc(app_entry.size) : (unsigned char*)0;
         if (!staged) {
             paging_destroy_address_space(new_space);
             free(st);
@@ -2341,6 +2479,31 @@ int usercmd_munmap(unsigned int addr, unsigned int length) {
                  addr < USER_SHM_MAP_LIMIT && length <= USER_SHM_MAP_LIMIT - addr;
     if (!in_mmap && !in_shm) return -1;
     return paging_free_user_range(space, addr, length);
+}
+
+/* mprotect(addr, length, prot) on any mapped page of the process. */
+int usercmd_mprotect(unsigned int addr, unsigned int length, unsigned int prot) {
+    if ((addr & 4095u) != 0 || (prot & ~7u) != 0) return -EINVAL;
+    if (!length) return 0;
+    paging_space_t* space = sched_get_current_vm_space();
+    if (!space) space = paging_get_active_address_space();
+    if (!space) return -ENOMEM;
+    return paging_protect_user_range(space, addr, length, (prot & 1u) != 0, (prot & 2u) != 0,
+                                     (prot & 4u) != 0) == 0 ? 0 : -ENOMEM;
+}
+
+/* madvise(addr, length, advice): MADV_DONTNEED (4) zeroes private pages;
+ * the other advice is accepted and changes nothing. */
+int usercmd_madvise(unsigned int addr, unsigned int length, unsigned int advice) {
+    if ((addr & 4095u) != 0) return -EINVAL;
+    if (!length) return 0;
+    paging_space_t* space = sched_get_current_vm_space();
+    if (!space) space = paging_get_active_address_space();
+    if (!space) return -ENOMEM;
+    if (advice > 17u) return -EINVAL;   /* the Linux MADV_* values */
+    if (!paging_user_range_mapped(space, addr, length)) return -ENOMEM;
+    if (advice == 4u) return paging_zero_user_range(space, addr, length) == 0 ? 0 : -ENOMEM;
+    return 0;
 }
 
 static int usercmd_ensure_app_heap(unsigned int minimum_capacity) {

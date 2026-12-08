@@ -1,6 +1,7 @@
 /* BSD socket API over the CykOS socket syscalls. The kernel returns
  * -errno on failure. */
 #include <sys/socket.h>
+#include <fcntl.h>
 #include <sys/uio.h>
 #include <netinet/in.h>
 #include <errno.h>
@@ -15,7 +16,9 @@ static int sock_ret(int r) {
 }
 
 int socket(int domain, int type, int protocol) {
-    return sock_ret(__syscall3(SYS_SOCKET, domain, type & ~SOCK_CLOEXEC, protocol));
+    int fd = sock_ret(__syscall3(SYS_SOCKET, domain, type & ~SOCK_CLOEXEC, protocol));
+    if (fd >= 0 && (type & SOCK_CLOEXEC)) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
 }
 
 int bind(int fd, const struct sockaddr* addr, socklen_t addrlen) {
@@ -99,7 +102,12 @@ int getpeername(int fd, struct sockaddr* addr, socklen_t* addrlen) {
 }
 
 int socketpair(int domain, int type, int protocol, int sv[2]) {
-    return sock_ret(__syscall4(SYS_SOCKETPAIR, domain, type & ~SOCK_CLOEXEC, protocol, (int)sv));
+    int r = sock_ret(__syscall4(SYS_SOCKETPAIR, domain, type & ~SOCK_CLOEXEC, protocol, (int)sv));
+    if (r == 0 && (type & SOCK_CLOEXEC)) {
+        fcntl(sv[0], F_SETFD, FD_CLOEXEC);
+        fcntl(sv[1], F_SETFD, FD_CLOEXEC);
+    }
+    return r;
 }
 
 ssize_t readv(int fd, const struct iovec* iov, int iovcnt) {

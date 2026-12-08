@@ -1,6 +1,10 @@
 #ifndef _TIME_H
 #define _TIME_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stddef.h>
 #include <sys/types.h>
 
@@ -49,5 +53,22 @@ time_t mktime(struct tm* tm);
 size_t strftime(char* s, size_t max, const char* format, const struct tm* tm);
 char*  strptime(const char* s, const char* format, struct tm* tm);
 time_t timegm(struct tm* tm);
+
+#define TIME_UTC 1
+int timespec_get(struct timespec* ts, int base);
+int nanosleep(const struct timespec* req, struct timespec* rem);
+int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec* req, struct timespec* rem);
+int clock_getres(clockid_t clock_id, struct timespec* res);
+#define TIMER_ABSTIME 1
+
+/* Time zones: CykOS keeps UTC. */
+extern char* tzname[2];
+extern long timezone;
+extern int daylight;
+void tzset(void);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _TIME_H */

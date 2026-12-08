@@ -119,6 +119,30 @@ char* strerror(int error_number) {
         case EHOSTUNREACH: return (char*)"No route to host";
         case EALREADY: return (char*)"Operation already in progress";
         case EINPROGRESS: return (char*)"Operation now in progress";
+        case ENOTBLK: return (char*)"Block device required";
+        case ENOMSG: return (char*)"No message of desired type";
+        case EIDRM: return (char*)"Identifier removed";
+        case ENOSTR: return (char*)"Device not a stream";
+        case ENODATA: return (char*)"No data available";
+        case ETIME: return (char*)"Timer expired";
+        case ENOSR: return (char*)"Out of streams resources";
+        case EREMOTE: return (char*)"Object is remote";
+        case ENOLINK: return (char*)"Link has been severed";
+        case ECOMM: return (char*)"Communication error on send";
+        case EPROTO: return (char*)"Protocol error";
+        case EMULTIHOP: return (char*)"Multihop attempted";
+        case EBADMSG: return (char*)"Bad message";
+        case EUSERS: return (char*)"Too many users";
+        case ESOCKTNOSUPPORT: return (char*)"Socket type not supported";
+        case EPFNOSUPPORT: return (char*)"Protocol family not supported";
+        case ENETRESET: return (char*)"Network dropped connection on reset";
+        case ESHUTDOWN: return (char*)"Cannot send after transport endpoint shutdown";
+        case ETOOMANYREFS: return (char*)"Too many references";
+        case ESTALE: return (char*)"Stale file handle";
+        case EDQUOT: return (char*)"Disk quota exceeded";
+        case ECANCELED: return (char*)"Operation canceled";
+        case EOWNERDEAD: return (char*)"Owner died";
+        case ENOTRECOVERABLE: return (char*)"State not recoverable";
         default: return (char*)"Unknown error";
     }
 }

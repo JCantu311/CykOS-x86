@@ -174,8 +174,8 @@ int ahci_probe(unsigned int* sector_count) {
                                                    controller.func, 0x04);
     pci_write_config_word(controller.bus, controller.slot, controller.func, 0x04,
                           command | 0x0006u); /* memory decode and bus mastering */
-    if (paging_map_mmio_range(mmio, 0x1200u) != 0) return 0;
-    g_ahci_mmio = mmio;
+    g_ahci_mmio = (unsigned int)paging_ioremap(mmio, 0x1200u);
+    if (!g_ahci_mmio) return 0;
     *ahci_reg(AHCI_REG_GHC) |= 1u << 31;
 
     unsigned int implemented = *ahci_reg(AHCI_REG_PI);

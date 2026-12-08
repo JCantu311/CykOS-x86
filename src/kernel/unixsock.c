@@ -284,6 +284,11 @@ int unix_type(int id) {
     return s ? s->type : -EBADF;
 }
 
+int unix_is_listening(int id) {
+    unix_sock_t* s = unix_get(id);
+    return s && s->state == UNIX_LISTENING;
+}
+
 /* ---- naming and connecting ---- */
 
 int unix_bind(int id, const unix_addr_t* addr) {

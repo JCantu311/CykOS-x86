@@ -9,6 +9,7 @@
 #define CYKWS_SERVER_H
 
 #include <stddef.h>
+#include <sys/types.h>
 
 #include <cykgfx.h>
 #include <cykos/input.h>
@@ -135,6 +136,11 @@ struct client {
     int subscribed;       /* wants WINDOW_INFO */
     char name[32];
     long requests;
+    int trusted;          /* runs as the server's user (or root): may capture
+                             the screen, act on others' windows, set the
+                             wallpaper */
+    uid_t uid;            /* the client's user (SO_PEERCRED) */
+    gid_t gid;
 };
 
 typedef struct {

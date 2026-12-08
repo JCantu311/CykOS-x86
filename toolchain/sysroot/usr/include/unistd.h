@@ -1,6 +1,10 @@
 #ifndef _UNISTD_H
 #define _UNISTD_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include "sys/types.h"
 #include "stdint.h"
 #include "sys/stat.h"
@@ -80,10 +84,48 @@ size_t confstr(int name, char* buf, size_t len);
 #define _SC_OPEN_MAX           4
 #define _SC_PAGESIZE           30
 #define _SC_PAGE_SIZE          _SC_PAGESIZE
+#define _SC_NGROUPS_MAX        3
+#define _SC_STREAM_MAX         5
+#define _SC_TZNAME_MAX         6
+#define _SC_VERSION            29
+#define _SC_LINE_MAX           43
+#define _SC_IOV_MAX            60
+#define _SC_THREADS            67
+#define _SC_THREAD_SAFE_FUNCTIONS 68
+#define _SC_GETGR_R_SIZE_MAX   69
+#define _SC_GETPW_R_SIZE_MAX   70
+#define _SC_LOGIN_NAME_MAX     71
+#define _SC_TTY_NAME_MAX       72
+#define _SC_THREAD_DESTRUCTOR_ITERATIONS 73
+#define _SC_THREAD_KEYS_MAX    74
+#define _SC_THREAD_STACK_MIN   75
+#define _SC_THREAD_THREADS_MAX 76
+#define _SC_NPROCESSORS_CONF   83
+#define _SC_NPROCESSORS_ONLN   84
+#define _SC_PHYS_PAGES         85
+#define _SC_AVPHYS_PAGES       86
+#define _SC_SEM_NSEMS_MAX      122
+#define _SC_MONOTONIC_CLOCK    149
+#define _SC_HOST_NAME_MAX      180
+
+/* POSIX options this system provides. */
+#define _POSIX_VERSION          200809L
+#define _POSIX_THREADS          200809L
+#define _POSIX_THREAD_SAFE_FUNCTIONS 200809L
+#define _POSIX_SEMAPHORES       200809L
+#define _POSIX_TIMEOUTS         200809L
+#define _POSIX_SPIN_LOCKS       200809L
+#define _POSIX_BARRIERS         200809L
+#define _POSIX_READER_WRITER_LOCKS 200809L
+#define _POSIX_MONOTONIC_CLOCK  200809L
+#define _POSIX_CLOCK_SELECTION  200809L
 #define _CS_PATH               0   /* confstr(): PATH that finds the standard utilities */
 int pipe(int pipefd[2]);
 int dup(int oldfd);
 int dup2(int oldfd, int newfd);
+pid_t gettid(void);
+int dup3(int oldfd, int newfd, int flags);
+int pipe2(int pipefd[2], int flags);
 int ftruncate(int fd, off_t length);
 int truncate(const char* path, off_t length);
 uid_t getuid(void);
@@ -103,5 +145,20 @@ pid_t getsid(pid_t pid);
 int group_member(gid_t gid);                 /* GNU */
 char* getpass(const char* prompt);           /* legacy */
 char* getlogin(void);
+
+pid_t getppid(void);
+int   gethostname(char* name, size_t len);
+char* ttyname(int fd);
+int   ttyname_r(int fd, char* buf, size_t buflen);
+int   faccessat(int dirfd, const char* path, int mode, int flags);
+int   unlinkat(int dirfd, const char* path, int flags);
+ssize_t readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz);
+int   fchdir(int fd);
+int   pause(void);
+int   nice(int inc);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

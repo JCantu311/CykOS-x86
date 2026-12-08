@@ -3,6 +3,7 @@
 
 #include "idt.h"
 #include "paging.h"
+#include "syscall.h"
 
 /**
  * Searches /ETC/USERCMDS.LST for a command alias mapping.
@@ -71,10 +72,13 @@ int usercmd_wait(int* exit_code);
 unsigned int usercmd_dlopen(const char* path, int flags);
 unsigned int usercmd_dlsym(int handle, const char* symbol);
 int usercmd_dlclose(int handle);
+int usercmd_tls_module_info(unsigned int module_id, cykos_tls_module_info_t* info);
 int usercmd_execve(const char* path, char* const argv[], char* const envp[], registers_t* regs);
 unsigned int usercmd_mmap(unsigned int addr, unsigned int length, int prot, int flags);
 unsigned int usercmd_map_device(unsigned int physical, unsigned int length);
 int usercmd_munmap(unsigned int addr, unsigned int length);
+int usercmd_mprotect(unsigned int addr, unsigned int length, unsigned int prot);
+int usercmd_madvise(unsigned int addr, unsigned int length, unsigned int advice);
 int usercmd_mmap_shared(unsigned int addr, unsigned int length, int flags, int id,
                         unsigned int offset, int writable);
 

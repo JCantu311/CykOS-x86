@@ -21,6 +21,14 @@ typedef struct {
     paging_space_t* vm_space;
     int in_syscall;     /* running a system call: not preempted, may sleep */
     int kill_requested; /* exit status to end with at the next return to user mode or wait; 0: none */
+    unsigned int tgid;  /* a user thread: the process it belongs to; 0 for a process's own task */
+    unsigned int futex_addr;   /* blocked in futex_wait on this word of vm_space; 0: not waiting */
+    int futex_woken;
+    unsigned int signal_pending;
+    unsigned int signal_mask;
+    unsigned int sigsuspend_old_mask;
+    int sigsuspend_active;
+    sched_signal_action_t signal_actions[32];
 } task_t;
 
 static task_t g_tasks[SCHED_MAX_TASKS];
@@ -303,7 +311,7 @@ int sched_pid_alive(unsigned int pid) {
     unsigned int flags = irq_save();
     int alive = 0;
     for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
-        if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].pid == pid) {
+        if (g_tasks[i].state != TASK_UNUSED && (g_tasks[i].pid == pid || g_tasks[i].tgid == pid)) {
             alive = 1;
             break;
         }
@@ -331,7 +339,8 @@ int sched_kill_task(unsigned int pid, int exit_status) {
     int found = -1;
     for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
         task_t* t = &g_tasks[i];
-        if (t->pid != pid || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE || !t->vm_space) continue;
+        if ((t->pid != pid && t->tgid != pid) || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE ||
+            !t->vm_space) continue;
         if (!t->kill_requested) t->kill_requested = exit_status;
         if (t->state == TASK_BLOCKED) t->state = TASK_READY;
         found = 0;
@@ -504,10 +513,163 @@ int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
     t->quantum = SCHED_TIME_SLICE_MS;
     t->tls_base = g_current_task ? g_current_task->tls_base : 0;
     t->vm_space = vm_space;
+    if (g_current_task) {
+        memcpy(t->signal_actions, g_current_task->signal_actions, sizeof(t->signal_actions));
+        t->signal_mask = g_current_task->signal_mask;
+    }
 
     int pid = (int)t->pid;
     irq_restore(flags);
     return pid;
+}
+
+/* A new thread of the current process, entering user mode with `regs`
+ * (the caller sets eip, esp and eax). It shares the address space, starts
+ * with a clean FPU state and is reaped by itself when it ends. */
+int sched_spawn_user_thread(const registers_t* regs, unsigned int tgid, unsigned int tls_base) {
+    if (!g_sched_initialized || !regs || !g_current_task || !g_current_task->vm_space || tgid <= 1u) return -1;
+
+    unsigned int flags = irq_save();
+    sched_reap_zombies_locked();
+    int slot = -1;
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        if (g_tasks[i].state == TASK_UNUSED) {
+            slot = (int)i;
+            break;
+        }
+    }
+    void* stack = slot >= 0 ? kmalloc(SCHED_STACK_SIZE) : (void*)0;
+    if (!stack) {
+        irq_restore(flags);
+        return -1;
+    }
+    unsigned int stack_top = ((unsigned int)stack + SCHED_STACK_SIZE) & ~0xFu;
+    unsigned int* sp = (unsigned int*)stack_top;
+    sp -= sizeof(registers_t) / sizeof(unsigned int);
+    *(registers_t*)sp = *regs;
+    *(--sp) = (unsigned int)fork_child_iret_trampoline;
+    *(--sp) = 0; /* ebp */
+    *(--sp) = 0; /* ebx */
+    *(--sp) = 0; /* esi */
+    *(--sp) = 0; /* edi */
+
+    task_t* t = &g_tasks[slot];
+    memset(t, 0, sizeof(*t));
+    t->pid = g_next_pid++;
+    if (g_next_pid < 2u) g_next_pid = 2u;
+    t->tgid = tgid;
+    memcpy(g_fpu_state[slot], g_fpu_initial, sizeof(g_fpu_initial));
+    t->state = TASK_READY;
+    sched_copy_name(t->name, g_current_task->name, sizeof(t->name));
+    t->kernel_stack = stack;
+    t->kernel_stack_top = stack_top;
+    t->kernel_esp = (unsigned int)sp;
+    t->quantum = SCHED_TIME_SLICE_MS;
+    t->tls_base = tls_base;
+    t->vm_space = g_current_task->vm_space;
+    task_t* leader = g_current_task;
+    if (leader->tgid) {
+        for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+            if (g_tasks[i].pid == leader->tgid && g_tasks[i].state != TASK_UNUSED) {
+                leader = &g_tasks[i];
+                break;
+            }
+        }
+    }
+    memcpy(t->signal_actions, leader->signal_actions, sizeof(t->signal_actions));
+    t->signal_mask = g_current_task->signal_mask;
+    int tid = (int)t->pid;
+    irq_restore(flags);
+    return tid;
+}
+
+/* Live threads of process `tgid` other than the current task. */
+static int sched_group_count_locked(unsigned int tgid) {
+    int count = 0;
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        task_t* t = &g_tasks[i];
+        if (t != g_current_task && t->tgid == tgid && t->state != TASK_UNUSED && t->state != TASK_ZOMBIE)
+            count++;
+    }
+    return count;
+}
+
+/* Ends every other thread of process `tgid` before its address space goes
+ * away (exit, execve). Threads stop at their next return to user mode; one
+ * still asleep in the kernel after a grace period is ended where it is
+ * (the only CPU is ours, so it is not running). */
+void sched_end_group_threads(unsigned int tgid) {
+    if (!g_sched_initialized || tgid <= 1u) return;
+    unsigned int flags = irq_save();
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        task_t* t = &g_tasks[i];
+        if (t == g_current_task || t->tgid != tgid || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE) continue;
+        if (!t->kill_requested) t->kill_requested = 128 + 9;
+        if (t->state == TASK_BLOCKED) t->state = TASK_READY;
+    }
+    irq_restore(flags);
+    for (int waited = 0; waited < 50; waited++) {
+        flags = irq_save();
+        int left = sched_group_count_locked(tgid);
+        irq_restore(flags);
+        if (!left) return;
+        sched_sleep_ms(1u);
+    }
+    flags = irq_save();
+    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        task_t* t = &g_tasks[i];
+        if (t == g_current_task || t->tgid != tgid || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE) continue;
+        t->state = TASK_ZOMBIE;
+        t->vm_space = (void*)0;
+    }
+    sched_reap_zombies_locked();
+    irq_restore(flags);
+}
+
+/* futex: block while the user word `addr` (current address space) holds
+ * `expected`, until futex_wake, the timeout (0: none) or a kill. */
+int sched_futex_wait(volatile unsigned int* addr, unsigned int expected, unsigned int timeout_ms) {
+    if (!g_sched_initialized || !g_current_task) return -22;   /* EINVAL */
+    unsigned int flags = irq_save();
+    if (*addr != expected) {
+        irq_restore(flags);
+        return -11;   /* EAGAIN */
+    }
+    if (g_current_task->kill_requested) {
+        irq_restore(flags);
+        return -4;    /* EINTR */
+    }
+    g_current_task->futex_addr = (unsigned int)addr;
+    g_current_task->futex_woken = 0;
+    g_current_task->sleep_until_ms = idt_get_millis() + (timeout_ms ? timeout_ms : 0x7FFFFFFFu);
+    g_current_task->state = TASK_BLOCKED;
+    sched_schedule_locked();
+    int woken = g_current_task->futex_woken;
+    g_current_task->futex_addr = 0;
+    g_current_task->futex_woken = 0;
+    irq_restore(flags);
+    if (woken) return 0;
+    if (g_current_task->kill_requested ||
+        (g_current_task->signal_pending & ~g_current_task->signal_mask))
+        return -4;    /* EINTR */
+    return -110;      /* ETIMEDOUT */
+}
+
+int sched_futex_wake(volatile unsigned int* addr, int count) {
+    if (!g_sched_initialized || !g_current_task) return 0;
+    unsigned int flags = irq_save();
+    paging_space_t* space = g_current_task->vm_space;
+    int woken = 0;
+    for (unsigned int i = 0; i < SCHED_MAX_TASKS && woken < count; i++) {
+        task_t* t = &g_tasks[i];
+        if (t->state != TASK_BLOCKED || t->futex_addr != (unsigned int)addr || t->vm_space != space) continue;
+        t->futex_addr = 0;
+        t->futex_woken = 1;
+        t->state = TASK_READY;
+        woken++;
+    }
+    irq_restore(flags);
+    return woken;
 }
 
 int sched_waitpid(unsigned int parent_pid, int target_pid, int* status_out, int options) {
@@ -542,8 +704,23 @@ int sched_waitpid(unsigned int parent_pid, int target_pid, int* status_out, int 
     }
 }
 
+/* The process ID: a user thread answers for the process it belongs to,
+ * so descriptors, memory and the working directory are shared. */
 unsigned int sched_current_pid(void) {
+    if (!g_current_task) return 1u;
+    return g_current_task->tgid ? g_current_task->tgid : g_current_task->pid;
+}
+
+unsigned int sched_current_tid(void) {
     return g_current_task ? g_current_task->pid : 1u;
+}
+
+int sched_current_is_thread(void) {
+    return g_current_task && g_current_task->tgid != 0;
+}
+
+unsigned int sched_current_parent_pid(void) {
+    return (g_current_task && g_current_task->pid > 1u) ? g_current_task->parent_pid : 0u;
 }
 
 int sched_list_tasks(sched_task_info_t* out, int max_tasks) {
@@ -561,4 +738,177 @@ int sched_list_tasks(sched_task_info_t* out, int max_tasks) {
     }
     irq_restore(flags);
     return count;
+}
+
+static task_t* sched_signal_leader_locked(task_t* task) {
+    unsigned int pid = task->tgid ? task->tgid : task->pid;
+    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        if (g_tasks[i].pid == pid && g_tasks[i].state != TASK_UNUSED)
+            return &g_tasks[i];
+    }
+    if (task->tgid) {
+        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+            if (g_tasks[i].tgid == task->tgid && g_tasks[i].state != TASK_UNUSED)
+                return &g_tasks[i];
+        }
+    }
+    return task;
+}
+
+int sched_signal_action(int signal, const sched_signal_action_t* action,
+                        sched_signal_action_t* old_action) {
+    if (!g_current_task || signal < 1 || signal >= 32 || signal == 9 || signal == 19)
+        return -22;
+    unsigned int flags = irq_save();
+    task_t* leader = sched_signal_leader_locked(g_current_task);
+    if (old_action) *old_action = leader->signal_actions[signal];
+    if (action) {
+        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+            task_t* task = &g_tasks[i];
+            if (task->state == TASK_UNUSED) continue;
+            if (task == leader || task->tgid == leader->pid ||
+                (leader->vm_space && task->vm_space == leader->vm_space))
+                task->signal_actions[signal] = *action;
+        }
+    }
+    irq_restore(flags);
+    return 0;
+}
+
+int sched_signal_mask(int how, unsigned int set, unsigned int* old_set) {
+    if (!g_current_task) return -22;
+    unsigned int flags = irq_save();
+    if (old_set) *old_set = g_current_task->signal_mask;
+    if (how == -1) {
+        irq_restore(flags);
+        return 0;
+    }
+    set &= ~((1u << 9) | (1u << 19));
+    switch (how) {
+        case 0: g_current_task->signal_mask |= set; break; /* SIG_BLOCK */
+        case 1: g_current_task->signal_mask &= ~set; break; /* SIG_UNBLOCK */
+        case 2: g_current_task->signal_mask = set; break; /* SIG_SETMASK */
+        default:
+            irq_restore(flags);
+            return -22;
+    }
+    if (g_current_task->state == TASK_BLOCKED &&
+        (g_current_task->signal_pending & ~g_current_task->signal_mask))
+        g_current_task->state = TASK_READY;
+    irq_restore(flags);
+    return 0;
+}
+
+unsigned int sched_signal_pending(void) {
+    if (!g_current_task) return 0;
+    unsigned int flags = irq_save();
+    unsigned int pending = g_current_task->signal_pending & g_current_task->signal_mask;
+    irq_restore(flags);
+    return pending;
+}
+
+int sched_signal_suspend(unsigned int mask, unsigned int* old_mask) {
+    if (!g_current_task) return -22;
+    unsigned int flags = irq_save();
+    task_t* task = g_current_task;
+    if (old_mask) *old_mask = task->signal_mask;
+    task->sigsuspend_old_mask = task->signal_mask;
+    task->sigsuspend_active = 1;
+    task->signal_mask = mask & ~((1u << 9) | (1u << 19));
+    while (!(task->signal_pending & ~task->signal_mask)) {
+        task->state = TASK_BLOCKED;
+        sched_schedule_locked();
+    }
+    irq_restore(flags);
+    return -4; /* EINTR */
+}
+
+int sched_signal_send(unsigned int target, int signal, int thread_directed) {
+    if (signal < 0 || signal >= 32) return -22;
+    if (!target) return -3;
+    unsigned int flags = irq_save();
+    task_t* selected = (task_t*)0;
+    if (thread_directed) {
+        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+            task_t* task = &g_tasks[i];
+            if (task->pid == target && task->state != TASK_UNUSED &&
+                task->state != TASK_ZOMBIE && task->vm_space) {
+                selected = task;
+                break;
+            }
+        }
+    } else {
+        task_t* fallback = (task_t*)0;
+        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+            task_t* task = &g_tasks[i];
+            if ((task->pid != target && task->tgid != target) ||
+                task->state == TASK_UNUSED || task->state == TASK_ZOMBIE || !task->vm_space)
+                continue;
+            if (!fallback) fallback = task;
+            if (signal && !(task->signal_mask & (1u << signal))) {
+                selected = task;
+                break;
+            }
+        }
+        if (!selected) selected = fallback;
+    }
+    if (!selected) {
+        irq_restore(flags);
+        return -3; /* ESRCH */
+    }
+    if (signal) {
+        task_t* leader = sched_signal_leader_locked(selected);
+        if (leader->signal_actions[signal].handler != 1u) {
+            selected->signal_pending |= 1u << signal;
+            if (selected->state == TASK_BLOCKED &&
+                !(selected->signal_mask & (1u << signal)))
+                selected->state = TASK_READY;
+        }
+    }
+    irq_restore(flags);
+    return 0;
+}
+
+int sched_signal_take(int* signal, sched_signal_action_t* action,
+                      unsigned int* old_mask) {
+    if (!g_current_task || !signal || !action || !old_mask) return 0;
+    unsigned int flags = irq_save();
+    task_t* task = g_current_task;
+    unsigned int available = task->signal_pending & ~task->signal_mask;
+    if (!available) {
+        irq_restore(flags);
+        return 0;
+    }
+    int number = 1;
+    while (!(available & (1u << number))) number++;
+    task->signal_pending &= ~(1u << number);
+    task_t* leader = sched_signal_leader_locked(task);
+    *action = leader->signal_actions[number];
+    *old_mask = task->sigsuspend_active
+        ? task->sigsuspend_old_mask : task->signal_mask;
+    task->sigsuspend_active = 0;
+    if (!(action->flags & 0x40000000u))
+        task->signal_mask |= 1u << number;
+    task->signal_mask |= action->mask & ~((1u << 9) | (1u << 19));
+    if (action->flags & 0x80000000u) {
+        sched_signal_action_t reset = {0, 0, 0, 0};
+        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+            task_t* member = &g_tasks[i];
+            if (member->state == TASK_UNUSED) continue;
+            if (member == leader ||
+                member->tgid == (leader->tgid ? leader->tgid : leader->pid) ||
+                (leader->vm_space && member->vm_space == leader->vm_space))
+                member->signal_actions[number] = reset;
+        }
+    }
+    *signal = number;
+    irq_restore(flags);
+    return 1;
+}
+
+void sched_signal_restore_mask(unsigned int mask) {
+    if (!g_current_task) return;
+    unsigned int flags = irq_save();
+    g_current_task->signal_mask = mask & ~((1u << 9) | (1u << 19));
+    irq_restore(flags);
 }

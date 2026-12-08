@@ -2,7 +2,6 @@
 #include "cykastd.h"
 #include "pci.h"
 #include "paging.h"
-#include "e820.h"
 
 #define NVME_CLASS          0x01u
 #define NVME_SUBCLASS       0x08u
@@ -76,64 +75,6 @@ static int nvme_address(const void* pointer, unsigned int* address) {
     unsigned int value = (unsigned int)pointer;
     if (!pointer || value > 0xFFFFFFFFu - NVME_PAGE_SIZE) return -1;
     *address = value;
-    return 0;
-}
-
-static int nvme_mmio_region_is_reserved(unsigned int address, unsigned int length) {
-    const e820_entry_t* map = e820_entries();
-    unsigned int count = e820_count();
-    if (!count || address > 0xFFFFFFFFu - length) return 0;
-    unsigned int end = address + length;
-    for (unsigned int i = 0; i < count; ++i) {
-        unsigned int base, region_end;
-        if (map[i].type != E820_TYPE_USABLE || !e820_entry_range(&map[i], &base, &region_end))
-            continue;
-        if (base < end && address < region_end) return 0;
-    }
-    return 1;
-}
-
-static int nvme_bar_conflicts(unsigned int address, unsigned int length,
-                              const pci_device_t* nvme_device) {
-    unsigned int end = address + length;
-    for (unsigned int bus = 0; bus < 256; ++bus) {
-        for (unsigned char slot = 0; slot < 32; ++slot) {
-            unsigned short vendor0 = pci_read_config_word((unsigned char)bus,
-                slot, 0, PCI_VENDOR_ID);
-            if (vendor0 == 0xFFFF || vendor0 == 0) continue;
-            unsigned char functions =
-                (pci_read_config_byte((unsigned char)bus, slot, 0, 0x0E) & 0x80u)
-                    ? 8u : 1u;
-            for (unsigned char function = 0; function < functions; ++function) {
-                unsigned short vendor = function == 0 ? vendor0 :
-                    pci_read_config_word((unsigned char)bus, slot, function, PCI_VENDOR_ID);
-                if (vendor == 0xFFFF || vendor == 0) continue;
-                if (bus == nvme_device->bus && slot == nvme_device->slot &&
-                    function == nvme_device->func) continue;
-                for (unsigned int bar = 0; bar < 6; ++bar) {
-                    unsigned char offset = (unsigned char)(0x10u + bar * 4u);
-                    unsigned int value = pci_read_config_dword((unsigned char)bus,
-                        slot, function, offset);
-                    if (value & 1u) continue;
-                    unsigned int base = value & ~0x0Fu;
-                    if (base && base >= address && base < end) return 1;
-                    if (((value >> 1) & 3u) == 2u) ++bar;
-                }
-            }
-        }
-    }
-    return 0;
-}
-
-static unsigned int nvme_choose_low_mmio(const pci_device_t* device) {
-    static const unsigned int candidates[] = {
-        0xE0000000u, 0xD0000000u, 0xC0000000u, 0xB0000000u
-    };
-    for (unsigned int i = 0; i < sizeof(candidates) / sizeof(candidates[0]); ++i) {
-        unsigned int address = candidates[i];
-        if (nvme_mmio_region_is_reserved(address, 0x4000u) &&
-            !nvme_bar_conflicts(address, 0x4000u, device)) return address;
-    }
     return 0;
 }
 
@@ -250,36 +191,15 @@ int nvme_probe(unsigned int* sector_count) {
     unsigned int bar_high = pci_read_config_dword(controller.bus, controller.slot,
                                                    controller.func, 0x14);
     if ((bar_low & 1u) || (bar_low & 6u) != 4u) return 0;
-    unsigned int mmio = bar_low & ~0x0Fu;
-    if (bar_high != 0) {
-        /* This kernel has 32-bit physical mappings. Reassign a 64-bit BAR
-         * into a reserved PCI MMIO hole when firmware placed it above 4 GiB. */
-        unsigned int relocated = nvme_choose_low_mmio(&controller);
-        if (!relocated) return 0;
-        unsigned short old_command = pci_read_config_word(controller.bus,
-            controller.slot, controller.func, 0x04);
-        pci_write_config_word(controller.bus, controller.slot, controller.func,
-                              0x04, old_command & ~0x0002u);
-        pci_write_config_dword(controller.bus, controller.slot, controller.func,
-                               0x10, relocated | (bar_low & 0x0Fu));
-        pci_write_config_dword(controller.bus, controller.slot, controller.func,
-                               0x14, 0);
-        pci_write_config_word(controller.bus, controller.slot, controller.func,
-                              0x04, old_command);
-        bar_low = pci_read_config_dword(controller.bus, controller.slot,
-                                         controller.func, 0x10);
-        bar_high = pci_read_config_dword(controller.bus, controller.slot,
-                                          controller.func, 0x14);
-        if (bar_high != 0 || (bar_low & ~0x0Fu) != relocated) return 0;
-        mmio = relocated;
-    }
-    if (!mmio || mmio > 0xFFFFDFFFu) return 0;
+    /* A 64-bit BAR may lie above 4 GiB; PAE maps it where it is. */
+    unsigned long long mmio = ((unsigned long long)bar_high << 32) | (bar_low & ~0x0Fu);
+    if (!mmio) return 0;
     unsigned short command_register = pci_read_config_word(controller.bus,
         controller.slot, controller.func, 0x04);
     pci_write_config_word(controller.bus, controller.slot, controller.func, 0x04,
                           command_register | 0x0006u);
-    if (paging_map_mmio_range(mmio, 0x2000u) != 0) return 0;
-    g_nvme_registers = mmio;
+    g_nvme_registers = (unsigned int)paging_ioremap(mmio, 0x2000u);
+    if (!g_nvme_registers) return 0;
 
     unsigned long long capability = *nvme_reg64(0x00);
     unsigned int max_queue_entries = (unsigned int)(capability & 0xFFFFu) + 1u;

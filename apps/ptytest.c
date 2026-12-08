@@ -155,6 +155,20 @@ static void interrupt(void) {
     usleep(100000);
     write(master, "\x1c", 1);
     check(child_status(pid) == 131, "^\\ stops even a program that never calls the kernel (status 131)", 0);
+
+    /* The leader counts the keys; no other program may read (and clear) it. */
+    pid = fork();
+    if (pid == 0) {
+        unsigned int n = 0;
+        int r = ioctl(slave, TIOCCYKINTR, &n);
+        _exit(r < 0 && errno == EACCES ? 0 : 1);
+    }
+    check(child_status(pid) == 0, "TIOCCYKINTR is refused to a program that is not the leader", 0);
+    unsigned int count = 99;
+    check(ioctl(slave, TIOCCYKINTR, &count) == 0 && count == 2, "the leader reads both interrupt keys",
+          (int)count);
+    check(ioctl(slave, TIOCCYKINTR, &count) == 0 && count == 0, "and the count is then reset", (int)count);
+    check(ioctl(master, TIOCCYKINTR, &count) < 0 && errno == EACCES, "the master side may not read it", errno);
     close(slave);
     close(master);
 

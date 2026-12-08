@@ -10,6 +10,12 @@
 #ifndef _SYS_TYPES_H
 #define _SYS_TYPES_H
 
+#include <cykos/pthreadtypes.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #if !defined(_GCC_SIZE_T)
 #define _GCC_SIZE_T
 typedef __SIZE_TYPE__ size_t;
@@ -26,5 +32,11 @@ typedef unsigned int   ino_t;
 typedef unsigned int   nlink_t;
 typedef int            time_t;
 typedef long           suseconds_t;
+typedef unsigned int   blksize_t;
+typedef unsigned int   blkcnt_t;
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

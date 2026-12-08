@@ -49,6 +49,7 @@
 #define SO_REUSEADDR_  2
 #define SO_TYPE_       3
 #define SO_ERROR_      4
+#define SO_ACCEPTCONN_ 30
 #define SO_BROADCAST_  6
 #define SO_SNDBUF_     7
 #define SO_RCVBUF_     8
@@ -1215,6 +1216,7 @@ int sock_getopt(int id, int level, int name, void* val, unsigned int* len) {
         switch (name) {
             case SO_ERROR_: v = s->error; s->error = 0; break;
             case SO_TYPE_: v = s->type; break;
+            case SO_ACCEPTCONN_: v = s->state == TCP_LISTEN; break;
             case SO_REUSEADDR_: v = s->reuseaddr; break;
             case SO_RCVBUF_: v = (int)s->rx_cap; break;
             case SO_SNDBUF_: v = (int)(s->tx_cap ? s->tx_cap : NET_IP_MAX); break;

@@ -23,6 +23,13 @@ typedef struct {
     unsigned int total_ticks;
 } sched_task_info_t;
 
+typedef struct {
+    unsigned int handler;
+    unsigned int mask;
+    unsigned int flags;
+    unsigned int restorer;
+} sched_signal_action_t;
+
 void sched_init(void);
 int sched_spawn_kernel(const char* name, void (*entry)(void*), void* arg);
 void sched_exit(int exit_code) __attribute__((noreturn));
@@ -41,7 +48,17 @@ void sched_set_current_tls_base(unsigned int tls_base);
 int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
                           const registers_t* child_regs, unsigned int parent_pid);
 int sched_waitpid(unsigned int parent_pid, int target_pid, int* status_out, int options);
+/* User threads: tasks sharing a process's address space and PID. */
+int sched_spawn_user_thread(const registers_t* regs, unsigned int tgid, unsigned int tls_base);
+void sched_end_group_threads(unsigned int tgid);
+unsigned int sched_current_tid(void);
+int sched_current_is_thread(void);
+int sched_futex_wait(volatile unsigned int* addr, unsigned int expected, unsigned int timeout_ms);
+int sched_futex_wake(volatile unsigned int* addr, int count);
 unsigned int sched_current_pid(void);
+/* The parent of the current forked task; 0 for the foreground program,
+ * kernel tasks and orphans. */
+unsigned int sched_current_parent_pid(void);
 /* The system-wide process ID allocator (also used for foreground programs). */
 unsigned int sched_alloc_pid(void);
 /* Re-parents parent_pid's children to nobody so they are reaped on exit. */
@@ -55,5 +72,14 @@ int sched_kill_task(unsigned int pid, int exit_status);
 /* The exit status the current task was asked to end with, or 0. */
 int sched_current_kill_requested(void);
 int sched_list_tasks(sched_task_info_t* out, int max_tasks);
+int sched_signal_action(int signal, const sched_signal_action_t* action,
+                        sched_signal_action_t* old_action);
+int sched_signal_mask(int how, unsigned int set, unsigned int* old_set);
+unsigned int sched_signal_pending(void);
+int sched_signal_suspend(unsigned int mask, unsigned int* old_mask);
+int sched_signal_send(unsigned int target, int signal, int thread_directed);
+int sched_signal_take(int* signal, sched_signal_action_t* action,
+                      unsigned int* old_mask);
+void sched_signal_restore_mask(unsigned int mask);
 
 #endif /* CYKOS_SCHED_H */

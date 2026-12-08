@@ -10,6 +10,10 @@
 #ifndef _STDIO_H
 #define _STDIO_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <stddef.h>
 #include <stdarg.h>
 #include <sys/types.h>
@@ -88,6 +92,7 @@ ssize_t getline(char** lineptr, size_t* n, FILE* stream);
 ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* stream);
 void  flockfile(FILE* stream);
 void  funlockfile(FILE* stream);
+int   ftrylockfile(FILE* stream);
 
 int   fgetc(FILE* stream);
 int   getc(FILE* stream);
@@ -122,5 +127,11 @@ int   dprintf(int fd, const char* format, ...);
 int   vdprintf(int fd, const char* format, __gnuc_va_list ap);
 int   asprintf(char** strp, const char* format, ...);
 int   vasprintf(char** strp, const char* format, __gnuc_va_list ap);
+
+int renameat(int olddirfd, const char* oldpath, int newdirfd, const char* newpath);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

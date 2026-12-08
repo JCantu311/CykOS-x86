@@ -183,6 +183,10 @@ duk_idx_t duk_push_c_function(duk_context *ctx, duk_c_function func, duk_idx_t n
 duk_idx_t duk_push_error_object(duk_context *ctx, duk_errcode_t err_code, const char *fmt, ...)
 	__attribute__((format(printf, 3, 4)));
 void *duk_push_buffer(duk_context *ctx, duk_size_t size, duk_bool_t dynamic);
+/* CykOS extension: pushes an ArrayBuffer that takes over BUF (from malloc;
+ * SIZE > 0), freed with free() when the ArrayBuffer is collected. Pushes
+ * undefined (and frees BUF) when it cannot be made. */
+void duk_cykos_push_owned_buffer(duk_context *ctx, void *buf, duk_size_t size);
 void duk_push_buffer_object(duk_context *ctx, duk_idx_t idx_buffer,
 		duk_size_t byte_offset, duk_size_t byte_length, duk_uint_t flags);
 void duk_push_context_dump(duk_context *ctx);

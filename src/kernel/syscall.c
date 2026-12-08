@@ -9,6 +9,7 @@
 #include "paging.h"
 #include "usb.h"
 #include "sched.h"
+#include "gdt.h"
 #include "net.h"
 #include "terminal.h"
 #include "rtc.h"
@@ -17,6 +18,7 @@
 #include "shm.h"
 #include "unixsock.h"
 #include "pty.h"
+#include <stddef.h>
 
 /* Open-file slots shared by all processes, and the per-process descriptor
  * limit (descriptor numbers stay below libc's FD_SETSIZE of 64). */
@@ -26,6 +28,57 @@
 /* Pipe capacity. Programs written for Linux assume 64 KiB (e.g. Links writes
  * its start-up data into a pipe it only reads later); POSIX only requires 512. */
 #define PIPE_BUF_SIZE 65536
+
+typedef struct {
+    int signo;
+    int error;
+    int code;
+    int pid;
+    unsigned int uid;
+    unsigned int address;
+    int status;
+    unsigned int value;
+} syscall_siginfo_t;
+
+typedef struct {
+    unsigned int gregs[19];
+    unsigned int fpregs;
+    unsigned int oldmask;
+    unsigned int cr2;
+} syscall_mcontext_t;
+
+typedef struct {
+    unsigned int flags;
+    unsigned int link;
+    struct {
+        unsigned int sp;
+        int flags;
+        unsigned int size;
+    } stack;
+    syscall_mcontext_t mcontext;
+    unsigned int sigmask;
+    unsigned char fpstate[112];
+} syscall_ucontext_t;
+
+typedef struct {
+    unsigned int restorer;
+    int signal;
+    unsigned int info_address;
+    unsigned int context_address;
+    syscall_siginfo_t info;
+    syscall_ucontext_t context;
+} syscall_signal_frame_t;
+
+typedef struct {
+    unsigned int handler;
+    unsigned int mask;
+    int flags;
+    unsigned int restorer;
+} syscall_sigaction_t;
+
+_Static_assert(sizeof(syscall_siginfo_t) == 32, "siginfo ABI size");
+_Static_assert(sizeof(syscall_ucontext_t) == 224, "ucontext ABI size");
+_Static_assert(sizeof(syscall_sigaction_t) == 16, "sigaction ABI size");
 
 typedef struct {
     char data[PIPE_BUF_SIZE];
@@ -47,6 +100,10 @@ typedef struct {
 #define OPEN_APPEND  0x0400
 #define OPEN_NONBLOCK 0x0800
 #define OPEN_LARGEFILE 0x8000
+#define OPEN_NOFOLLOW  0x20000  /* there are no symbolic links */
+#define OPEN_CLOEXEC   0x80000  /* sets FD_CLOEXEC on the new descriptor */
+#define OPEN_SUPPORTED (OPEN_ACCMODE | OPEN_CREAT | OPEN_EXCL | OPEN_NOCTTY | OPEN_TRUNC | \
+                        OPEN_APPEND | OPEN_NONBLOCK | OPEN_LARGEFILE | OPEN_NOFOLLOW | OPEN_CLOEXEC)
 
 typedef struct {
     int in_use;
@@ -65,11 +122,13 @@ typedef struct {
     int unix_sock;     /* AF_UNIX socket id + 1 (unixsock.c); 0 otherwise */
     int pty;           /* pseudo-terminal number + 1 (pty.c); 0 otherwise */
     int pty_master;    /* with `pty`: the master side (/dev/ptmx), else the slave */
+    int cloexec;       /* FD_CLOEXEC: closed when this process calls execve */
 } fd_table_t;
 
 #define FD_DEVICE_NULL 1   /* /dev/null: reads end of file, writes vanish */
 #define FD_DEVICE_ZERO 2   /* /dev/zero: reads zeroes, writes vanish */
 #define FD_DEVICE_INPUT 3  /* /dev/input: keyboard and mouse events (input.c) */
+#define FD_DEVICE_RANDOM 4 /* /dev/random, /dev/urandom: random.c's generator */
 
 #define INFLIGHT_OWNER 0xFFFFFFFEu   /* descriptors in flight on an AF_UNIX socket */
 
@@ -97,8 +156,10 @@ static int syscall_pty_path(const char* path) {
 
 /* Device files (case-insensitive like the rest of the filesystem). */
 static int syscall_device_for_path(const char* path) {
-    static const char* names[] = { "/DEV/NULL", "/DEV/ZERO", "/DEV/INPUT" };
-    for (int d = 0; d < 3; d++) {
+    static const char* names[] = { "/DEV/NULL", "/DEV/ZERO", "/DEV/INPUT", "/DEV/RANDOM", "/DEV/URANDOM" };
+    static const int devices[] = { FD_DEVICE_NULL, FD_DEVICE_ZERO, FD_DEVICE_INPUT,
+                                   FD_DEVICE_RANDOM, FD_DEVICE_RANDOM };
+    for (int d = 0; d < 5; d++) {
         const char* a = path;
         const char* b = names[d];
         while (*a && *b) {
@@ -107,7 +168,7 @@ static int syscall_device_for_path(const char* path) {
             a++;
             b++;
         }
-        if (!*a && !*b) return d + 1;
+        if (!*a && !*b) return devices[d];
     }
     return 0;
 }
@@ -135,6 +196,13 @@ static int g_pipe_err_mode;
 static char* g_pipe_err;
 static unsigned int g_pipe_err_capacity;
 static unsigned int g_pipe_err_len;
+/* Spools stand in for the buffers above when set (see syscall_spool_t). */
+static syscall_spool_t* g_pipe_input_spool;
+static syscall_spool_t* g_pipe_output_spool;
+static syscall_spool_t* g_pipe_err_spool;
+
+static int pipe_has_input(void) { return g_pipe_input || g_pipe_input_spool; }
+static int pipe_has_output(void) { return g_pipe_output || g_pipe_output_spool; }
 
 #define DEFERRED_CONSOLE_CAPACITY 4096
 typedef struct {
@@ -178,12 +246,16 @@ typedef struct {
 static sys_dirent_t* g_listdir_out;
 static unsigned int g_listdir_cap;
 static unsigned int g_listdir_cnt;
+static unsigned int g_listdir_skip;   /* entries still to pass over */
+static unsigned int g_listdir_index;  /* index of the next entry seen */
 
 static void syscall_listdir_cb(const char* name, unsigned int size, unsigned char is_dir) {
     (void)size;
     if (!g_listdir_out || g_listdir_cnt >= g_listdir_cap || !name) return;
+    g_listdir_index++;
+    if (g_listdir_skip) { g_listdir_skip--; return; }
     sys_dirent_t* ent = &g_listdir_out[g_listdir_cnt++];
-    ent->d_ino = g_listdir_cnt;
+    ent->d_ino = g_listdir_index;
     ent->d_type = is_dir ? 4u : 8u; /* DT_DIR=4, DT_REG=8 */
     unsigned int i = 0;
     while (name[i] && i < sizeof(ent->d_name) - 1u) {
@@ -277,6 +349,13 @@ void syscall_pty_stop_users(int id, unsigned int spare, unsigned int spare2, int
         if (k < count) continue;
         if (count < 16u) stopped[count++] = pid;
         (void)usercmd_kill_process(pid, exit_status);
+    }
+}
+
+/* execve: the new program does not see FD_CLOEXEC descriptors. */
+static void syscall_close_cloexec_fds(unsigned int pid) {
+    for (int i = 0; i < MAX_FDS; i++) {
+        if (g_fds[i].in_use && g_fds[i].owner == pid && g_fds[i].cloexec) syscall_close_fd_slot(i);
     }
 }
 
@@ -510,6 +589,15 @@ static int syscall_display_unmap(void) {
 static void syscall_exit_current_task(int exit_code) __attribute__((noreturn));
 static void syscall_exit_current_task(int exit_code) {
     unsigned int pid = sched_current_pid();
+    if (sched_current_is_thread()) {
+        /* A thread ending the whole process (exit(), a fault): the process's
+         * first task does the cleanup when it is stopped in turn. Being
+         * stopped for that reason ends only this thread. */
+        if (!sched_current_kill_requested())
+            (void)usercmd_kill_process(pid, exit_code ? exit_code : 0x100);
+        sched_exit(exit_code);
+    }
+    sched_end_group_threads(pid);
     syscall_close_process_fds(pid);
     paging_space_t* space = sched_get_current_vm_space();
     sched_set_current_vm_space((void*)0);
@@ -525,10 +613,143 @@ static void syscall_print_hex(unsigned int value) {
     print_string(text);
 }
 
-void syscall_exit_if_killed(const registers_t* regs) {
-    if (!regs || (regs->cs & 3u) == 0 || sched_current_pid() <= 1u) return;
+static int syscall_user_range_valid(const registers_t* regs,
+                                    unsigned int address,
+                                    unsigned int length);
+
+static void syscall_signal_save_context(syscall_ucontext_t* context,
+                                        const registers_t* regs,
+                                        unsigned int old_mask) {
+    memset(context, 0, sizeof(*context));
+    context->mcontext.gregs[0] = regs->gs;
+    context->mcontext.gregs[1] = regs->fs;
+    context->mcontext.gregs[2] = GDT_USER_DATA;
+    context->mcontext.gregs[3] = regs->ds;
+    context->mcontext.gregs[4] = regs->edi;
+    context->mcontext.gregs[5] = regs->esi;
+    context->mcontext.gregs[6] = regs->ebp;
+    context->mcontext.gregs[7] = regs->useresp;
+    context->mcontext.gregs[8] = regs->ebx;
+    context->mcontext.gregs[9] = regs->edx;
+    context->mcontext.gregs[10] = regs->ecx;
+    context->mcontext.gregs[11] = regs->eax;
+    context->mcontext.gregs[12] = regs->int_no;
+    context->mcontext.gregs[13] = regs->err_code;
+    context->mcontext.gregs[14] = regs->eip;
+    context->mcontext.gregs[15] = regs->cs;
+    context->mcontext.gregs[16] = regs->eflags;
+    context->mcontext.gregs[17] = regs->useresp;
+    context->mcontext.gregs[18] = regs->ss;
+    context->sigmask = old_mask;
+}
+
+static void syscall_signal_exit(int exit_code) __attribute__((noreturn));
+static void syscall_signal_exit(int exit_code) {
+    if (sched_current_pid() <= 1u && usercmd_is_app_started()) {
+        usercmd_terminate(exit_code);
+        for (;;) __asm__ volatile("sti; hlt");
+    }
+    syscall_exit_current_task(exit_code);
+}
+
+static void syscall_signal_deliver(registers_t* regs) {
+    if (!regs || (regs->cs & 3u) == 0 || !sched_get_current_vm_space())
+        return;
+
+    int signal;
+    sched_signal_action_t action;
+    unsigned int old_mask;
+    while (sched_signal_take(&signal, &action, &old_mask)) {
+        if (action.handler == 1u) {
+            sched_signal_restore_mask(old_mask);
+            continue;
+        }
+        if (action.handler == 0u) {
+            if (signal == 17 || signal == 18 || signal == 23 || signal == 28) {
+                sched_signal_restore_mask(old_mask);
+                continue;
+            }
+            syscall_signal_exit(128 + signal);
+        }
+
+        unsigned int user_stack = regs->useresp;
+        if (user_stack < sizeof(syscall_signal_frame_t) + 15u ||
+            !syscall_user_range_valid(regs, action.handler, 1u) ||
+            !syscall_user_range_valid(regs, action.restorer, 1u)) {
+            syscall_signal_exit(128 + 11);
+        }
+        unsigned int frame_address =
+            (user_stack - (unsigned int)sizeof(syscall_signal_frame_t) - 15u) & ~15u;
+        if (!syscall_user_range_valid(regs, frame_address,
+                                      sizeof(syscall_signal_frame_t)) ||
+            !paging_user_range_writable(frame_address,
+                                        sizeof(syscall_signal_frame_t)))
+            syscall_signal_exit(128 + 11);
+
+        syscall_signal_frame_t* frame = (syscall_signal_frame_t*)frame_address;
+        memset(frame, 0, sizeof(*frame));
+        frame->restorer = action.restorer;
+        frame->signal = signal;
+        frame->info_address = frame_address +
+            (unsigned int)offsetof(syscall_signal_frame_t, info);
+        frame->context_address = frame_address +
+            (unsigned int)offsetof(syscall_signal_frame_t, context);
+        frame->info.signo = signal;
+        frame->info.code = 0;
+        syscall_signal_save_context(&frame->context, regs, old_mask);
+        frame->context.mcontext.fpregs =
+            frame_address + (unsigned int)offsetof(syscall_signal_frame_t, context) +
+            (unsigned int)offsetof(syscall_ucontext_t, fpstate);
+        frame->context.stack.flags = 2;
+
+        regs->useresp = frame_address;
+        regs->eip = action.handler;
+        if (action.flags & 4) {
+            ((unsigned int*)frame_address)[2] = frame->info_address;
+            ((unsigned int*)frame_address)[3] = frame->context_address;
+        }
+        return;
+    }
+}
+
+static int syscall_signal_return(registers_t* regs) {
+    if (!regs || (regs->cs & 3u) == 0 || regs->useresp < sizeof(syscall_signal_frame_t) - 4u)
+        return -EFAULT;
+    unsigned int frame_address = regs->useresp - 4u;
+    if (!syscall_user_range_valid(regs, frame_address,
+                                  sizeof(syscall_signal_frame_t)))
+        return -EFAULT;
+    syscall_signal_frame_t* frame = (syscall_signal_frame_t*)frame_address;
+    syscall_ucontext_t* context = &frame->context;
+    unsigned int* g = context->mcontext.gregs;
+    unsigned int eip = g[14];
+    unsigned int useresp = g[17];
+    if (!syscall_user_range_valid(regs, eip, 1u) || useresp < 4u ||
+        !paging_user_range_writable(useresp - 1u, 1u))
+        return -EFAULT;
+
+    regs->edi = g[4];
+    regs->esi = g[5];
+    regs->ebp = g[6];
+    regs->ebx = g[8];
+    regs->edx = g[9];
+    regs->ecx = g[10];
+    regs->eax = g[11];
+    regs->eip = eip;
+    regs->useresp = useresp;
+    regs->cs = GDT_USER_CODE;
+    regs->ss = GDT_USER_DATA;
+    regs->ds = GDT_USER_DATA;
+    regs->eflags = (g[16] & 0x00000CD5u) | 0x202u;
+    sched_signal_restore_mask(context->sigmask);
+    return 0;
+}
+
+void syscall_exit_if_killed(registers_t* regs) {
+    if (!regs || (regs->cs & 3u) == 0 || !sched_get_current_vm_space()) return;
     int status = sched_current_kill_requested();
     if (status) syscall_exit_current_task(status);   /* 128 + the signal it stands in for */
+    syscall_signal_deliver(regs);
 }
 
 void syscall_exit_faulted_task(registers_t* regs) {
@@ -652,27 +873,50 @@ void syscall_close_process_fds(unsigned int owner) {
     }
 }
 
+/* User paths may be longer than the 128-byte kernel form as long as they
+ * shrink to fit once "." and ".." are resolved, as compiler search paths
+ * such as /usr/lib/gcc/<target>/<ver>/../../../../include/... do. */
+#define SYSCALL_USER_PATH_MAX 256u
+
 static int syscall_absolute_path(const char* path, char output[128]) {
     if (!path || !path[0]) return -1;
     /* Bound the scan so a malformed path cannot run into unrelated memory. */
     unsigned int length = 0;
-    while (length < 128 && path[length]) length++;
-    if (length == 128) return -1;
+    while (length < SYSCALL_USER_PATH_MAX && path[length]) length++;
+    if (length == SYSCALL_USER_PATH_MAX) return -1;
     if (path[0] == '/' || path[0] == '\\') {
-        if (length >= 128) return -1;
-        memcpy(output, path, length + 1);
-        return 0;
+        if (length < 128) {
+            memcpy(output, path, length + 1);
+            return 0;
+        }
+        return syscall_normalize_path(path, output);
     }
 
     char cwd[128];
     int cwd_length = syscall_getcwd_of(usercmd_current_pid(), cwd, sizeof(cwd));
     if (cwd_length < 0) return -1;
     unsigned int separator = cwd_length > 1 ? 1 : 0;
-    if ((unsigned int)cwd_length + separator + length >= 128) return -1;
-    memcpy(output, cwd, (unsigned int)cwd_length);
+    if ((unsigned int)cwd_length + separator + length < 128) {
+        memcpy(output, cwd, (unsigned int)cwd_length);
+        unsigned int offset = (unsigned int)cwd_length;
+        if (separator) output[offset++] = '/';
+        memcpy(output + offset, path, length + 1);
+        return 0;
+    }
+    char joined[128 + SYSCALL_USER_PATH_MAX + 1];
+    memcpy(joined, cwd, (unsigned int)cwd_length);
     unsigned int offset = (unsigned int)cwd_length;
-    if (separator) output[offset++] = '/';
-    memcpy(output + offset, path, length + 1);
+    if (separator) joined[offset++] = '/';
+    memcpy(joined + offset, path, length + 1);
+    return syscall_normalize_path(joined, output);
+}
+
+/* A path naming a directory, where POSIX allows trailing slashes
+ * (mkdir("a/b/")): the absolute path without them. */
+static int syscall_dir_path(const char* path, char output[128]) {
+    if (syscall_absolute_path(path, output) != 0) return -1;
+    unsigned int length = strlen(output);
+    while (length > 1 && (output[length - 1] == '/' || output[length - 1] == '\\')) output[--length] = '\0';
     return 0;
 }
 
@@ -681,6 +925,15 @@ static int syscall_user_range_valid(const registers_t* regs,
                                     unsigned int length) {
     if ((regs->cs & 3u) == 0) return 1; /* Legacy kernel-mode callers. */
     return paging_user_range_valid(address, length);
+}
+
+/* For buffers the kernel writes: read-only pages (mprotect) fail here with
+ * EFAULT instead of faulting in the kernel. */
+static int syscall_user_range_writable(const registers_t* regs,
+                                       unsigned int address,
+                                       unsigned int length) {
+    if ((regs->cs & 3u) == 0) return 1;
+    return paging_user_range_writable(address, length);
 }
 
 static int syscall_user_string_valid(const registers_t* regs,
@@ -730,44 +983,57 @@ static int syscall_validate_user_arguments(const registers_t* regs,
         case SYS_EXECVE:
         case SYS_TRUNCATE:
         case SYS_RENAME:
-            if (number == SYS_RENAME && !syscall_user_string_valid(regs, (const char*)a2, 128u)) return 0;
+            if (number == SYS_RENAME &&
+                !syscall_user_string_valid(regs, (const char*)a2, SYSCALL_USER_PATH_MAX)) return 0;
             if (!syscall_user_string_valid(regs, (const char*)a1,
-                    number == SYS_PRINT_STRING ? 4096u : 128u)) return 0;
+                    number == SYS_PRINT_STRING ? 4096u : SYSCALL_USER_PATH_MAX)) return 0;
             break;
         default:
             break;
     }
 
     switch (number) {
+        case SYS_SIGACTION:
+            return (!a2 || syscall_user_range_valid(regs, a2, sizeof(syscall_sigaction_t))) &&
+                   (!a3 || syscall_user_range_writable(regs, a3, sizeof(syscall_sigaction_t)));
+        case SYS_SIGPROCMASK:
+            return (!a2 || syscall_user_range_valid(regs, a2, sizeof(unsigned int))) &&
+                   (!a3 || syscall_user_range_writable(regs, a3, sizeof(unsigned int)));
+        case SYS_SIGPENDING:
+            return syscall_user_range_writable(regs, a1, sizeof(unsigned int));
+        case SYS_SIGSUSPEND:
+            return syscall_user_range_valid(regs, a1, sizeof(unsigned int));
         case SYS_SOUND_STREAM_WRITE:
             return a2 <= 0x100000u && (!a2 || syscall_user_range_valid(regs, a1, a2));
         case SYS_TIME:
-            return !a1 || syscall_user_range_valid(regs, a1, 4u);
+            return !a1 || syscall_user_range_writable(regs, a1, 4u);
         case SYS_MOUSE_POLL:
-            return syscall_user_range_valid(regs, a1, sizeof(cyk_mouse_state_t));
+            return syscall_user_range_writable(regs, a1, sizeof(cyk_mouse_state_t));
         case SYS_GETTIMEOFDAY:
-            return (!a1 || syscall_user_range_valid(regs, a1, 8u)) &&
-                   (!a2 || syscall_user_range_valid(regs, a2, 8u));
+            return (!a1 || syscall_user_range_writable(regs, a1, 8u)) &&
+                   (!a2 || syscall_user_range_writable(regs, a2, 8u));
         case SYS_CLOCK_GETTIME:
-            return syscall_user_range_valid(regs, a2, 8u);
+            return syscall_user_range_writable(regs, a2, 8u);
         case SYS_GETRANDOM:
-            return a2 <= 0x10000u && (!a2 || syscall_user_range_valid(regs, a1, a2));
+            return a2 <= 0x10000u && (!a2 || syscall_user_range_writable(regs, a1, a2));
         case SYS_WAIT:
-            return !a1 || syscall_user_range_valid(regs, a1, sizeof(int));
+            return !a1 || syscall_user_range_writable(regs, a1, sizeof(int));
         case SYS_WAITPID:
-            return !a2 || syscall_user_range_valid(regs, a2, sizeof(int));
+            return !a2 || syscall_user_range_writable(regs, a2, sizeof(int));
         case SYS_PIPE:
-            return syscall_user_range_valid(regs, a1, 2u * sizeof(int));
+            return syscall_user_range_writable(regs, a1, 2u * sizeof(int));
         case SYS_READ:
-        case SYS_WRITE:
         case SYS_FAT_READ:
-        case SYS_FAT_WRITE:
         case SYS_VFS_READ_FILE:
+            return a3 <= SYS_FILE_IO_LIMIT &&
+                   (!a3 || syscall_user_range_writable(regs, a2, a3));
+        case SYS_WRITE:
+        case SYS_FAT_WRITE:
         case SYS_VFS_WRITE_FILE:
             return a3 <= SYS_FILE_IO_LIMIT &&
                    (!a3 || syscall_user_range_valid(regs, a2, a3));
         case SYS_CYK_GETCWD:
-            return a2 <= 128u && (!a2 || syscall_user_range_valid(regs, a1, a2));
+            return a2 <= 128u && (!a2 || syscall_user_range_writable(regs, a1, a2));
         case SYS_GETCWD:
             /* Linux getcwd callers may pass PATH_MAX-sized buffers even
                though CykOS paths are currently limited to 128 bytes. GCC's
@@ -775,23 +1041,23 @@ static int syscall_validate_user_arguments(const registers_t* regs,
                rejects the initial request, so validate a bounded range
                rather than requiring the buffer to be exactly path-sized. */
             return a2 <= SYS_FILE_IO_LIMIT &&
-                   (!a2 || syscall_user_range_valid(regs, a1, a2));
+                   (!a2 || syscall_user_range_writable(regs, a1, a2));
         case SYS_STAT:
         case SYS_FSTAT:
-            return syscall_user_range_valid(regs, a2, 13u * sizeof(unsigned int));
+            return syscall_user_range_writable(regs, a2, 13u * sizeof(unsigned int));
         case SYS_SOUND_PLAY_SAMPLE:
             return a2 <= SYS_FILE_IO_LIMIT &&
                    (!a2 || syscall_user_range_valid(regs, a1, a2));
         case SYS_GFX_INFO:
-            return syscall_user_range_valid(regs, a1, 32u);
+            return syscall_user_range_writable(regs, a1, 32u);
         case SYS_GFX_MAP:
-            return !a1 || syscall_user_range_valid(regs, a1, 4u);
+            return !a1 || syscall_user_range_writable(regs, a1, 4u);
         case SYS_MMAP_ARGS:
             return syscall_user_range_valid(regs, a1, 6u * sizeof(unsigned int));
         case SYS_MEMFD_CREATE:
             return syscall_user_string_valid(regs, (const char*)a1, 256u);
         case SYS_SOCKETPAIR:
-            return syscall_user_range_valid(regs, regs->esi, 2u * sizeof(int));
+            return syscall_user_range_writable(regs, regs->esi, 2u * sizeof(int));
         case SYS_SENDMSG:
         case SYS_RECVMSG:
             return syscall_user_range_valid(regs, a2, 28u);
@@ -816,6 +1082,148 @@ static int syscall_validate_user_arguments(const registers_t* regs,
     }
 }
 
+/* ---- Spools ------------------------------------------------------------
+ * What a pipeline stage or redirection writes, kept in page frames from the
+ * page allocator: far more than the kernel heap (4 MiB) could hold, and no
+ * contiguous memory needed. */
+struct syscall_spool {
+    unsigned int* frames;          /* physical frames, PAGE-sized each */
+    unsigned int frame_count;
+    unsigned int frame_capacity;
+    unsigned int length;           /* bytes stored */
+    unsigned int limit;            /* bytes; 0: keep nothing (discard) */
+    int full;                      /* the limit was reached or memory ran out */
+};
+
+#define SPOOL_PAGE 4096u
+
+syscall_spool_t* syscall_spool_create(unsigned int limit) {
+    syscall_spool_t* sp = (syscall_spool_t*)kmalloc(sizeof(syscall_spool_t));
+    if (!sp) return 0;
+    memset(sp, 0, sizeof(*sp));
+    sp->limit = limit;
+    return sp;
+}
+
+void syscall_spool_destroy(syscall_spool_t* sp) {
+    if (!sp) return;
+    for (unsigned int i = 0; i < sp->frame_count; i++) paging_free_frame(sp->frames[i]);
+    free(sp->frames);
+    free(sp);
+}
+
+unsigned int syscall_spool_length(const syscall_spool_t* sp) {
+    return sp ? sp->length : 0;
+}
+
+int syscall_spool_full(const syscall_spool_t* sp) {
+    return sp && sp->full;
+}
+
+/* Appends up to n bytes; returns how many were taken (all of them for a
+ * discarding spool). */
+static unsigned int spool_append(syscall_spool_t* sp, const char* data, unsigned int n) {
+    if (!sp->limit) return n;
+    unsigned int done = 0;
+    while (done < n) {
+        if (sp->length >= sp->limit) { sp->full = 1; break; }
+        unsigned int page = sp->length / SPOOL_PAGE, offset = sp->length % SPOOL_PAGE;
+        if (page >= sp->frame_count) {
+            if (sp->frame_count == sp->frame_capacity) {
+                unsigned int capacity = sp->frame_capacity ? sp->frame_capacity * 2u : 16u;
+                unsigned int* frames = (unsigned int*)kmalloc(capacity * sizeof(unsigned int));
+                if (!frames) { sp->full = 1; break; }
+                if (sp->frame_count) memcpy(frames, sp->frames, sp->frame_count * sizeof(unsigned int));
+                free(sp->frames);
+                sp->frames = frames;
+                sp->frame_capacity = capacity;
+            }
+            unsigned int frame = paging_alloc_frame();
+            if (!frame) { sp->full = 1; break; }
+            sp->frames[sp->frame_count++] = frame;
+        }
+        unsigned int chunk = SPOOL_PAGE - offset;
+        if (chunk > n - done) chunk = n - done;
+        if (chunk > sp->limit - sp->length) chunk = sp->limit - sp->length;
+        memcpy((char*)paging_frame_pointer(sp->frames[page]) + offset, data + done, chunk);
+        sp->length += chunk;
+        done += chunk;
+    }
+    return done;
+}
+
+unsigned int syscall_spool_read(const syscall_spool_t* sp, unsigned int offset, void* out, unsigned int n) {
+    if (!sp || offset >= sp->length) return 0;
+    if (n > sp->length - offset) n = sp->length - offset;
+    unsigned int done = 0;
+    while (done < n) {
+        unsigned int page = (offset + done) / SPOOL_PAGE, in = (offset + done) % SPOOL_PAGE;
+        unsigned int chunk = SPOOL_PAGE - in;
+        if (chunk > n - done) chunk = n - done;
+        memcpy((char*)out + done, (const char*)paging_frame_pointer(sp->frames[page]) + in, chunk);
+        done += chunk;
+    }
+    return done;
+}
+
+/* Writes the spool to PATH (replacing it, or appended to it), one page at a
+ * time. 0, or -1 when the file cannot be written. */
+int syscall_spool_write_file(const char* path, const syscall_spool_t* sp, int append) {
+    vfs_file_t file;
+    int exists = vfs_find_file(path, &file) == 0;
+    if (exists && (file.attributes & 0x10)) return -1;
+    if (!exists || !append) {
+        if (vfs_write_file(path, "", 0) != 0 || vfs_find_file(path, &file) != 0) return -1;
+    }
+    unsigned int offset = file.size;
+    unsigned int length = syscall_spool_length(sp);
+    if (!length) return 0;
+    if (vfs_can_write_at(&file)) {
+        for (unsigned int done = 0; done < length;) {
+            unsigned int page = done / SPOOL_PAGE;
+            unsigned int chunk = length - done < SPOOL_PAGE ? length - done : SPOOL_PAGE;
+            if (vfs_write_at(&file, offset + done, paging_frame_pointer(sp->frames[page]), chunk) != (int)chunk)
+                return -1;
+            done += chunk;
+            /* the entry may change as the file grows (its first block) */
+            if (done < length && vfs_find_file(path, &file) != 0) return -1;
+        }
+        vfs_sync();
+        return 0;
+    }
+    /* A driver without in-place writes: the whole file at once. */
+    unsigned int total = offset + length;
+    if (total < offset) return -1;
+    char* data = (char*)kmalloc(total ? total : 1);
+    if (!data) return -1;
+    int ok = (!offset || vfs_read_at(&file, 0, data, offset) == (int)offset) &&
+             syscall_spool_read(sp, 0, data + offset, length) == length &&
+             vfs_write_file(path, data, total) == 0;
+    free(data);
+    return ok ? 0 : -1;
+}
+
+/* cp for the shell: copies SRC over DST through a spool, so a file of any
+ * size is copied whole. The number of bytes copied, or -1. */
+int syscall_copy_file(const char* src, const char* dst) {
+    vfs_file_t file;
+    if (vfs_find_file(src, &file) != 0 || (file.attributes & 0x10) || file.size > 0x7FFFFFFFu) return -1;
+    syscall_spool_t* sp = syscall_spool_create(0xFFFFFFFFu);
+    char* chunk = (char*)kmalloc(SPOOL_PAGE);
+    int ok = sp && chunk;
+    unsigned int offset = 0;
+    while (ok && offset < file.size) {
+        unsigned int n = file.size - offset < SPOOL_PAGE ? file.size - offset : SPOOL_PAGE;
+        int got = vfs_read_at(&file, offset, chunk, n);
+        if (got <= 0 || spool_append(sp, chunk, (unsigned int)got) != (unsigned int)got) ok = 0;
+        else offset += (unsigned int)got;
+    }
+    if (ok && syscall_spool_write_file(dst, sp, 0) != 0) ok = 0;
+    if (chunk) free(chunk);
+    syscall_spool_destroy(sp);
+    return ok ? (int)offset : -1;
+}
+
 void syscall_pipe_begin(const char* input, unsigned int input_len, char* output, unsigned int output_capacity) {
     g_pipe_input = input;
     g_pipe_input_len = input_len;
@@ -825,6 +1233,7 @@ void syscall_pipe_begin(const char* input, unsigned int input_len, char* output,
     g_pipe_output_len = 0;
     g_pipe_active = 1;
     g_pipe_err_mode = SYSCALL_PIPE_ERR_CONSOLE;
+    g_pipe_input_spool = g_pipe_output_spool = g_pipe_err_spool = 0;
 }
 
 unsigned int syscall_pipe_end(void) {
@@ -837,6 +1246,7 @@ unsigned int syscall_pipe_end(void) {
     g_pipe_output_len = 0;
     g_pipe_active = 0;
     g_pipe_err_mode = SYSCALL_PIPE_ERR_CONSOLE;
+    g_pipe_input_spool = g_pipe_output_spool = g_pipe_err_spool = 0;
     return output_len;
 }
 
@@ -854,6 +1264,9 @@ void syscall_pipe_get_state(syscall_pipe_state_t* state) {
     state->err = g_pipe_err;
     state->err_capacity = g_pipe_err_capacity;
     state->err_len = g_pipe_err_len;
+    state->input_spool = g_pipe_input_spool;
+    state->output_spool = g_pipe_output_spool;
+    state->err_spool = g_pipe_err_spool;
 }
 
 void syscall_pipe_set_state(const syscall_pipe_state_t* state) {
@@ -868,6 +1281,9 @@ void syscall_pipe_set_state(const syscall_pipe_state_t* state) {
     g_pipe_err = state->err;
     g_pipe_err_capacity = state->err_capacity;
     g_pipe_err_len = state->err_len;
+    g_pipe_input_spool = state->input_spool;
+    g_pipe_output_spool = state->output_spool;
+    g_pipe_err_spool = state->err_spool;
 }
 
 /* Writes to standard error, as the shell routed it. Returns 0 when the
@@ -878,10 +1294,14 @@ static int syscall_pipe_write_err(const char* data, unsigned int length) {
     case SYSCALL_PIPE_ERR_DISCARD:
         return 1;
     case SYSCALL_PIPE_ERR_OUTPUT:
-        if (!g_pipe_output) return 0;   /* stdout is the console too */
+        if (!pipe_has_output()) return 0;   /* stdout is the console too */
         syscall_pipe_write(data, length);
         return 1;
     case SYSCALL_PIPE_ERR_BUFFER: {
+        if (g_pipe_err_spool) {
+            spool_append(g_pipe_err_spool, data, length);
+            return 1;
+        }
         unsigned int available = g_pipe_err_capacity - g_pipe_err_len;
         unsigned int n = length < available ? length : available;
         if (g_pipe_err && n) memcpy(g_pipe_err + g_pipe_err_len, data, n);
@@ -905,7 +1325,9 @@ void syscall_write_stderr(const char* data, unsigned int length) {
 }
 
 unsigned int syscall_pipe_write(const char* data, unsigned int length) {
-    if (!g_pipe_active || !g_pipe_output || !data) return 0;
+    if (!g_pipe_active || !data) return 0;
+    if (g_pipe_output_spool) return spool_append(g_pipe_output_spool, data, length);
+    if (!g_pipe_output) return 0;
     unsigned int available = g_pipe_output_capacity - g_pipe_output_len;
     unsigned int written = length < available ? length : available;
     memcpy(g_pipe_output + g_pipe_output_len, data, written);
@@ -914,7 +1336,12 @@ unsigned int syscall_pipe_write(const char* data, unsigned int length) {
 }
 
 int syscall_pipe_read(char* data, unsigned int length) {
-    if (!g_pipe_active || !g_pipe_input || !data) return -1;
+    if (!g_pipe_active || !pipe_has_input() || !data) return -1;
+    if (g_pipe_input_spool) {
+        unsigned int bytes = syscall_spool_read(g_pipe_input_spool, g_pipe_input_pos, data, length);
+        g_pipe_input_pos += bytes;
+        return (int)bytes;
+    }
     unsigned int available = g_pipe_input_len - g_pipe_input_pos;
     unsigned int bytes = length < available ? length : available;
     memcpy(data, g_pipe_input + g_pipe_input_pos, bytes);
@@ -927,7 +1354,15 @@ int syscall_pipe_active(void) {
 }
 
 int syscall_pipe_output_active(void) {
-    return g_pipe_active && g_pipe_output != 0;
+    return g_pipe_active && pipe_has_output();
+}
+
+/* Standard output is captured and can take no more: writes fail with
+ * EPIPE, as when a pipe's reader has gone, so a program writing without
+ * end ("yes | head") stops. */
+static int pipe_output_full(void) {
+    if (g_pipe_output_spool) return syscall_spool_full(g_pipe_output_spool);
+    return g_pipe_output && g_pipe_output_len >= g_pipe_output_capacity;
 }
 
 /* ===================================================================== */
@@ -999,7 +1434,7 @@ static int syscall_install_socket(int id, int nonblock) {
 }
 
 /* ---- Shared memory descriptors (shm.c) ---- */
-#define SYS_MFD_CLOEXEC 1u   /* accepted; descriptors are not inherited across execve anyway */
+#define SYS_MFD_CLOEXEC 1u   /* libc applies it with F_SETFD */
 #define MMAP_SHARED     0x01
 #define MMAP_PRIVATE    0x02
 #define MMAP_ANONYMOUS  0x20
@@ -1537,6 +1972,7 @@ static int syscall_unix_call(registers_t* regs, unsigned int num, unsigned int a
             unsigned int len = 4u;
             if (v[2] == 3) value[0] = (unsigned int)unix_type(id);            /* SO_TYPE */
             else if (v[2] == 4) value[0] = 0;                                  /* SO_ERROR */
+            else if (v[2] == 30) value[0] = (unsigned int)unix_is_listening(id); /* SO_ACCEPTCONN */
             else if (v[2] == 7 || v[2] == 8) value[0] = UNIX_QUEUE_SIZE;       /* SO_SNDBUF, SO_RCVBUF */
             else if (v[2] == 16) value[0] = 1;                                 /* SO_PASSCRED */
             else if (v[2] == 17) {                                             /* SO_PEERCRED */
@@ -1595,7 +2031,7 @@ static int syscall_fd_poll(int fd) {
         return NET_POLLIN | NET_POLLOUT; /* regular files never block */
     }
     if (fd == FD_STDIN) {
-        if (g_pipe_active && g_pipe_input) return NET_POLLIN;
+        if (g_pipe_active && pipe_has_input()) return NET_POLLIN;
         if (g_terminal && g_terminal->poll_in) return g_terminal->poll_in() ? NET_POLLIN : 0;
         return has_key() > 0 ? NET_POLLIN : 0; /* negative: no keyboard driver */
     }
@@ -1866,10 +2302,150 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_EXIT: {
             // arg1 = exit code
             regs->eax = arg1;
+            if (sched_current_is_thread()) syscall_exit_current_task((int)(arg1 & 0xFFu) | 0x100);
             if (sched_current_pid() > 1u) syscall_exit_current_task((int)arg1);
             if (usercmd_is_running()) {
                 usercmd_terminate((int)arg1);
             }
+            break;
+        }
+
+        case SYS_THREAD_CREATE: {
+            /* The thread enters user mode at arg1 with stack arg2 and TLS
+             * (the %gs base) arg3; everything else is this caller's state. */
+            registers_t thread_regs = *regs;
+            thread_regs.eip = arg1;
+            thread_regs.useresp = arg2;
+            thread_regs.eax = 0;
+            unsigned int pid = usercmd_current_pid();
+            int tid = (regs->cs & 3u) && pid > 1u && sched_get_current_vm_space()
+                ? sched_spawn_user_thread(&thread_regs, pid, arg3) : -1;
+            regs->eax = (unsigned int)(tid > 0 ? tid : -EAGAIN);
+            break;
+        }
+
+        case SYS_THREAD_EXIT: {
+            if (!sched_current_is_thread()) {   /* the first thread: the process ends */
+                regs->eax = (unsigned int)-EINVAL;
+                break;
+            }
+            if (arg1 && (arg1 & 3u) == 0 && syscall_user_range_valid(regs, arg1, 4u)) {
+                *(volatile unsigned int*)arg1 = 0;
+                (void)sched_futex_wake((volatile unsigned int*)arg1, 0x7FFFFFFF);
+            }
+            sched_exit(0);
+        }
+
+        case SYS_FUTEX: {
+            if ((arg1 & 3u) != 0 || !syscall_user_range_valid(regs, arg1, 4u)) {
+                regs->eax = (unsigned int)-EFAULT;
+            } else if (arg2 == 0u) {
+                regs->eax = (unsigned int)sched_futex_wait((volatile unsigned int*)arg1, arg3, arg4);
+            } else if (arg2 == 1u) {
+                regs->eax = (unsigned int)sched_futex_wake((volatile unsigned int*)arg1, (int)arg3);
+            } else {
+                regs->eax = (unsigned int)-ENOSYS;
+            }
+            break;
+        }
+
+        case SYS_SIGACTION: {
+            if (arg1 == 0 || arg1 >= 32u || arg1 == 9u || arg1 == 19u) {
+                regs->eax = (unsigned int)-EINVAL;
+                break;
+            }
+            sched_signal_action_t new_action;
+            sched_signal_action_t old_action;
+            sched_signal_action_t* new_action_ptr = (sched_signal_action_t*)0;
+            syscall_sigaction_t user_action;
+            if (arg2) {
+                memcpy(&user_action, (const void*)arg2, sizeof(user_action));
+                new_action.handler = user_action.handler;
+                new_action.mask = user_action.mask;
+                new_action.flags = (unsigned int)user_action.flags;
+                new_action.restorer = user_action.restorer;
+                if (new_action.handler != 0u && new_action.handler != 1u &&
+                    (!new_action.restorer ||
+                     !syscall_user_range_valid(regs, new_action.handler, 1u) ||
+                     !syscall_user_range_valid(regs, new_action.restorer, 1u))) {
+                    regs->eax = (unsigned int)-EINVAL;
+                    break;
+                }
+                new_action_ptr = &new_action;
+            }
+            int result = sched_signal_action((int)arg1, new_action_ptr,
+                                             arg3 ? &old_action : (sched_signal_action_t*)0);
+            if (result == 0 && arg3) {
+                syscall_sigaction_t output = {
+                    old_action.handler, old_action.mask, (int)old_action.flags,
+                    old_action.restorer
+                };
+                memcpy((void*)arg3, &output, sizeof(output));
+            }
+            regs->eax = (unsigned int)result;
+            break;
+        }
+
+        case SYS_SIGPROCMASK: {
+            unsigned int set = 0;
+            unsigned int old_set = 0;
+            if (arg2) memcpy(&set, (const void*)arg2, sizeof(set));
+            int result = sched_signal_mask(arg2 ? (int)arg1 : -1, set,
+                                           arg3 ? &old_set : (unsigned int*)0);
+            if (result == 0 && arg3) memcpy((void*)arg3, &old_set, sizeof(old_set));
+            regs->eax = (unsigned int)result;
+            break;
+        }
+
+        case SYS_SIGPENDING: {
+            unsigned int pending = sched_signal_pending();
+            memcpy((void*)arg1, &pending, sizeof(pending));
+            regs->eax = 0;
+            break;
+        }
+
+        case SYS_SIGSUSPEND: {
+            unsigned int mask;
+            unsigned int old_mask;
+            memcpy(&mask, (const void*)arg1, sizeof(mask));
+            regs->eax = (unsigned int)sched_signal_suspend(mask, &old_mask);
+            break;
+        }
+
+        case SYS_SIGRETURN: {
+            int result = syscall_signal_return(regs);
+            if (result < 0) regs->eax = (unsigned int)result;
+            break;
+        }
+
+        case SYS_TKILL:
+            if (arg2 == 19u)
+                regs->eax = (unsigned int)-ENOSYS;
+            else if (arg1 == usercmd_current_pid() &&
+                     sched_get_current_vm_space())
+                regs->eax = (unsigned int)sched_signal_send(
+                    1u, (int)arg2, 1);
+            else
+                regs->eax = (unsigned int)sched_signal_send(
+                    arg1, (int)arg2, 1);
+            break;
+
+        case SYS_KILL:
+            if (arg2 == 19u)
+                regs->eax = (unsigned int)-ENOSYS;
+            else if (arg1 == usercmd_current_pid() &&
+                     sched_current_pid() <= 1u && sched_get_current_vm_space())
+                regs->eax = (unsigned int)sched_signal_send(
+                    sched_current_tid(), (int)arg2, 1);
+            else
+                regs->eax = (unsigned int)sched_signal_send(
+                    arg1, (int)arg2, 0);
+            break;
+
+        case SYS_GETTID: {
+            regs->eax = sched_current_pid() <= 1u &&
+                        sched_get_current_vm_space()
+                ? usercmd_current_pid() : sched_current_tid();
             break;
         }
 
@@ -1898,11 +2474,19 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_EXECVE: {
             /* Relative to this process's working directory, not the shell's. */
             char exec_path[128];
+            if (sched_current_is_thread()) {   /* only a process's first thread may exec */
+                regs->eax = (unsigned int)-EINVAL;
+                break;
+            }
+            sched_end_group_threads(usercmd_current_pid());
             if (syscall_absolute_path((const char*)arg1, exec_path) != 0 ||
                 usercmd_execve(exec_path, (char* const*)arg2,
                                (char* const*)arg3, regs) != 0) {
                 regs->eax = (unsigned int)-1;
-            } else if (g_display_owner == usercmd_current_pid()) {
+                break;
+            }
+            syscall_close_cloexec_fds(usercmd_current_pid());
+            if (g_display_owner == usercmd_current_pid()) {
                 /* The old image and its framebuffer mapping are gone; the
                  * new program keeps the screen and maps it again. */
                 g_display_map_space = (void*)0;
@@ -2086,12 +2670,10 @@ static void syscall_dispatch(registers_t* regs) {
                     regs->eax = (unsigned int)-1;
                 }
             } else if (fd == FD_STDOUT) {
-                if (g_pipe_active && g_pipe_output) {
-                    /* The write that fills the capture buffer succeeds (the
-                     * rest is dropped); once it is full, writes fail with
-                     * EPIPE, as when a pipe's reader has gone, so a program
-                     * writing without end ("yes | head") stops. */
-                    if (count && g_pipe_output_len >= g_pipe_output_capacity) {
+                if (g_pipe_active && pipe_has_output()) {
+                    /* The write that fills the capture succeeds (the rest is
+                     * dropped); once it is full, writes fail with EPIPE. */
+                    if (count && pipe_output_full()) {
                         regs->eax = (unsigned int)-32;   /* -EPIPE */
                     } else {
                         (void)syscall_pipe_write(buf, (unsigned int)count);
@@ -2144,8 +2726,10 @@ static void syscall_dispatch(registers_t* regs) {
                 break;
             }
             if (rslot >= 0 && g_fds[rslot].device) {
-                if (g_fds[rslot].device == FD_DEVICE_ZERO) memset(buf, 0, count);
-                regs->eax = g_fds[rslot].device == FD_DEVICE_ZERO ? (unsigned int)count : 0;
+                int device = g_fds[rslot].device;
+                if (device == FD_DEVICE_ZERO) memset(buf, 0, count);
+                if (device == FD_DEVICE_RANDOM) random_get_bytes(buf, (unsigned int)count);
+                regs->eax = device == FD_DEVICE_ZERO || device == FD_DEVICE_RANDOM ? (unsigned int)count : 0;
                 break;
             }
             if (rslot >= 0 && g_fds[rslot].pty) {
@@ -2198,7 +2782,7 @@ static void syscall_dispatch(registers_t* regs) {
                     regs->eax = (unsigned int)-1;
                 }
             } else if (fd == FD_STDIN) {
-                if (g_pipe_active && g_pipe_input) {
+                if (g_pipe_active && pipe_has_input()) {
                     int bytes = syscall_pipe_read(buf, (unsigned int)count);
                     regs->eax = (unsigned int)(bytes >= 0 ? bytes : -1);
                 } else if (g_terminal && g_terminal->read) {
@@ -2246,10 +2830,8 @@ static void syscall_dispatch(registers_t* regs) {
             // Linux i386 open(path, flags, mode); this VFS currently supports read-only opens.
             const char* filename = (const char*)arg1;
             unsigned int flags = arg2;
-            unsigned int supported_flags = OPEN_ACCMODE | OPEN_CREAT | OPEN_EXCL | OPEN_NOCTTY |
-                OPEN_TRUNC | OPEN_APPEND | OPEN_NONBLOCK | OPEN_LARGEFILE;
             char absolute_path[128];
-            if (!filename || (flags & OPEN_ACCMODE) == 3 || (flags & ~supported_flags) != 0 ||
+            if (!filename || (flags & OPEN_ACCMODE) == 3 || (flags & ~OPEN_SUPPORTED) != 0 ||
                 syscall_absolute_path(filename, absolute_path) != 0) {
                 regs->eax = (unsigned int)-1;
                 break;
@@ -2462,6 +3044,7 @@ static void syscall_dispatch(registers_t* regs) {
             if (dst < 0 || newfd < 0) { regs->eax = (unsigned int)-1; break; }
             g_fds[dst] = g_fds[src];
             g_fds[dst].fd_num = newfd;
+            g_fds[dst].cloexec = 0;
             syscall_fd_add_ref(dst);
             regs->eax = (unsigned int)newfd;
             break;
@@ -2481,6 +3064,7 @@ static void syscall_dispatch(registers_t* regs) {
             if (dst < 0) { regs->eax = (unsigned int)-1; break; }
             g_fds[dst] = g_fds[src];
             g_fds[dst].fd_num = newfd;
+            g_fds[dst].cloexec = 0;
             syscall_fd_add_ref(dst);
             regs->eax = (unsigned int)newfd;
             break;
@@ -2630,7 +3214,7 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_CYK_MKDIR: {
             // arg1 = path
             char absolute_path[128];
-            int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0
+            int res = syscall_dir_path((const char*)arg1, absolute_path) == 0
                 ? vfs_mkdir(absolute_path) : -1;
             if (res == 0 && permissions_create(absolute_path, arg2, 1) != 0) {
                 (void)vfs_rmdir(absolute_path);
@@ -2643,7 +3227,7 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_RMDIR:
         case SYS_CYK_RMDIR: {
             char absolute_path[128];
-            int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0
+            int res = syscall_dir_path((const char*)arg1, absolute_path) == 0
                 ? vfs_rmdir(absolute_path) : -1;
             regs->eax = (unsigned int)res;
             break;
@@ -2827,6 +3411,13 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_GETUID: regs->eax = permissions_uid(); break;
         case SYS_GETGID: regs->eax = permissions_gid(); break;
+        case SYS_GETPPID: {
+            /* A forked task's parent; the foreground program (and an
+             * orphan) belongs to the shell, process 1. */
+            unsigned int parent = sched_current_parent_pid();
+            regs->eax = parent ? parent : 1;
+            break;
+        }
         case SYS_GETPID: {
             unsigned int pid = usercmd_current_pid();
             /* The kernel/shell is process 1. */
@@ -3304,6 +3895,17 @@ static void syscall_dispatch(registers_t* regs) {
             break;
         }
 
+        case SYS_TLS_MODULE_INFO: {
+            cykos_tls_module_info_t* info = (cykos_tls_module_info_t*)arg2;
+            if (!info || !syscall_user_range_valid(regs, arg2, sizeof(*info)) ||
+                usercmd_tls_module_info(arg1, info) != 0) {
+                regs->eax = (unsigned int)-1;
+            } else {
+                regs->eax = 0;
+            }
+            break;
+        }
+
         case SYS_DLSYM: {
             const char* sym = (const char*)arg2;
             if (syscall_user_string_valid(regs, sym, 128)) {
@@ -3335,6 +3937,26 @@ static void syscall_dispatch(registers_t* regs) {
             break;
         }
 
+        case SYS_MPROTECT:
+            regs->eax = (unsigned int)usercmd_mprotect(arg1, arg2, arg3);
+            break;
+
+        case SYS_MADVISE:
+            regs->eax = (unsigned int)usercmd_madvise(arg1, arg2, arg3);
+            break;
+
+        case SYS_MEMINFO: {
+            /* arg1 = unsigned int[2]: physical pages in all, free pages */
+            unsigned int* out = (unsigned int*)arg1;
+            if (!syscall_user_range_writable(regs, arg1, 2u * sizeof(unsigned int))) {
+                regs->eax = (unsigned int)-EFAULT;
+                break;
+            }
+            paging_memory_pages(&out[0], &out[1]);
+            regs->eax = 0;
+            break;
+        }
+
         case SYS_SOCKET: case SYS_BIND: case SYS_CONNECT: case SYS_LISTEN:
         case SYS_ACCEPT: case SYS_SENDTO: case SYS_RECVFROM: case SYS_SHUTDOWN:
         case SYS_SETSOCKOPT: case SYS_GETSOCKOPT: case SYS_GETSOCKNAME:
@@ -3357,8 +3979,8 @@ static void syscall_dispatch(registers_t* regs) {
                 r = syscall_find_fd_slot(usercmd_current_pid(), fd) >= 0 ? -25 /* ENOTTY */
                                                                           : -9; /* EBADF */
             } else if (!g_terminal || !g_terminal->ioctl ||
-                       (g_pipe_active && ((fd == 0 && g_pipe_input) ||
-                                          (fd == 1 && g_pipe_output)))) {
+                       (g_pipe_active && ((fd == 0 && pipe_has_input()) ||
+                                          (fd == 1 && pipe_has_output())))) {
                 /* No terminal, or the shell redirected this stream. */
                 r = -25;
             } else {
@@ -3411,9 +4033,13 @@ static void syscall_dispatch(registers_t* regs) {
                 if (dst < 0 || newfd < 0) { regs->eax = (unsigned int)-1; break; }
                 g_fds[dst] = g_fds[slot];
                 g_fds[dst].fd_num = newfd;
+                g_fds[dst].cloexec = 0;
                 syscall_fd_add_ref(dst);
                 regs->eax = (unsigned int)newfd;
-            } else if (cmd == 1 || cmd == 2) { /* F_GETFD / F_SETFD */
+            } else if (cmd == 1) { /* F_GETFD */
+                regs->eax = slot >= 0 && g_fds[slot].cloexec ? 1u : 0u;
+            } else if (cmd == 2) { /* F_SETFD: FD_CLOEXEC is the only flag */
+                if (slot >= 0) g_fds[slot].cloexec = (arg3 & 1u) != 0;
                 regs->eax = 0;
             } else if (cmd == 3) { /* F_GETFL */
                 regs->eax = (slot >= 0) ? g_fds[slot].flags
@@ -3433,7 +4059,8 @@ static void syscall_dispatch(registers_t* regs) {
             break;
         }
 
-        case SYS_LISTDIR: {
+        case SYS_LISTDIR:
+        case SYS_LISTDIR_FROM: {   /* arg4: index of the first entry wanted */
             char absolute_path[128];
             sys_dirent_t* out = (sys_dirent_t*)arg2;
             unsigned int max_entries = arg3;
@@ -3448,6 +4075,8 @@ static void syscall_dispatch(registers_t* regs) {
             g_listdir_out = out;
             g_listdir_cap = max_entries;
             g_listdir_cnt = 0;
+            g_listdir_index = 0;
+            g_listdir_skip = syscall_num == SYS_LISTDIR_FROM ? arg4 : 0;
             int res = vfs_list_directory(absolute_path, syscall_listdir_cb);
             unsigned int cnt = g_listdir_cnt;
             g_listdir_out = (void*)0;
@@ -3461,6 +4090,13 @@ static void syscall_dispatch(registers_t* regs) {
             // Unknown syscall
             regs->eax = (unsigned int)-1;
             break;
+        }
+    }
+    if (syscall_num == SYS_OPEN && (int)regs->eax >= 0) {
+        int slot = syscall_find_fd_slot(usercmd_current_pid(), (int)regs->eax);
+        if (slot >= 0) {
+            g_fds[slot].cloexec = (arg2 & OPEN_CLOEXEC) != 0;
+            g_fds[slot].flags &= ~(unsigned int)(OPEN_CLOEXEC | OPEN_NOFOLLOW);
         }
     }
     /* Ctrl+C may interrupt this syscall at CPL0. Apply the pending abort to
@@ -3503,6 +4139,7 @@ static int syscall_path_errno(unsigned int number, const char* user_path, unsign
 
     switch (number) {
         case SYS_OPEN: {
+            if ((flags & OPEN_ACCMODE) == 3 || (flags & ~OPEN_SUPPORTED) != 0) return EINVAL;
             if (syscall_alloc_fd_num(usercmd_current_pid()) < 0) return EMFILE;
             if (syscall_alloc_fd_slot() < 0) return ENFILE;
             if (!exists) return (flags & OPEN_CREAT) ? (parent_writable ? EIO : EACCES) : ENOENT;
@@ -3589,6 +4226,8 @@ static int syscall_reports_errno(unsigned int number) {
         case SYS_FSTAT: case SYS_ACCESS: case SYS_CHMOD: case SYS_CHOWN: case SYS_EXECVE:
         case SYS_DUP: case SYS_DUP2: case SYS_PIPE: case SYS_GETCWD:
         case SYS_CYK_MKDIR: case SYS_CYK_RMDIR: case SYS_CYK_CHDIR:
+        case SYS_SIGACTION: case SYS_SIGPROCMASK: case SYS_SIGPENDING:
+        case SYS_SIGSUSPEND: case SYS_TKILL: case SYS_KILL:
             return 1;
         default:
             return 0;

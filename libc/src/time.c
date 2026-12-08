@@ -221,3 +221,69 @@ size_t strftime(char* s, size_t max, const char* format, const struct tm* tm) {
     s[pos] = '\0';
     return pos;
 }
+
+int timespec_get(struct timespec* ts, int base) {
+    if (base != TIME_UTC || clock_gettime(CLOCK_REALTIME, ts) != 0) return 0;
+    return base;
+}
+
+int clock_getres(clockid_t clock_id, struct timespec* res) {
+    (void)clock_id;
+    if (res) {
+        res->tv_sec = 0;
+        res->tv_nsec = 1000000;   /* the system clock ticks in milliseconds */
+    }
+    return 0;
+}
+
+/* Sleeps are rounded up to whole milliseconds. With no signals, a sleep is
+ * never interrupted, so *rem is always zero. */
+int nanosleep(const struct timespec* req, struct timespec* rem) {
+    if (!req || req->tv_nsec < 0 || req->tv_nsec >= 1000000000L || req->tv_sec < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    unsigned long long ms = (unsigned long long)req->tv_sec * 1000ull +
+                            (unsigned long long)(req->tv_nsec + 999999L) / 1000000ull;
+    while (ms > 0) {
+        unsigned int chunk = ms > 0x7FFFFFFFull ? 0x7FFFFFFFu : (unsigned int)ms;
+        __syscall1(SYS_MSLEEP, (int)chunk);
+        ms -= chunk;
+    }
+    if (rem) { rem->tv_sec = 0; rem->tv_nsec = 0; }
+    return 0;
+}
+
+int clock_nanosleep(clockid_t clock_id, int flags, const struct timespec* req, struct timespec* rem) {
+    if (!(flags & TIMER_ABSTIME)) return nanosleep(req, rem) == 0 ? 0 : errno;
+    struct timespec now, delta;
+    if (clock_gettime(clock_id, &now) != 0) return errno;
+    delta.tv_sec = req->tv_sec - now.tv_sec;
+    delta.tv_nsec = req->tv_nsec - now.tv_nsec;
+    if (delta.tv_nsec < 0) { delta.tv_sec--; delta.tv_nsec += 1000000000L; }
+    if (delta.tv_sec < 0) return 0;
+    return nanosleep(&delta, NULL) == 0 ? 0 : errno;
+}
+
+char* tzname[2] = { (char*)"UTC", (char*)"UTC" };
+long timezone = 0;
+int daylight = 0;
+
+void tzset(void) {
+}
+
+int getitimer(int which, struct itimerval* value) {
+    if (which < ITIMER_REAL || which > ITIMER_PROF || !value) {
+        errno = EINVAL;
+        return -1;
+    }
+    value->it_interval.tv_sec = value->it_interval.tv_usec = 0;
+    value->it_value.tv_sec = value->it_value.tv_usec = 0;
+    return 0;
+}
+
+int setitimer(int which, const struct itimerval* value, struct itimerval* old) {
+    (void)which; (void)value; (void)old;
+    errno = ENOSYS;
+    return -1;
+}

@@ -38,7 +38,9 @@ Links stays the browser for the terminal (`links URL`).
   `insertAdjacentHTML`, `append`/`prepend`/`before`/`after`/`replaceWith`,
   event constructors, `MutationObserver`, `fetch()` and `XMLHttpRequest`,
   `localStorage`/`sessionStorage` (for the page's lifetime),
-  `requestAnimationFrame`, `URL`, `TextEncoder`, `structuredClone` and more.
+  `requestAnimationFrame`, `URL`, `TextEncoder`, `structuredClone`,
+  `new Image()`/`Option()`/`Audio()`, a 2D canvas context that keeps its
+  state but draws nothing, and more.
   The header comment of `dom.js` lists it all.
 - Pages that change their DOM from script are laid out again: NetSurf
   normally builds its box tree once, and the patch rebuilds it (keeping form
@@ -125,6 +127,8 @@ lost.
 - `fetch()`/`XMLHttpRequest` support GET, HEAD and POST with a text or
   URL-encoded body; custom request headers are not sent. Reading another
   origin's response needs CORS approval.
-- No `<canvas>`, WebSockets, Web Workers, or storage that outlives the page.
+- No ES modules: `<script type="module">` is skipped, so pages run their
+  `nomodule` fallback (as in browsers without modules).
+- No `<canvas>` drawing (only ImageData access), WebGL, WebSockets, Web Workers, or storage that outlives the page.
 - NetSurf's layout engine has flexbox but no CSS grid, so some modern sites
   lay out imperfectly.

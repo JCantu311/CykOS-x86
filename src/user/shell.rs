@@ -66,6 +66,8 @@ extern "C" {
     fn vfs_find_file(path: *const u8, output: *mut VfsFile) -> i32;
     fn vfs_delete_file(filename: *const u8) -> i32;
     fn vfs_read_file_by_name(filename: *const u8, buffer: *mut u8, max_bytes: u32) -> i32;
+    fn vfs_read_at(file: *const VfsFile, offset: u32, buffer: *mut u8, length: u32) -> i32;
+    fn syscall_copy_file(src: *const u8, dst: *const u8) -> i32;
     fn vfs_write_file(filename: *const u8, data: *const u8, size: u32) -> i32;
     fn vfs_mkdir(path: *const u8) -> i32;
     fn vfs_rmdir(path: *const u8) -> i32;
@@ -113,6 +115,13 @@ extern "C" {
     fn free(p: *mut u8);
     fn syscall_pipe_get_state(state: *mut PipeState);
     fn syscall_pipe_set_state(state: *const PipeState);
+    fn syscall_write_stderr(data: *const u8, length: u32);
+    fn syscall_spool_create(limit: u32) -> *mut SpoolRaw;
+    fn syscall_spool_destroy(spool: *mut SpoolRaw);
+    fn syscall_spool_length(spool: *const SpoolRaw) -> u32;
+    fn syscall_spool_full(spool: *const SpoolRaw) -> i32;
+    fn syscall_spool_read(spool: *const SpoolRaw, offset: u32, out: *mut u8, n: u32) -> u32;
+    fn syscall_spool_write_file(path: *const u8, spool: *const SpoolRaw, append: i32) -> i32;
     fn usercmd_last_status() -> i32;
 }
 
@@ -557,24 +566,24 @@ fn cmd_cp(args: &[u8]) {
     }
     dst_buf[dst_len] = 0;
 
+    // The kernel copies through a spool: a file of any size, whole.
     unsafe {
-        let bytes_read = vfs_read_file_by_name(src_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
-        if bytes_read < 0 {
+        let mut probe = core::mem::MaybeUninit::<VfsFile>::uninit();
+        if vfs_find_file(src_buf.as_ptr(), probe.as_mut_ptr()) != 0 {
             fail();
             puts(b"cp: cannot open source file: ");
             puts(src);
             puts(b"\n");
             return;
         }
-
-        let res = vfs_write_file(dst_buf.as_ptr(), SHELL_FILE_BUF!().as_ptr(), bytes_read as u32);
-        if res == 0 {
+        let copied = syscall_copy_file(src_buf.as_ptr(), dst_buf.as_ptr());
+        if copied >= 0 {
             puts(b"Copied ");
             puts(src);
             puts(b" -> ");
             puts(dst);
             puts(b" (");
-            print_u32(bytes_read as u32);
+            print_u32(copied as u32);
             puts(b" bytes)\n");
         } else {
             fail();
@@ -617,20 +626,30 @@ fn cmd_wc(args: &[u8]) {
     };
     let mut total = [0u32; 3];
     for f in &files {
-        let text = match filter_input(f) {
-            Some(t) => t,
-            None => {
-                filter_error(&[b"wc: cannot read ", if f == b"-" { b"input" } else { &f[..] }]);
-                fail();
-                continue;
-            }
-        };
-        let mut c = [0u32, 0, text.len() as u32];
+        let mut c = [0u32; 3];
         let mut in_word = false;
-        for &b in &text {
-            if b == b'\n' { c[0] += 1; }
-            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) { in_word = false; }
-            else if !in_word { in_word = true; c[1] += 1; }
+        let mut chunk = [0u8; 4096];
+        let ok = match Input::open(f) {
+            None => false,
+            Some(mut input) => loop {
+                match input.read(&mut chunk) {
+                    None => break false,
+                    Some(0) => break true,
+                    Some(n) => {
+                        c[2] = c[2].wrapping_add(n as u32);
+                        for &b in &chunk[..n] {
+                            if b == b'\n' { c[0] += 1; }
+                            if matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C) { in_word = false; }
+                            else if !in_word { in_word = true; c[1] += 1; }
+                        }
+                    }
+                }
+            },
+        };
+        if !ok {
+            filter_error(&[b"wc: cannot read ", if f == b"-" { b"input" } else { &f[..] }]);
+            fail();
+            continue;
         }
         for k in 0..3 { total[k] = total[k].wrapping_add(c[k]); }
         report(c, if f == b"-" { b"" } else { &f[..] });
@@ -1197,95 +1216,38 @@ fn cmd_less(args: &[u8]) {
 // =========================================================================
 
 fn cmd_cat(args: &[u8]) {
-    let trimmed = trim_slice(args);
-
-    if trimmed.is_empty() {
-        // Read from pipe if active, otherwise interactive stdin until Ctrl+C or Ctrl+D (EOF / 0x04)
-        unsafe {
-            let bytes_read = syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768);
-            if bytes_read > 0 {
-                let total = bytes_read as usize;
-                for i in 0..total {
-                    print_char(SHELL_FILE_BUF!()[i]);
-                }
-                return;
-            }
-
-            // Interactive mode: read characters from keyboard and echo them
-            loop {
-                let c = get_char();
-                if c == 0x03 || c == 0x04 { // Ctrl+C or Ctrl+D (EOF)
-                    if c == 0x03 {
-                        puts(b"^C\n");
-                    }
-                    break;
-                }
-                print_char(c);
+    let words = split_words(args);
+    let files: Vec<Vec<u8>> = if words.is_empty() { alloc::vec![b"-".to_vec()] } else { words };
+    for f in &files {
+        let Some(mut input) = Input::open(f) else {
+            fail();
+            puts(b"cat: ");
+            puts(f);
+            puts(b": No such file or directory\n");
+            continue;
+        };
+        // A chunk at a time: files and pipes of any size.
+        let buf = unsafe { &mut SHELL_FILE_BUF!()[..] };
+        loop {
+            match input.read(buf) {
+                // no pipeline input: echo the keyboard until Ctrl+C or Ctrl+D
+                None if f == b"-" => { cat_keyboard(); break; }
+                None => { fail(); break; }
+                Some(0) => break,
+                Some(n) => if !write_out(&buf[..n]) { return; },
             }
         }
-        return;
     }
+}
 
-    // Split args into multiple filenames separated by space
-    let mut offset = 0;
-    while offset < trimmed.len() {
-        while offset < trimmed.len() && (trimmed[offset] == b' ' || trimmed[offset] == b'\t') {
-            offset += 1;
-        }
-        if offset >= trimmed.len() {
+fn cat_keyboard() {
+    loop {
+        let c = unsafe { get_char() };
+        if c == 0x03 || c == 0x04 {
+            if c == 0x03 { puts(b"^C\n"); }
             break;
         }
-
-        let start = offset;
-        while offset < trimmed.len() && trimmed[offset] != b' ' && trimmed[offset] != b'\t' {
-            offset += 1;
-        }
-        let file_arg = &trimmed[start..offset];
-
-        if bytes_eq(file_arg, b"-") {
-            // Read from standard input / pipe
-            unsafe {
-                let bytes_read = syscall_pipe_read(SHELL_FILE_BUF!().as_mut_ptr(), 32768);
-                if bytes_read > 0 {
-                    let total = bytes_read as usize;
-                    for i in 0..total {
-                        print_char(SHELL_FILE_BUF!()[i]);
-                    }
-                } else {
-                    loop {
-                        let c = get_char();
-                        if c == 0x03 || c == 0x04 {
-                            if c == 0x03 { puts(b"^C\n"); }
-                            break;
-                        }
-                        print_char(c);
-                    }
-                }
-            }
-            continue;
-        }
-
-        let mut fname_buf = [0u8; 64];
-        let len = if file_arg.len() < 63 { file_arg.len() } else { 63 };
-        for i in 0..len {
-            fname_buf[i] = file_arg[i];
-        }
-        fname_buf[len] = 0;
-
-        unsafe {
-            let bytes_read = vfs_read_file_by_name(fname_buf.as_ptr(), SHELL_FILE_BUF!().as_mut_ptr(), 32768);
-            if bytes_read < 0 {
-                fail();
-                puts(b"cat: ");
-                puts(file_arg);
-                puts(b": No such file or directory\n");
-            } else {
-                let total = bytes_read as usize;
-                for i in 0..total {
-                    print_char(SHELL_FILE_BUF!()[i]);
-                }
-            }
-        }
+        unsafe { print_char(c); }
     }
 }
 
@@ -2309,6 +2271,90 @@ fn filter_error(msg: &[&[u8]]) {
     script::Host::err(&mut CykHost, &m);
 }
 
+/// FILE, or with "-" the pipeline's input, read a chunk at a time: built-ins
+/// that stream (cat, wc, head, tail) handle input of any size this way.
+struct Input {
+    file: Option<VfsFile>,
+    offset: u32,
+}
+
+impl Input {
+    fn open(name: &[u8]) -> Option<Input> {
+        if name == b"-" { return Some(Input { file: None, offset: 0 }); }
+        let c = cpath(name);
+        let mut f = core::mem::MaybeUninit::<VfsFile>::uninit();
+        unsafe {
+            if vfs_find_file(c.as_ptr(), f.as_mut_ptr()) != 0 { return None; }
+            let f = f.assume_init();
+            if f.attributes & 0x10 != 0 { return None; }
+            Some(Input { file: Some(f), offset: 0 })
+        }
+    }
+
+    /// Some(0) at the end; None on an error (or, for "-", no pipeline input).
+    fn read(&mut self, buf: &mut [u8]) -> Option<usize> {
+        match &self.file {
+            None => {
+                let n = unsafe { syscall_pipe_read(buf.as_mut_ptr(), buf.len() as u32) };
+                if n < 0 { None } else { Some(n as usize) }
+            }
+            Some(f) => {
+                if self.offset >= f.size { return Some(0); }
+                let want = (buf.len() as u32).min(f.size - self.offset);
+                let n = unsafe { vfs_read_at(f, self.offset, buf.as_mut_ptr(), want) };
+                if n <= 0 { return None; }
+                self.offset += n as u32;
+                Some(n as usize)
+            }
+        }
+    }
+}
+
+/// Calls `f` with each line of FILE (or "-"), without its newline, as
+/// text_lines() splits them, until `f` returns false. False when the input
+/// cannot be read.
+fn read_lines(name: &[u8], f: &mut dyn FnMut(&[u8]) -> bool) -> bool {
+    let Some(mut input) = Input::open(name) else { return false; };
+    let mut chunk = [0u8; 4096];
+    let mut line: Vec<u8> = Vec::new();
+    loop {
+        let n = match input.read(&mut chunk) {
+            None => return false,
+            Some(0) => break,
+            Some(n) => n,
+        };
+        let mut start = 0;
+        for i in 0..n {
+            if chunk[i] != b'\n' { continue; }
+            let more = if line.is_empty() {
+                f(&chunk[start..i])
+            } else {
+                line.extend_from_slice(&chunk[start..i]);
+                let r = f(&line);
+                line.clear();
+                r
+            };
+            if !more { return true; }
+            start = i + 1;
+        }
+        if line.try_reserve(n - start).is_err() { return false; }
+        line.extend_from_slice(&chunk[start..n]);
+    }
+    if !line.is_empty() { f(&line); }
+    true
+}
+
+/// Writes to standard output; false once a capture can take no more.
+fn write_out(b: &[u8]) -> bool {
+    unsafe {
+        if PIPE_CAPTURE_ACTIVE {
+            return syscall_pipe_write(b.as_ptr(), b.len() as u32) as usize == b.len();
+        }
+        for &c in b { kernel_print_char(c); }
+    }
+    true
+}
+
 /// The contents of FILE, or with "-" the pipeline's input (all of it).
 fn filter_input(name: &[u8]) -> Option<Vec<u8>> {
     if name != b"-" { return shell_read_file(name); }
@@ -2467,20 +2513,35 @@ fn head_tail(args: &[u8], tail: bool) {
     }
     let files: Vec<Vec<u8>> = if i < words.len() { words[i..].to_vec() } else { alloc::vec![b"-".to_vec()] };
     for (k, f) in files.iter().enumerate() {
-        let text = match filter_input(f) {
-            Some(t) => t,
-            None => {
-                filter_error(&[name, b": cannot read ", if f == b"-" { b"input" } else { &f[..] }]);
-                fail();
-                continue;
-            }
-        };
         if files.len() > 1 {
             if k > 0 { puts(b"\n"); }
             puts(b"==> "); puts(f); puts(b" <==\n");
         }
-        let skip = if tail { text_lines(&text).count().saturating_sub(n) } else { 0 };
-        for line in text_lines(&text).skip(skip).take(n) { puts(line); puts(b"\n"); }
+        // A line at a time: the input may be far larger than memory.
+        let ok = if tail {
+            let mut last: alloc::collections::VecDeque<Vec<u8>> = alloc::collections::VecDeque::new();
+            let ok = read_lines(f, &mut |line: &[u8]| {
+                if n == 0 { return true; }
+                if last.len() == n { last.pop_front(); }
+                last.push_back(line.to_vec());
+                true
+            });
+            if ok { for line in &last { puts(line); puts(b"\n"); } }
+            ok
+        } else {
+            let mut left = n;
+            read_lines(f, &mut |line: &[u8]| {
+                if left == 0 { return false; }
+                puts(line);
+                puts(b"\n");
+                left -= 1;
+                left > 0
+            })
+        };
+        if !ok {
+            filter_error(&[name, b": cannot read ", if f == b"-" { b"input" } else { &f[..] }]);
+            fail();
+        }
     }
 }
 
@@ -2853,6 +2914,65 @@ struct PipeState {
     err: *mut u8,
     err_capacity: u32,
     err_len: u32,
+    input_spool: *mut SpoolRaw,
+    output_spool: *mut SpoolRaw,
+    err_spool: *mut SpoolRaw,
+}
+
+/// The kernel's syscall_spool_t (opaque).
+#[repr(C)]
+struct SpoolRaw { _private: [u8; 0] }
+
+/// What a pipeline stage or redirection writes: a kernel spool, in page
+/// frames, so it can hold far more than the kernel heap.
+struct Spool(*mut SpoolRaw);
+
+/// The most a pipe or a redirection to a file keeps.
+const SPOOL_LIMIT: u32 = 32 * 1024 * 1024;
+/// The most a command substitution keeps: its text lives on the kernel heap
+/// (4 MiB, shared with the kernel), where the script engine copies it again.
+const SUBST_LIMIT: u32 = 64 * 1024;
+
+impl Spool {
+    /// A spool that keeps up to `limit` bytes; 0 discards everything.
+    fn new(limit: u32) -> Option<Spool> {
+        let p = unsafe { syscall_spool_create(limit) };
+        if p.is_null() { None } else { Some(Spool(p)) }
+    }
+    fn full(&self) -> bool { unsafe { syscall_spool_full(self.0) != 0 } }
+    fn to_vec(&self) -> Option<Vec<u8>> {
+        let n = unsafe { syscall_spool_length(self.0) } as usize;
+        let mut v: Vec<u8> = Vec::new();
+        if v.try_reserve_exact(n).is_err() { return None; }
+        unsafe {
+            let got = syscall_spool_read(self.0, 0, v.as_mut_ptr(), n as u32) as usize;
+            v.set_len(got.min(n));
+        }
+        Some(v)
+    }
+    fn write_file(&self, path: &[u8], append: bool) -> bool {
+        if is_dev_null(path) { return true; }
+        let c = cpath(path);
+        unsafe { syscall_spool_write_file(c.as_ptr(), self.0, append as i32) == 0 }
+    }
+}
+
+impl Drop for Spool {
+    fn drop(&mut self) { unsafe { syscall_spool_destroy(self.0) } }
+}
+
+/// Standard error of a command whose standard output is a pipe or capture
+/// (state `s`): when it was "standard output" (2>&1) of the enclosing
+/// command, it goes there, not into the new pipe.
+fn err_to_enclosing_output(s: &mut PipeState, outer: &PipeState) {
+    if s.err_mode != ERR_OUTPUT { return; }
+    if outer.active != 0 && !outer.output_spool.is_null() {
+        s.err_mode = ERR_BUFFER;
+        s.err = core::ptr::null_mut();
+        s.err_spool = outer.output_spool;
+    } else {
+        s.err_mode = ERR_CONSOLE;
+    }
 }
 
 const ERR_CONSOLE: i32 = 0;
@@ -2860,7 +2980,6 @@ const ERR_DISCARD: i32 = 1;
 const ERR_OUTPUT: i32 = 2;
 const ERR_BUFFER: i32 = 3;
 /// Output collected from one pipeline stage, $(...) or redirection.
-const CAPTURE_CAPACITY: usize = 65536;
 /// An empty standard input (< /dev/null and the like).
 static EMPTY_INPUT: u8 = 0;
 
@@ -2882,7 +3001,7 @@ fn pipe_state() -> PipeState {
 fn set_pipe_state(s: &PipeState) {
     unsafe {
         syscall_pipe_set_state(s);
-        PIPE_CAPTURE_ACTIVE = s.active != 0 && !s.output.is_null();
+        PIPE_CAPTURE_ACTIVE = s.active != 0 && (!s.output.is_null() || !s.output_spool.is_null());
     }
 }
 
@@ -2935,17 +3054,6 @@ fn shell_read_file(path: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn shell_write_file(path: &[u8], data: &[u8], append: bool) -> bool {
-    if is_dev_null(path) { return true; }
-    let c = cpath(path);
-    let mut all;
-    let data = if append {
-        all = shell_read_file(path).unwrap_or_default();
-        all.extend_from_slice(data);
-        &all[..]
-    } else { data };
-    unsafe { vfs_write_file(c.as_ptr(), data.as_ptr(), data.len() as u32) == 0 }
-}
 
 extern "C" fn list_names_callback(name: *const u8, _size: u32, _is_dir: u8) {
     unsafe {
@@ -3082,6 +3190,24 @@ impl CykHost {
     }
 }
 
+impl CykHost {
+    /// Writes what a redirection collected into its file.
+    fn finish_file(&mut self, path: &[u8], sp: &Spool, append: bool) {
+        use script::Host;
+        if !sp.write_file(path, append) {
+            let mut m = b"CykShell: cannot write ".to_vec();
+            m.extend_from_slice(path);
+            m.push(b'\n');
+            self.err(&m);
+        } else if sp.full() {
+            let mut m = b"CykShell: the output to ".to_vec();
+            m.extend_from_slice(path);
+            m.extend_from_slice(b" was cut at 32 MiB\n");
+            self.err(&m);
+        }
+    }
+}
+
 impl script::Host for CykHost {
     fn out(&mut self, b: &[u8]) {
         unsafe {
@@ -3094,32 +3220,18 @@ impl script::Host for CykHost {
     }
 
     fn err(&mut self, b: &[u8]) {
-        let mut s = pipe_state();
-        if s.active != 0 {
-            match s.err_mode {
-                ERR_DISCARD => return,
-                ERR_OUTPUT if !s.output.is_null() => {
-                    unsafe { syscall_pipe_write(b.as_ptr(), b.len() as u32); }
-                    return;
-                }
-                ERR_BUFFER => {
-                    let n = b.len().min((s.err_capacity - s.err_len) as usize);
-                    if !s.err.is_null() {
-                        unsafe { core::ptr::copy_nonoverlapping(b.as_ptr(), s.err.add(s.err_len as usize), n); }
-                    }
-                    s.err_len += n as u32;
-                    unsafe { syscall_pipe_set_state(&s); }
-                    return;
-                }
-                _ => {}
-            }
+        let s = pipe_state();
+        if s.active != 0 && s.err_mode != ERR_CONSOLE {
+            // Redirected: the kernel routes it as it does a program's.
+            unsafe { syscall_write_stderr(b.as_ptr(), b.len() as u32); }
+            return;
         }
         for &c in b { unsafe { kernel_print_char(c); } }
     }
 
     fn read_byte(&mut self) -> Option<u8> {
         let s = pipe_state();
-        if s.active != 0 && !s.input.is_null() {
+        if s.active != 0 && (!s.input.is_null() || !s.input_spool.is_null()) {
             let mut c = 0u8;
             return if unsafe { syscall_pipe_read(&mut c, 1) } == 1 { Some(c) } else { None };
         }
@@ -3187,6 +3299,7 @@ impl script::Host for CykHost {
             s.input = if out.is_empty() { &EMPTY_INPUT } else { out.as_ptr() };
             s.input_len = out.len() as u32;
             s.input_pos = 0;
+            s.input_spool = core::ptr::null_mut();
             set_pipe_state(&s);
             cmd_less(b"");
             set_pipe_state(&outer);
@@ -3222,37 +3335,41 @@ impl script::Host for CykHost {
     }
 
     fn pipeline(&mut self, sh: &mut script::Shell, n: usize, stage: &mut dyn FnMut(&mut script::Shell, &mut dyn script::Host, usize) -> i32) -> i32 {
+        // The stages run one after the other: each one's output is kept in a
+        // spool and becomes the next one's input.
         let mut outer = pipe_state();
-        let mut prev: Option<Vec<u8>> = None;
+        let mut prev: Option<Spool> = None;
         let mut st = 0;
         for i in 0..n {
             let last = i + 1 == n;
             let mut s = outer;
             s.active = 1;
             if let Some(p) = &prev {
-                s.input = if p.is_empty() { &EMPTY_INPUT } else { p.as_ptr() };
-                s.input_len = p.len() as u32;
+                s.input = core::ptr::null();
+                s.input_len = 0;
                 s.input_pos = 0;
+                s.input_spool = p.0;
             }
-            let mut buf: Vec<u8> = Vec::new();
+            let mut out: Option<Spool> = None;
             if !last {
-                buf = Vec::with_capacity(CAPTURE_CAPACITY);
-                s.output = buf.as_mut_ptr();
-                s.output_capacity = CAPTURE_CAPACITY as u32;
+                let Some(sp) = Spool::new(SPOOL_LIMIT) else {
+                    self.err(b"CykShell: out of memory for a pipe\n");
+                    return 1;
+                };
+                s.output = core::ptr::null_mut();
+                s.output_capacity = 0;
                 s.output_len = 0;
-                if s.err_mode == ERR_OUTPUT { s.err_mode = ERR_CONSOLE; }
+                s.output_spool = sp.0;
+                out = Some(sp);
+                err_to_enclosing_output(&mut s, &outer);
             }
             set_pipe_state(&s);
             st = stage(sh, self, i);
             let after = pipe_state();
             if i == 0 { outer.input_pos = after.input_pos; }
             if last { outer.output_len = after.output_len; }
-            if outer.err_mode == ERR_BUFFER { outer.err_len = after.err_len; }
             set_pipe_state(&outer);
-            if !last {
-                unsafe { buf.set_len((after.output_len as usize).min(CAPTURE_CAPACITY)); }
-                prev = Some(buf);
-            }
+            if !last { prev = out; }
             if unsafe { INTERRUPTED } { break; }
         }
         st
@@ -3260,21 +3377,32 @@ impl script::Host for CykHost {
 
     fn capture(&mut self, sh: &mut script::Shell, f: &mut dyn FnMut(&mut script::Shell, &mut dyn script::Host) -> i32) -> (i32, Vec<u8>) {
         let mut outer = pipe_state();
-        let mut buf: Vec<u8> = Vec::with_capacity(CAPTURE_CAPACITY);
+        let Some(sp) = Spool::new(SUBST_LIMIT) else {
+            self.err(b"CykShell: out of memory for $(...)\n");
+            return (1, Vec::new());
+        };
         let mut s = outer;
         s.active = 1;
-        s.output = buf.as_mut_ptr();
-        s.output_capacity = CAPTURE_CAPACITY as u32;
+        s.output = core::ptr::null_mut();
+        s.output_capacity = 0;
         s.output_len = 0;
-        if s.err_mode == ERR_OUTPUT { s.err_mode = ERR_CONSOLE; }
+        s.output_spool = sp.0;
+        err_to_enclosing_output(&mut s, &outer);
         set_pipe_state(&s);
         let st = f(sh, self);
         let after = pipe_state();
         outer.input_pos = after.input_pos;
-        if outer.err_mode == ERR_BUFFER { outer.err_len = after.err_len; }
         set_pipe_state(&outer);
-        unsafe { buf.set_len((after.output_len as usize).min(CAPTURE_CAPACITY)); }
-        (st, buf)
+        if sp.full() {
+            self.err(b"CykShell: the output of $(...) was cut at 64 KiB\n");
+        }
+        match sp.to_vec() {
+            Some(v) => (st, v),
+            None => {
+                self.err(b"CykShell: out of memory for the output of $(...)\n");
+                (st, Vec::new())
+            }
+        }
     }
 
     fn redirect(&mut self, sh: &mut script::Shell, io: &[script::Io], keep: bool, f: &mut dyn FnMut(&mut script::Shell, &mut dyn script::Host) -> script::R) -> script::R {
@@ -3291,6 +3419,9 @@ impl script::Host for CykHost {
         let mut out_discard = false;
         let mut out_to_err = false;
         let mut err_file: Option<(Vec<u8>, bool)> = None;
+        // 2>&1 while standard output was still the command's own: errors go
+        // there even if a later redirection moves standard output (2>&1 >f).
+        let mut err_to_old_out = false;
         for r in io {
             match (r.fd, &r.kind) {
                 (0, IoKind::Read(p)) | (0, IoKind::ReadWrite(p)) => {
@@ -3316,14 +3447,17 @@ impl script::Host for CykHost {
                 (1, IoKind::Dup(2)) => { out_to_err = true; out_discard = false; out_file = None; }
                 (2, IoKind::Write(p)) | (2, IoKind::Append(p)) | (2, IoKind::ReadWrite(p)) => {
                     let append = matches!(r.kind, IoKind::Append(_));
+                    err_to_old_out = false;
                     if is_dev_null(p) { s.err_mode = ERR_DISCARD; err_file = None; } else { s.err_mode = ERR_BUFFER; err_file = Some((p.clone(), append)); }
                 }
-                (2, IoKind::Close) => { s.err_mode = ERR_DISCARD; err_file = None; }
+                (2, IoKind::Close) => { s.err_mode = ERR_DISCARD; err_file = None; err_to_old_out = false; }
                 (2, IoKind::Dup(1)) => {
                     // 2>&1: errors go where output goes now
-                    if out_discard { s.err_mode = ERR_DISCARD; }
+                    err_to_old_out = false;
+                    if out_discard { s.err_mode = ERR_DISCARD; err_file = None; }
                     else if let Some(f) = &out_file { s.err_mode = ERR_BUFFER; err_file = Some(f.clone()); }
-                    else { s.err_mode = ERR_OUTPUT; }
+                    else if out_to_err { /* 1>&2 2>&1: both stay on standard error */ }
+                    else { s.err_mode = ERR_OUTPUT; err_file = None; err_to_old_out = true; }
                 }
                 _ => {}
             }
@@ -3332,48 +3466,58 @@ impl script::Host for CykHost {
             s.input = if d.is_empty() { &EMPTY_INPUT } else { d.as_ptr() };
             s.input_len = d.len() as u32;
             s.input_pos = 0;
+            s.input_spool = core::ptr::null_mut();
         }
-        let mut out_buf: Vec<u8> = Vec::new();
+        let mut out_sp: Option<Spool> = None;
         if out_file.is_some() || out_discard {
-            out_buf = Vec::with_capacity(CAPTURE_CAPACITY);
-            s.output = out_buf.as_mut_ptr();
-            s.output_capacity = CAPTURE_CAPACITY as u32;
+            let Some(sp) = Spool::new(if out_discard { 0 } else { SPOOL_LIMIT }) else {
+                self.err(b"CykShell: out of memory for a redirection\n");
+                return Ok(1);
+            };
+            s.output = core::ptr::null_mut();
+            s.output_capacity = 0;
             s.output_len = 0;
+            s.output_spool = sp.0;
+            out_sp = Some(sp);
         } else if out_to_err {
             s.output = core::ptr::null_mut();
             s.output_capacity = 0;
             s.output_len = 0;
+            s.output_spool = core::ptr::null_mut();
         }
-        let mut err_buf: Vec<u8> = Vec::new();
+        // Standard output was redirected after 2>&1: errors keep going where
+        // standard output went before, the enclosing pipe or capture, or the
+        // console.
+        if err_to_old_out && (out_file.is_some() || out_discard || out_to_err) {
+            err_to_enclosing_output(&mut s, &outer);
+        }
+        let mut err_sp: Option<Spool> = None;
         let err_same_file = match (&out_file, &err_file) { (Some(a), Some(b)) => a.0 == b.0, _ => false };
         if err_same_file {
-            // >file 2>&1: one buffer for both
+            // >file 2>&1: one spool for both
             s.err_mode = ERR_OUTPUT;
         } else if err_file.is_some() {
-            err_buf = Vec::with_capacity(CAPTURE_CAPACITY);
-            s.err = err_buf.as_mut_ptr();
-            s.err_capacity = CAPTURE_CAPACITY as u32;
+            let Some(sp) = Spool::new(SPOOL_LIMIT) else {
+                self.err(b"CykShell: out of memory for a redirection\n");
+                return Ok(1);
+            };
+            s.err = core::ptr::null_mut();
+            s.err_capacity = 0;
             s.err_len = 0;
+            s.err_spool = sp.0;
+            err_sp = Some(sp);
         }
         set_pipe_state(&s);
         let r = f(sh, self);
         let after = pipe_state();
         if input.is_none() { outer.input_pos = after.input_pos; }
         if out_file.is_none() && !out_discard && !out_to_err { outer.output_len = after.output_len; }
-        if err_file.is_none() && outer.err_mode == ERR_BUFFER && s.err_mode == ERR_BUFFER { outer.err_len = after.err_len; }
         set_pipe_state(&outer);
-        if let Some((p, append)) = &out_file {
-            unsafe { out_buf.set_len((after.output_len as usize).min(CAPTURE_CAPACITY)); }
-            if !shell_write_file(p, &out_buf, *append) {
-                let mut m = b"CykShell: cannot write ".to_vec();
-                m.extend_from_slice(p);
-                m.push(b'\n');
-                self.err(&m);
-            }
+        if let (Some((p, append)), Some(sp)) = (&out_file, &out_sp) {
+            self.finish_file(p, sp, *append);
         }
-        if let (Some((p, append)), false) = (&err_file, err_same_file) {
-            unsafe { err_buf.set_len((after.err_len as usize).min(CAPTURE_CAPACITY)); }
-            shell_write_file(p, &err_buf, *append);
+        if let (Some((p, append)), Some(sp)) = (&err_file, &err_sp) {
+            self.finish_file(p, sp, *append);
         }
         r
     }
@@ -3450,6 +3594,9 @@ impl script::Host for CykHost {
                 p.extend_from_slice(b".BIN");
                 candidates.push(p);
             }
+            let mut p = b"/usr/bin/".to_vec();
+            p.extend_from_slice(name);
+            candidates.push(p);
         }
         candidates.into_iter().find(|p| self.stat(p).map(|s| !s.dir).unwrap_or(false))
     }
@@ -3481,8 +3628,8 @@ impl script::Host for CykHost {
     fn isatty(&mut self, fd: i32) -> bool {
         let s = pipe_state();
         match fd {
-            0 => s.active == 0 || s.input.is_null(),
-            1 => s.active == 0 || s.output.is_null(),
+            0 => s.active == 0 || (s.input.is_null() && s.input_spool.is_null()),
+            1 => s.active == 0 || (s.output.is_null() && s.output_spool.is_null()),
             2 => s.active == 0 || s.err_mode == ERR_CONSOLE,
             _ => false,
         }

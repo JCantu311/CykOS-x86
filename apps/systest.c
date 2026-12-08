@@ -10,13 +10,112 @@
 #include <unistd.h>
 #include <cykos/syscall.h>
 #include <errno.h>
+#include <signal.h>
 #include <math.h>
+#include <ctype.h>
+#include <locale.h>
+#include <wchar.h>
+#include <wctype.h>
+#include <uchar.h>
+#include <stdint.h>
+#include <inttypes.h>
+#include <libgen.h>
+#include <dirent.h>
+#include <fenv.h>
+#include <pthread.h>
+#include <sys/ucontext.h>
 
 static int g_failed;
+static volatile sig_atomic_t g_signal_seen;
+static volatile sig_atomic_t g_siginfo_flags;
+static volatile sig_atomic_t g_thread_signal_seen;
+static pthread_t g_signal_target;
 
 static void check(int ok, const char* what) {
     printf("%s %s\n", ok ? "PASS" : "FAIL", what);
     if (!ok) g_failed++;
+}
+
+static void test_signal_handler(int signal) {
+    g_signal_seen = signal;
+}
+
+static void test_siginfo_handler(int signal, siginfo_t* info, void* context) {
+    ucontext_t* user_context = (ucontext_t*)context;
+    g_siginfo_flags = (signal == SIGUSR1 ? 1 : 0) |
+        (info && info->si_signo == signal ? 2 : 0) |
+        (user_context ? 4 : 0) |
+        (user_context && user_context->uc_mcontext.gregs[REG_EIP] != 0 ? 8 : 0) |
+        (user_context && user_context->uc_mcontext.fpregs != NULL ? 16 : 0);
+}
+
+static void test_thread_signal_handler(int signal) {
+    g_thread_signal_seen = signal;
+}
+
+static void test_signals(void) {
+    struct sigaction action, old_action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = test_signal_handler;
+    sigemptyset(&action.sa_mask);
+    int ok = sigaction(SIGUSR1, &action, &old_action) == 0;
+    g_signal_seen = 0;
+    ok = ok && raise(SIGUSR1) == 0 && g_signal_seen == SIGUSR1;
+    check(ok, "raise delivers a registered signal handler");
+
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = test_siginfo_handler;
+    action.sa_flags = SA_SIGINFO;
+    sigemptyset(&action.sa_mask);
+    g_siginfo_flags = 0;
+    ok = sigaction(SIGUSR1, &action, NULL) == 0 && raise(SIGUSR1) == 0 &&
+         g_siginfo_flags == 31;
+    check(ok, "SA_SIGINFO receives signal info and i386 context");
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = test_signal_handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGUSR1, &action, NULL);
+    sigset_t blocked, previous, pending;
+    sigemptyset(&blocked);
+    sigaddset(&blocked, SIGUSR1);
+    ok = sigprocmask(SIG_BLOCK, &blocked, &previous) == 0;
+    g_signal_seen = 0;
+    ok = ok && raise(SIGUSR1) == 0 && sigpending(&pending) == 0 &&
+         sigismember(&pending, SIGUSR1) == 1 && g_signal_seen == 0;
+    sigprocmask(SIG_UNBLOCK, &blocked, NULL);
+    ok = ok && g_signal_seen == SIGUSR1;
+    sigprocmask(SIG_BLOCK, &blocked, NULL);
+    g_signal_seen = 0;
+    sigset_t suspend_mask = blocked;
+    sigdelset(&suspend_mask, SIGUSR1);
+    g_signal_target = pthread_self();
+    if (pthread_kill(g_signal_target, SIGUSR1) != 0) {
+        sigprocmask(SIG_SETMASK, &previous, NULL);
+        check(0, "sigsuspend delivers a pending thread signal and restores its mask");
+        return;
+    }
+    errno = 0;
+    int suspend_result = sigsuspend(&suspend_mask);
+    int suspend_errno = errno;
+    sigset_t restored_mask;
+    sigprocmask(SIG_BLOCK, NULL, &restored_mask);
+    int restored_signal = sigismember(&restored_mask, SIGUSR1);
+    ok = ok && suspend_result == -1 && suspend_errno == EINTR &&
+         g_signal_seen == SIGUSR1 &&
+         restored_signal == 1;
+    sigprocmask(SIG_SETMASK, &previous, NULL);
+    check(ok, "sigsuspend delivers a pending thread signal and restores its mask");
+
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = test_thread_signal_handler;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGUSR2, &action, NULL);
+    g_thread_signal_seen = 0;
+    int sent = pthread_kill(pthread_self(), SIGUSR2) == 0;
+    check(sent && g_thread_signal_seen == SIGUSR2,
+          "pthread_kill delivers to the calling thread");
+    sigaction(SIGUSR1, &old_action, NULL);
 }
 
 static unsigned int ticks_ms(void) {
@@ -111,17 +210,35 @@ static void test_directory_growth(void) {
     char path[64];
     int ok = mkdir("/TMP/SYSTDIR", 0755) == 0;
     int created = 0;
-    for (int i = 0; ok && i < 150; i++) {
+    for (int i = 0; ok && i < 300; i++) {
         snprintf(path, sizeof(path), "/TMP/SYSTDIR/FILE_NUMBER_%03d.TXT", i);
         int fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
         ok = fd >= 0 && write(fd, path, 8) == 8;
         if (fd >= 0) close(fd);
         if (ok) created++;
     }
-    check(ok, "create 150 files in one directory");
+    check(ok, "create 300 files in one directory");
     struct stat st;
-    snprintf(path, sizeof(path), "/TMP/SYSTDIR/FILE_NUMBER_%03d.TXT", 149);
+    snprintf(path, sizeof(path), "/TMP/SYSTDIR/FILE_NUMBER_%03d.TXT", 299);
     check(stat(path, &st) == 0 && st.st_size == 8, "last created file is reachable");
+    int listed = 0, seen_last = 0;
+    DIR* d = opendir("/TMP/SYSTDIR");
+    for (struct dirent* e; d && (e = readdir(d)) != NULL;) {
+        if (strncmp(e->d_name, "FILE_NUMBER_", 12) == 0) listed++;
+        if (strcmp(e->d_name, "FILE_NUMBER_299.TXT") == 0) seen_last = 1;
+    }
+    if (d) closedir(d);
+    check(listed == 300 && seen_last, "readdir returns all 300 entries");
+    int slash = mkdir("/TMP/SYSTDIR/SUB/", 0755) == 0 && stat("/TMP/SYSTDIR/SUB", &st) == 0 &&
+                S_ISDIR(st.st_mode) && mkdir("/TMP/SYSTDIR/SUB//", 0755) < 0 && errno == EEXIST &&
+                rmdir("/TMP/SYSTDIR/SUB/") == 0 && stat("/TMP/SYSTDIR/SUB", &st) < 0;
+    check(slash, "mkdir and rmdir accept trailing slashes");
+    /* The lock-file pattern (git, editors): exclusive create, close-on-exec. */
+    int lock = open("/TMP/SYSTDIR/X.LOCK", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    int again = open("/TMP/SYSTDIR/X.LOCK", O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    check(lock >= 0 && again < 0 && errno == EEXIST, "open O_CREAT|O_EXCL|O_CLOEXEC locks a file");
+    if (lock >= 0) close(lock);
+    unlink("/TMP/SYSTDIR/X.LOCK");
     for (int i = 0; i < created; i++) {
         snprintf(path, sizeof(path), "/TMP/SYSTDIR/FILE_NUMBER_%03d.TXT", i);
         unlink(path);
@@ -475,6 +592,233 @@ static void test_math(void) {
     check(ok, "libm accuracy and special values");
 }
 
+/* C99 math added for libstdc++: gamma, error function, long double. */
+static void test_math_c99(void) {
+    int q;
+    long double ip;
+    int ok = erf(0.5) > 0.5204998778130464 && erf(0.5) < 0.5204998778130466 &&
+             fabs(erfc(3.0) - 2.209049699858544e-05) < 1e-19 && tgamma(5.0) == 24.0 &&
+             fabs(tgamma(0.5) * tgamma(0.5) - M_PI) < 1e-14 && lgamma(1.0) == 0.0 &&
+             fabs(lgamma(100.0) - 359.13420536957540) < 1e-11 &&
+             roundl(-2.5L) == -3.0L && truncl(2.7L) == 2.0L && remquol(10.5L, 3.0L, &q) == -1.5L && q == 4 &&
+             nextafterl(1.0L, 2.0L) - 1.0L == 0x1p-63L && modfl(-3.75L, &ip) == -0.75L && ip == -3.0L &&
+             scalbnl(3.0L, 10) == 3072.0L && ilogbl(1000.0L) == 9 && fmaxl(-0.0L, 0.0L) == 0.0L &&
+             !signbit(fmaxl(-0.0L, 0.0L)) && llroundf(2.5f) == 3 && sizeof(double_t) == sizeof(long double);
+    check(ok, "C99 math: erf, gamma, long double rounding");
+}
+
+/* The x87 and SSE floating-point environment. */
+static void test_fenv(void) {
+    volatile double one = 1.0, three = 3.0, zero = 0.0, r;
+    feclearexcept(FE_ALL_EXCEPT);
+    r = one / three;
+    int inexact = fetestexcept(FE_INEXACT) != 0 && !fetestexcept(FE_DIVBYZERO);
+    feclearexcept(FE_ALL_EXCEPT);
+    r = one / zero;
+    int divzero = fetestexcept(FE_DIVBYZERO) != 0;
+    fesetround(FE_UPWARD);
+    volatile float up = (float)one / (float)three;
+    int round_ok = fegetround() == FE_UPWARD;
+    fesetround(FE_DOWNWARD);
+    volatile float down = (float)one / (float)three;
+    fesetround(FE_TONEAREST);
+    fenv_t env;
+    feholdexcept(&env);
+    r = one / zero;
+    feupdateenv(&env);
+    (void)r;
+    check(inexact && divzero && round_ok && up > down && fetestexcept(FE_DIVBYZERO) &&
+          fegetround() == FE_TONEAREST, "fenv: exception flags and rounding modes");
+}
+
+/* A path longer than 128 bytes that resolves to a short one, as GCC's
+ * relative search paths do. */
+static void test_long_path(void) {
+    char path[300] = "/usr";
+    while (strlen(path) < 200) strcat(path, "/lib/..");
+    strcat(path, "/lib/libc.a");
+    struct stat st;
+    int fd = open(path, O_RDONLY);
+    check(strlen(path) > 128 && stat(path, &st) == 0 && st.st_size > 0 && fd >= 0,
+          "paths over 128 bytes that resolve to a short one");
+    if (fd >= 0) close(fd);
+}
+
+/* /dev/urandom and /dev/random read random bytes. */
+static void test_dev_random(void) {
+    unsigned char a[32], b[32];
+    int fd = open("/dev/urandom", O_RDONLY);
+    int fd2 = open("/dev/random", O_RDONLY);
+    int ok = fd >= 0 && fd2 >= 0 && read(fd, a, sizeof(a)) == (int)sizeof(a) &&
+             read(fd2, b, sizeof(b)) == (int)sizeof(b) && memcmp(a, b, sizeof(a)) != 0;
+    int nonzero = 0;
+    for (unsigned i = 0; i < sizeof(a); i++) nonzero |= a[i];
+    if (fd >= 0) close(fd);
+    if (fd2 >= 0) close(fd2);
+    check(ok && nonzero, "/dev/urandom and /dev/random");
+}
+
+/* mprotect, madvise and mincore on anonymous memory (no fault taken). */
+static void test_mprotect(void) {
+    unsigned char* p = mmap(NULL, 3 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    unsigned char vec[3] = {0, 0, 0};
+    int ok = p != MAP_FAILED;
+    if (ok) {
+        memset(p, 0x5a, 3 * 4096);
+        ok = mprotect(p + 4096, 4096, PROT_READ) == 0 && p[4096] == 0x5a &&
+             mprotect(p + 4096, 4096, PROT_READ | PROT_WRITE) == 0 &&
+             madvise(p, 4096, MADV_DONTNEED) == 0 && p[0] == 0 && p[4096] == 0x5a &&
+             mincore(p, 3 * 4096, vec) == 0 && vec[0] && vec[2] &&
+             mprotect(p, 4096, PROT_NONE) == 0 &&
+             /* the kernel refuses to touch inaccessible memory */
+             read(open("/dev/zero", O_RDONLY), p, 16) < 0 &&
+             mprotect(p, 4096, PROT_READ | PROT_WRITE) == 0;
+        /* nor writes into read-only memory: EFAULT, as on Linux */
+        int pipe_fds[2];
+        ok = ok && mprotect(p, 4096, PROT_READ) == 0 &&
+             read(open("/dev/zero", O_RDONLY), p, 16) < 0 && errno == EFAULT &&
+             pipe((int*)p) < 0 && errno == EFAULT && pipe(pipe_fds) == 0;
+        if (ok) { close(pipe_fds[0]); close(pipe_fds[1]); }
+        munmap(p, 3 * 4096);
+    }
+    check(ok && mprotect((void*)0x10, 4096, PROT_READ) != 0, "mprotect, madvise(MADV_DONTNEED), mincore");
+
+    /* Code runs from PROT_EXEC pages only (when the CPU has NX). */
+    unsigned char* code = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    pid_t child = -1;
+    int status = -1, ran = 0;
+    if (code != MAP_FAILED) {
+        code[0] = 0xB8; code[1] = 42; code[2] = code[3] = code[4] = 0;   /* mov $42, %eax */
+        code[5] = 0xC3;                                                  /* ret */
+        ran = mprotect(code, 4096, PROT_READ | PROT_EXEC) == 0 && ((int (*)(void))code)() == 42;
+        child = fork();
+        if (child == 0) {
+            mprotect(code, 4096, PROT_READ);
+            _exit(((int (*)(void))code)() == 42 ? 3 : 0);   /* the call should fault */
+        }
+        munmap(code, 4096);
+    }
+    int no_nx = 1;
+    unsigned int a = 0x80000000u, b, c, d;
+    __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    if (a >= 0x80000001u) {
+        a = 0x80000001u;
+        __asm__ volatile("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+        no_nx = !(d & (1u << 20));
+    }
+    check(ran && child > 0 && waitpid(child, &status, 0) == child &&
+          (no_nx || !WIFEXITED(status) || WEXITSTATUS(status) != 3), "PROT_EXEC runs, NX pages fault");
+}
+
+/* UTF-8 multibyte conversion and the locale that selects it. */
+static void test_wide_chars(void) {
+    const char* utf8 = "caf\xc3\xa9 \xe4\xb8\x96\xf0\x9f\x98\x80";
+    wchar_t wbuf[16];
+    char back[32];
+    int c_locale = MB_CUR_MAX == 1 && mbstowcs(wbuf, utf8, 16) == strlen(utf8);
+    int switched = setlocale(LC_ALL, "C.UTF-8") != NULL && MB_CUR_MAX == 4;
+    size_t n = mbstowcs(wbuf, utf8, 16);
+    int decoded = n == 7 && wbuf[3] == 0xE9 && wbuf[5] == 0x4E16 && wbuf[6] == 0x1F600;
+    int encoded = wcstombs(back, wbuf, sizeof(back)) == strlen(utf8) && strcmp(back, utf8) == 0;
+    mbstate_t st = {0, 0};
+    wchar_t wc;
+    int partial = mbrtowc(&wc, "\xe4\xb8", 2, &st) == (size_t)-2 && mbrtowc(&wc, "\x96", 1, &st) == 1 &&
+                  wc == 0x4E16 && mbrtowc(&wc, "\xc0\x80", 2, &st) == (size_t)-1;   /* overlong */
+    char16_t c16;
+    mbstate_t s16 = {0, 0};
+    int utf16 = mbrtoc16(&c16, "\xf0\x9f\x98\x80", 4, &s16) == 4 && c16 == 0xD83D &&
+                mbrtoc16(&c16, "", 0, &s16) == (size_t)-3 && c16 == 0xDE00;
+    snprintf(back, sizeof(back), "[%ls|%lc]", L"\u00e9t\u00e9", (wint_t)0x4E16);
+    int printed = strcmp(back, "[\xc3\xa9t\xc3\xa9|\xe4\xb8\x96]") == 0;
+    wchar_t ws[32];
+    int wide_fmt = swprintf(ws, 32, L"%d-%ls", 42, L"\u4e16") == 4 && wcscmp(ws, L"42-\u4e16") == 0;
+    int classes = iswalpha(0xE9) && iswupper(0x416) && towlower(0x416) == 0x436 && towupper(0x3C2) == 0x3A3 &&
+                  !iswalpha(0x2014) && iswpunct(0x2014) && wcwidth(0x4E16) == 2 && wcwidth(0x301) == 0;
+    setlocale(LC_ALL, "C");
+    check(c_locale && switched && decoded && encoded && partial && utf16 && printed && wide_fmt && classes &&
+          MB_CUR_MAX == 1, "UTF-8 locale: mbrtowc, wcrtomb, %ls, swprintf, wctype");
+}
+
+static int g_exit_order[64];
+static int g_exit_count;
+static void exit_a(void* arg) { g_exit_order[g_exit_count++] = (int)(intptr_t)arg; }
+static void exit_b(void) { g_exit_order[g_exit_count++] = 3; }
+
+/* FD_CLOEXEC: a child's execve closes flagged descriptors (git waits on
+ * such a pipe to learn that its child started). */
+static void test_cloexec(void) {
+    int p[2];
+    int ok = pipe2(p, O_CLOEXEC) == 0 && fcntl(p[1], F_GETFD) == FD_CLOEXEC;
+    int d = ok ? dup(p[1]) : -1;
+    ok = ok && d >= 0 && fcntl(d, F_GETFD) == 0;
+    if (d >= 0) close(d);
+    int lock = open("/TMP/SYSTEST.CX", O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    ok = ok && lock >= 0 && fcntl(lock, F_GETFD) == FD_CLOEXEC && (fcntl(lock, F_GETFL) & O_CLOEXEC) == 0;
+    if (lock >= 0) close(lock);
+    unlink("/TMP/SYSTEST.CX");
+    if (!ok) {
+        check(0, "FD_CLOEXEC descriptors close on execve");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        char* argv[] = {"sleep", "3", NULL};
+        execv("/USR/BIN/SLEEP.BIN", argv);
+        _exit(127);
+    }
+    close(p[1]);
+    fcntl(p[0], F_SETFL, O_NONBLOCK);
+    int eof = 0;
+    char c;
+    for (int i = 0; i < 100 && !eof; i++) {    /* about 1 s; the child sleeps 3 */
+        if (read(p[0], &c, 1) == 0) eof = 1;
+        else usleep(10000);
+    }
+    int status;
+    if (pid > 0) waitpid(pid, &status, 0);
+    close(p[0]);
+    check(pid > 0 && eof, "FD_CLOEXEC descriptors close on execve");
+}
+
+/* Allocation alignment, exit handlers and the newer string functions. */
+static void test_libc_additions(void) {
+    void* p16 = malloc(24);
+    void* p64 = aligned_alloc(64, 100);
+    void* pm = NULL;
+    int aligned = ((uintptr_t)p16 % 16) == 0 && ((uintptr_t)p64 % 64) == 0 &&
+                  posix_memalign(&pm, 256, 10) == 0 && ((uintptr_t)pm % 256) == 0 &&
+                  posix_memalign(&pm, 3, 10) == EINVAL;
+    free(p16);
+    free(p64);
+    free(pm);
+    check(aligned, "malloc 16-byte alignment, aligned_alloc, posix_memalign");
+
+    int pid = fork();
+    if (pid == 0) {
+        __cxa_atexit(exit_a, (void*)1, NULL);
+        atexit(exit_b);
+        __cxa_atexit(exit_a, (void*)2, NULL);
+        for (int i = 0; i < 40; i++) atexit(exit_b);   /* more than one block */
+        g_exit_count = 0;
+        __cxa_finalize(NULL);
+        _exit(g_exit_count == 43 && g_exit_order[0] == 3 && g_exit_order[40] == 2 &&
+              g_exit_order[41] == 3 && g_exit_order[42] == 1 ? 0 : 1);
+    }
+    int status = -1;
+    check(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+          "atexit/__cxa_atexit: unlimited, newest first");
+
+    char buf[8], path[] = "/usr/lib/libc.a", path2[] = "/usr/lib/";
+    int strings = strlcpy(buf, "abcdefghij", sizeof(buf)) == 10 && strcmp(buf, "abcdefg") == 0 &&
+                  strnlen("abc", 2) == 2 && memmem("hello", 5, "ll", 2) != NULL &&
+                  strcasestr("Hello World", "WORLD") != NULL && strcmp(basename(path), "libc.a") == 0 &&
+                  strcmp(dirname(path2), "/usr") == 0 && strtoimax("-42", NULL, 10) == -42 &&
+                  toupper('q') == 'Q' && (toupper)('q') == 'Q' && isblank('\t') && div(7, -2).quot == -3 &&
+                  strcmp(strsignal(SIGINT), "Interrupt") == 0;
+    check(strings, "strlcpy, memmem, basename/dirname, ctype functions, strtoimax");
+    check(getppid() >= 1, "getppid");
+}
+
 static void test_shell(void) {
     int status = system("echo hello > /TMP/SYSTEST.SH && exit 3");
     char buf[32];
@@ -510,6 +854,15 @@ int main(void) {
     test_truncate();
     test_stdio();
     test_math();
+    test_math_c99();
+    test_wide_chars();
+    test_libc_additions();
+    test_cloexec();
+    test_fenv();
+    test_long_path();
+    test_dev_random();
+    test_mprotect();
+    test_signals();
     test_shell();
     printf("systest: %d failed\n", g_failed);
     return g_failed ? 1 : 0;

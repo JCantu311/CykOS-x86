@@ -1,0 +1,91 @@
+diff --git a/Source/WTF/wtf/AvailableMemory.cpp b/Source/WTF/wtf/AvailableMemory.cpp
+index 2f0e28a3..275d151e 100644
+--- a/Source/WTF/wtf/AvailableMemory.cpp
++++ b/Source/WTF/wtf/AvailableMemory.cpp
+@@ -41,7 +41,7 @@
+ #import <mach/mach.h>
+ #import <math.h>
+ #elif OS(UNIX)
+-#if OS(FREEBSD) || OS(LINUX)
++#if OS(FREEBSD) || OS(LINUX) || OS(CYKOS)
+ #include <sys/sysinfo.h>
+ #endif
+ #if OS(LINUX)
+@@ -149,7 +149,7 @@ static size_t computeAvailableMemory()
+     // Round up the memory size to a multiple of 128MB because max_mem may not be exactly 512MB
+     // (for example) and we have code that depends on those boundaries.
+     return ((sizeAccordingToKernel + multiple - 1) / multiple) * multiple;
+-#elif OS(FREEBSD) || OS(LINUX)
++#elif OS(FREEBSD) || OS(LINUX) || OS(CYKOS)
+     struct sysinfo info;
+     if (!sysinfo(&info))
+         return info.totalram * info.mem_unit;
+@@ -182,7 +182,7 @@ size_t availableMemory()
+     return availableMemory;
+ }
+ 
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(CYKOS)
+ MemoryStatus memoryStatus()
+ {
+ #if PLATFORM(IOS_FAMILY)
+@@ -204,6 +204,13 @@ MemoryStatus memoryStatus()
+     size_t memoryFootprint = 0;
+     if (!sysctl(mib.data(), mib.size(), &info, &infolen, nullptr, 0))
+         memoryFootprint = static_cast<size_t>(info.ki_rssize) * pageSize();
++#elif OS(CYKOS)
++    // CykOS reports memory in use system-wide, not per process; on a
++    // single-user system it is the measure of pressure that matters.
++    struct sysinfo info;
++    size_t memoryFootprint = 0;
++    if (!sysinfo(&info))
++        memoryFootprint = static_cast<size_t>(info.totalram - info.freeram) * info.mem_unit;
+ #endif
+ 
+     double percentInUse = static_cast<double>(memoryFootprint) / static_cast<double>(availableMemory());
+diff --git a/Source/WTF/wtf/AvailableMemory.h b/Source/WTF/wtf/AvailableMemory.h
+index 3a1b4ad5..e9675485 100644
+--- a/Source/WTF/wtf/AvailableMemory.h
++++ b/Source/WTF/wtf/AvailableMemory.h
+@@ -32,7 +32,7 @@ namespace WTF {
+ 
+ WTF_EXPORT_PRIVATE size_t availableMemory();
+ 
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(CYKOS)
+ struct MemoryStatus {
+     MemoryStatus(size_t memoryFootprint, double percentAvailableMemoryInUse)
+         : memoryFootprint(memoryFootprint)
+@@ -55,7 +55,7 @@ inline double percentAvailableMemoryInUse()
+ 
+ inline bool isUnderMemoryPressure()
+ {
+-#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD)
++#if PLATFORM(IOS_FAMILY) || OS(LINUX) || OS(FREEBSD) || OS(CYKOS)
+     constexpr double memoryPressureThreshold = 0.75;
+     return percentAvailableMemoryInUse() > memoryPressureThreshold;
+ #else
+diff --git a/Source/WTF/wtf/PlatformOS.h b/Source/WTF/wtf/PlatformOS.h
+index e3184e90..a4d5047f 100644
+--- a/Source/WTF/wtf/PlatformOS.h
++++ b/Source/WTF/wtf/PlatformOS.h
+@@ -97,6 +97,11 @@
+ #define WTF_OS_FUCHSIA 1
+ #endif
+ 
++/* OS(CYKOS) - CykOS */
++#if defined(__cykos__)
++#define WTF_OS_CYKOS 1
++#endif
++
+ /* OS(HAIKU) - Haiku */
+ #if defined(__HAIKU__)
+ #define WTF_OS_HAIKU 1
+@@ -134,6 +139,7 @@
+ 
+ /* OS(UNIX) - Any Unix-like system */
+ #if    OS(AIX)              \
++    || OS(CYKOS)            \
+     || OS(DARWIN)           \
+     || OS(FREEBSD)          \
+     || OS(FUCHSIA)          \

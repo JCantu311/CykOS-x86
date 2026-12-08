@@ -322,7 +322,8 @@ make DESTDIR="${STAGE_ROOT}" MAKEINFO=true CC_FOR_TARGET="${WORK_DIR}/bin/i686-c
 # CykOS objects carry no .note.GNU-stack, so state the stack policy explicitly.
 # crt0 runs constructors and destructors itself, so (like the host-side
 # i686-cykos-gcc wrapper) link only crt0.o: crtbegin/crtend hook .init/.fini,
-# which CykOS never calls, and reference .eh_frame, which cykos-high.ld discards.
+# which CykOS never calls. (The i686-cykos cross toolchain does link them: its
+# crtbegin.o registers .eh_frame for C++ exceptions through .init_array.)
 cat > "${STAGE_ROOT}/usr/lib/gcc/i686-elf/${GCC_VER}/specs" <<'EOF'
 *startfile:
 %{!shared:crt0.o%s}

@@ -1,4 +1,5 @@
 #include <langinfo.h>
+#include "locale_impl.h"
 
 static const char* const g_c_locale[_NL_ITEM_COUNT] = {
     [CODESET] = "ANSI_X3.4-1968",
@@ -20,6 +21,7 @@ static const char* const g_c_locale[_NL_ITEM_COUNT] = {
 };
 
 char* nl_langinfo(nl_item item) {
+    if (item == CODESET) return (char*)(__cykos_ctype_utf8 ? "UTF-8" : "ANSI_X3.4-1968");
     if (item < 0 || item >= _NL_ITEM_COUNT || !g_c_locale[item]) return (char*)"";
     return (char*)g_c_locale[item];
 }

@@ -25,6 +25,18 @@ int syscall_pipe_output_active(void);
 #define SYSCALL_PIPE_ERR_DISCARD 1
 #define SYSCALL_PIPE_ERR_OUTPUT  2   /* into the stdout pipe (2>&1) */
 #define SYSCALL_PIPE_ERR_BUFFER  3   /* into err (2>file) */
+/* A growing buffer in page frames for what a pipeline stage or redirection
+ * writes (syscall.c). limit is in bytes; 0 makes a spool that discards. */
+typedef struct syscall_spool syscall_spool_t;
+syscall_spool_t* syscall_spool_create(unsigned int limit);
+void syscall_spool_destroy(syscall_spool_t* spool);
+unsigned int syscall_spool_length(const syscall_spool_t* spool);
+/* The limit was reached or memory ran out: data was dropped. */
+int syscall_spool_full(const syscall_spool_t* spool);
+unsigned int syscall_spool_read(const syscall_spool_t* spool, unsigned int offset, void* out, unsigned int n);
+int syscall_spool_write_file(const char* path, const syscall_spool_t* spool, int append);
+/* Copies SRC over DST (any size): bytes copied, or -1. */
+int syscall_copy_file(const char* src, const char* dst);
 /* Mirrored by PipeState in src/user/shell.rs. */
 typedef struct {
     const char* input;
@@ -38,6 +50,10 @@ typedef struct {
     char* err;
     unsigned int err_capacity;
     unsigned int err_len;
+    /* When set, these stand in for input, output and err. */
+    syscall_spool_t* input_spool;
+    syscall_spool_t* output_spool;
+    syscall_spool_t* err_spool;
 } syscall_pipe_state_t;
 /* Writes to standard error, following the shell's redirection (2>file,
  * 2>/dev/null, 2>&1) like a program's write(2, ...). */
@@ -51,7 +67,7 @@ void syscall_restore_console(void);
 void syscall_exit_faulted_task(registers_t* regs) __attribute__((noreturn));
 /* Ends the current forked task if it was asked to (sched_kill_user_tasks)
  * and `regs` returns to user mode. */
-void syscall_exit_if_killed(const registers_t* regs);
+void syscall_exit_if_killed(registers_t* regs);
 void syscall_close_process_fds(unsigned int owner);
 /* Closes a descriptor that was in flight on an AF_UNIX socket (unixsock.c). */
 void syscall_release_inflight(int handle);

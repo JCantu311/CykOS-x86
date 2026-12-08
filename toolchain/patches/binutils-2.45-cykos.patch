@@ -1,0 +1,48 @@
+diff -ruN a2/bfd/config.bfd b2/bfd/config.bfd
+--- a/bfd/config.bfd	2026-12-05 14:54:26.285754418 -0600
++++ b/bfd/config.bfd	2026-12-05 14:54:26.286989863 -0600
+@@ -660,6 +660,10 @@
+     targ_selvecs="iamcu_elf32_vec i386_pei_vec"
+     targ64_selvecs="x86_64_elf64_vec x86_64_elf32_vec x86_64_pe_vec x86_64_pei_vec"
+     ;;
++  i[3-7]86-*-cykos*)
++    targ_defvec=i386_elf32_vec
++    targ_selvecs=
++    ;;
+   i[3-7]86-*-redox*)
+     targ_defvec=i386_elf32_vec
+     targ_selvecs=
+diff -ruN a2/config.sub b2/config.sub
+--- a/config.sub	2026-12-05 14:54:26.285690928 -0600
++++ b/config.sub	2026-12-05 14:54:26.286949443 -0600
+@@ -2094,6 +2094,7 @@
+ 	| qnx* \
+ 	| rdos* \
+ 	| redox* \
++	| cykos* \
+ 	| rhapsody* \
+ 	| riscix* \
+ 	| riscos* \
+diff -ruN a2/gas/configure.tgt b2/gas/configure.tgt
+--- a/gas/configure.tgt	2026-12-05 14:54:26.285861347 -0600
++++ b/gas/configure.tgt	2026-12-05 14:54:26.287058103 -0600
+@@ -243,6 +243,7 @@
+     esac ;;
+   i386-*-lynxos*)			fmt=elf em=lynx ;;
+   i386-*-redox*)			fmt=elf ;;
++  i386-*-cykos*)			fmt=elf ;;
+   i386-*-solaris*)			fmt=elf em=solaris ;;
+   i386-*-freebsd* \
+   | i386-*-kfreebsd*-gnu)		fmt=elf em=freebsd ;;
+diff -ruN a2/ld/configure.tgt b2/ld/configure.tgt
+--- a/ld/configure.tgt	2026-12-05 14:54:26.285807767 -0600
++++ b/ld/configure.tgt	2026-12-05 14:54:26.287024013 -0600
+@@ -381,6 +381,8 @@
+ 			targ64_extra_emuls="elf_x86_64 elf32_x86_64"
+ 			targ64_extra_libpath="elf_x86_64 elf32_x86_64"
+ 			;;
++i[3-7]86-*-cykos*)	targ_emul=elf_i386
++			;;
+ i[3-7]86-*-redox*)	targ_emul=elf_i386
+ 			targ_extra_emuls=elf_x86_64
+ 			;;

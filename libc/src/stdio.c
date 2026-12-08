@@ -8,6 +8,7 @@
  * prompts appear before input is awaited. Open streams are kept in a list so
  * that fflush(NULL) and exit() reach all of them. */
 #include <errno.h>
+#include <pthread.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -91,7 +92,7 @@ static void drop_input(FILE* f) {
     f->flags &= ~F_READING;
 }
 
-int fflush(FILE* f) {
+static int fflush_nolock(FILE* f) {
     if (!f) {
         int r = 0;
         for (FILE* s = g_streams; s; s = s->next) {
@@ -163,7 +164,7 @@ static FILE* new_stream(int fd, int access) {
     return f;
 }
 
-FILE* fopen(const char* path, const char* mode) {
+static FILE* fopen_nolock(const char* path, const char* mode) {
     int oflags;
     if (!path || !mode || parse_mode(mode, &oflags) != 0) {
         errno = EINVAL;
@@ -176,7 +177,7 @@ FILE* fopen(const char* path, const char* mode) {
     return f;
 }
 
-FILE* fdopen(int fd, const char* mode) {
+static FILE* fdopen_nolock(int fd, const char* mode) {
     int oflags;
     if (fd < 0 || !mode || parse_mode(mode, &oflags) != 0) {
         errno = EINVAL;
@@ -212,7 +213,7 @@ static int close_stream(FILE* f) {
     return r;
 }
 
-int fclose(FILE* f) {
+static int fclose_nolock(FILE* f) {
     if (!f) return EOF;
     int r = close_stream(f);
     if (f->pid > 0) waitpid(f->pid, NULL, 0);
@@ -226,7 +227,7 @@ int fclose(FILE* f) {
     return r;
 }
 
-FILE* freopen(const char* path, const char* mode, FILE* f) {
+static FILE* freopen_nolock(const char* path, const char* mode, FILE* f) {
     int oflags;
     if (!f || !mode || parse_mode(mode, &oflags) != 0) {
         errno = EINVAL;
@@ -272,7 +273,7 @@ void __stdio_exit(void) {
 
 /* ---- reading ------------------------------------------------------------ */
 
-size_t fread(void* ptr, size_t size, size_t nmemb, FILE* f) {
+static size_t fread_nolock(void* ptr, size_t size, size_t nmemb, FILE* f) {
     if (!f || !size || !nmemb) return 0;
     if (nmemb > (size_t)-1 / size) nmemb = (size_t)-1 / size;
     if (!(f->flags & F_READ)) {
@@ -315,7 +316,7 @@ size_t fread(void* ptr, size_t size, size_t nmemb, FILE* f) {
     return got / size;
 }
 
-int fgetc(FILE* f) {
+static int fgetc_nolock(FILE* f) {
     if (!f) return EOF;
     if (f->ungot >= 0) {
         int c = f->ungot;
@@ -330,7 +331,7 @@ int fgetc(FILE* f) {
 int getc(FILE* f) { return fgetc(f); }
 int getchar(void) { return fgetc(stdin); }
 
-int ungetc(int c, FILE* f) {
+static int ungetc_nolock(int c, FILE* f) {
     if (!f || c == EOF || f->ungot >= 0) return EOF;
     if (f->flags & F_WRITING) flush_output(f);
     f->flags = (f->flags | F_READING) & ~F_EOF;
@@ -338,7 +339,7 @@ int ungetc(int c, FILE* f) {
     return f->ungot;
 }
 
-char* fgets(char* s, int size, FILE* f) {
+static char* fgets_nolock(char* s, int size, FILE* f) {
     if (!s || size <= 0 || !f) return NULL;
     int i = 0;
     while (i < size - 1) {
@@ -354,7 +355,7 @@ char* fgets(char* s, int size, FILE* f) {
     return s;
 }
 
-ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* f) {
+static ssize_t getdelim_nolock(char** lineptr, size_t* n, int delim, FILE* f) {
     if (!lineptr || !n || !f) {
         errno = EINVAL;
         return -1;
@@ -389,7 +390,7 @@ ssize_t getline(char** lineptr, size_t* n, FILE* f) {
 
 /* ---- writing ------------------------------------------------------------ */
 
-size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* f) {
+static size_t fwrite_nolock(const void* ptr, size_t size, size_t nmemb, FILE* f) {
     if (!f || !size || !nmemb) return 0;
     if (nmemb > (size_t)-1 / size) nmemb = (size_t)-1 / size;
     if (!(f->flags & F_WRITE)) {
@@ -426,7 +427,7 @@ size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* f) {
     return nmemb;
 }
 
-int fputc(int c, FILE* f) {
+static int fputc_nolock(int c, FILE* f) {
     unsigned char ch = (unsigned char)c;
     return fwrite(&ch, 1, 1, f) == 1 ? ch : EOF;
 }
@@ -434,7 +435,7 @@ int fputc(int c, FILE* f) {
 int putc(int c, FILE* f) { return fputc(c, f); }
 int putchar(int c) { return fputc(c, stdout); }
 
-int fputs(const char* s, FILE* f) {
+static int fputs_nolock(const char* s, FILE* f) {
     size_t len = strlen(s);
     return fwrite(s, 1, len, f) == len ? 0 : EOF;
 }
@@ -446,7 +447,7 @@ int puts(const char* s) {
 
 /* ---- positioning -------------------------------------------------------- */
 
-int fseeko(FILE* f, off_t offset, int whence) {
+static int fseeko_nolock(FILE* f, off_t offset, int whence) {
     if (!f) return -1;
     if (f->flags & F_WRITING) {
         if (flush_output(f) != 0) return -1;
@@ -460,7 +461,7 @@ int fseeko(FILE* f, off_t offset, int whence) {
     return lseek(f->fd, offset, whence) == (off_t)-1 ? -1 : 0;
 }
 
-off_t ftello(FILE* f) {
+static off_t ftello_nolock(FILE* f) {
     if (!f) return -1;
     off_t pos = lseek(f->fd, 0, SEEK_CUR);
     if (pos == (off_t)-1) return -1;
@@ -491,10 +492,24 @@ int feof(FILE* f) { return f && (f->flags & F_EOF) ? 1 : 0; }
 int ferror(FILE* f) { return f && (f->flags & F_ERR) ? 1 : 0; }
 void clearerr(FILE* f) { if (f) f->flags &= ~(F_EOF | F_ERR); }
 int fileno(FILE* f) { return f ? f->fd : -1; }
-void flockfile(FILE* f) { (void)f; }
-void funlockfile(FILE* f) { (void)f; }
+/* One recursive lock serialises every stream between threads (and keeps
+ * a flockfile() section whole). */
+static pthread_mutex_t g_stdio_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+void flockfile(FILE* f) { (void)f; pthread_mutex_lock(&g_stdio_lock); }
+void funlockfile(FILE* f) { (void)f; pthread_mutex_unlock(&g_stdio_lock); }
+int ftrylockfile(FILE* f) { (void)f; return pthread_mutex_trylock(&g_stdio_lock) ? -1 : 0; }
 
-int setvbuf(FILE* f, char* buf, int mode, size_t size) {
+/* fork(): hold the lock across it; the child (one thread) starts it afresh. */
+void __stdio_fork(int phase) {
+    if (phase == 0) flockfile(NULL);
+    else if (phase == 1) funlockfile(NULL);
+    else {
+        pthread_mutex_t fresh = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
+        g_stdio_lock = fresh;
+    }
+}
+
+static int setvbuf_nolock(FILE* f, char* buf, int mode, size_t size) {
     if (!f || (mode != _IOFBF && mode != _IOLBF && mode != _IONBF)) return -1;
     fflush(f);
     if (f->flags & F_OWNBUF) free(f->buf);
@@ -632,3 +647,119 @@ int pclose(FILE* f) {
 }
 
 /* rename: see rename.c */
+
+/* ---- locked entry points (one recursive lock for all streams) ---- */
+
+int fflush(FILE* f) {
+    flockfile(NULL);
+    int r = fflush_nolock(f);
+    funlockfile(NULL);
+    return r;
+}
+
+FILE* fopen(const char* path, const char* mode) {
+    flockfile(NULL);
+    FILE* r = fopen_nolock(path, mode);
+    funlockfile(NULL);
+    return r;
+}
+
+FILE* fdopen(int fd, const char* mode) {
+    flockfile(NULL);
+    FILE* r = fdopen_nolock(fd, mode);
+    funlockfile(NULL);
+    return r;
+}
+
+int fclose(FILE* f) {
+    flockfile(NULL);
+    int r = fclose_nolock(f);
+    funlockfile(NULL);
+    return r;
+}
+
+FILE* freopen(const char* path, const char* mode, FILE* f) {
+    flockfile(NULL);
+    FILE* r = freopen_nolock(path, mode, f);
+    funlockfile(NULL);
+    return r;
+}
+
+size_t fread(void* ptr, size_t size, size_t nmemb, FILE* f) {
+    flockfile(NULL);
+    size_t r = fread_nolock(ptr, size, nmemb, f);
+    funlockfile(NULL);
+    return r;
+}
+
+int fgetc(FILE* f) {
+    flockfile(NULL);
+    int r = fgetc_nolock(f);
+    funlockfile(NULL);
+    return r;
+}
+
+int ungetc(int c, FILE* f) {
+    flockfile(NULL);
+    int r = ungetc_nolock(c, f);
+    funlockfile(NULL);
+    return r;
+}
+
+char* fgets(char* s, int size, FILE* f) {
+    flockfile(NULL);
+    char* r = fgets_nolock(s, size, f);
+    funlockfile(NULL);
+    return r;
+}
+
+ssize_t getdelim(char** lineptr, size_t* n, int delim, FILE* f) {
+    flockfile(NULL);
+    ssize_t r = getdelim_nolock(lineptr, n, delim, f);
+    funlockfile(NULL);
+    return r;
+}
+
+size_t fwrite(const void* ptr, size_t size, size_t nmemb, FILE* f) {
+    flockfile(NULL);
+    size_t r = fwrite_nolock(ptr, size, nmemb, f);
+    funlockfile(NULL);
+    return r;
+}
+
+int fputc(int c, FILE* f) {
+    flockfile(NULL);
+    int r = fputc_nolock(c, f);
+    funlockfile(NULL);
+    return r;
+}
+
+int fputs(const char* s, FILE* f) {
+    flockfile(NULL);
+    int r = fputs_nolock(s, f);
+    funlockfile(NULL);
+    return r;
+}
+
+int fseeko(FILE* f, off_t offset, int whence) {
+    flockfile(NULL);
+    int r = fseeko_nolock(f, offset, whence);
+    funlockfile(NULL);
+    return r;
+}
+
+off_t ftello(FILE* f) {
+    flockfile(NULL);
+    off_t r = ftello_nolock(f);
+    funlockfile(NULL);
+    return r;
+}
+
+int setvbuf(FILE* f, char* buf, int mode, size_t size) {
+    flockfile(NULL);
+    int r = setvbuf_nolock(f, buf, mode, size);
+    funlockfile(NULL);
+    return r;
+}
+
+

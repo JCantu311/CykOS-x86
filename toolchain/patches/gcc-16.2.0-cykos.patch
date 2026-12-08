@@ -1,0 +1,150 @@
+--- a/config.sub	2026-12-05 14:54:05.296107112 -0600
++++ b/config.sub	2026-12-05 14:54:05.347438325 -0600
+@@ -1746,7 +1746,7 @@
+ 	     | scout* | superux* | sysv* | rtmk* | tpf* | windiss* \
+ 	     | powermax* | dnix* | nx6 | nx7 | sei* | dragonfly* \
+ 	     | skyos* | haiku* | rdos* | toppers* | drops* | es* \
+-	     | onefs* | tirtos* | phoenix* | fuchsia* | redox* | bme* \
++	     | onefs* | tirtos* | phoenix* | fuchsia* | redox* | cykos* | bme* \
+ 	     | midnightbsd* | amdhsa* | unleashed* | emscripten* | wasi* \
+ 	     | nsk* | powerunix* | genode* | zvmoe* | qnx* | emx* | zephyr* \
+ 	     | fiwix* )
+--- a/fixincludes/mkfixinc.sh	2026-12-05 14:54:05.315799080 -0600
++++ b/fixincludes/mkfixinc.sh	2026-12-05 14:54:05.349158399 -0600
+@@ -19,7 +19,8 @@
+     powerpcle-*-eabisim* | \
+     powerpcle-*-eabi* | \
+     *-*-vxworks7* | \
+-    *-musl* )
++    *-musl* | \
++    *-cykos* )
+ 	#  IF there is no include fixing,
+ 	#  THEN create a no-op fixer and exit
+ 	(echo "#! /bin/sh" ; echo "exit 0" ) > ${target}
+--- a/gcc/config/cykos.h	1969-12-31 18:00:00.000000000 -0600
++++ b/gcc/config/cykos.h	2026-12-05 16:15:23.240074406 -0600
+@@ -0,0 +1,53 @@
++/* Target definitions for CykOS, an i386 hobby operating system.
++   CykOS programs are static ELF32 executables linked at 0x04000000 by
++   cykos-high.ld, started by crt0.o, and use the CykOS libc.  */
++
++#undef TARGET_OS_CPP_BUILTINS
++#define TARGET_OS_CPP_BUILTINS()		\
++  do						\
++    {						\
++      builtin_define ("__cykos__");		\
++      builtin_define_std ("unix");		\
++      builtin_assert ("system=cykos");		\
++      builtin_assert ("system=unix");		\
++      builtin_assert ("system=posix");		\
++    }						\
++  while (0)
++
++/* The i386 GNU/Linux ABI types, which the CykOS libc and host-compiled
++   CykOS objects use.  wchar_t holds a UTF-32 code point.  */
++#undef SIZE_TYPE
++#define SIZE_TYPE "unsigned int"
++#undef PTRDIFF_TYPE
++#define PTRDIFF_TYPE "int"
++#undef WCHAR_TYPE
++#define WCHAR_TYPE "long int"
++#undef WCHAR_TYPE_SIZE
++#define WCHAR_TYPE_SIZE 32
++#undef WINT_TYPE
++#define WINT_TYPE "int"
++
++/* %gs covers the whole address space, so TLS offsets may be used
++   directly as %gs-relative addresses.  */
++#undef TARGET_TLS_DIRECT_SEG_REFS_DEFAULT
++#define TARGET_TLS_DIRECT_SEG_REFS_DEFAULT MASK_TLS_DIRECT_SEG_REFS
++
++#define TARGET_ASM_FILE_END file_end_indicate_exec_stack
++
++#undef STARTFILE_SPEC
++#define STARTFILE_SPEC "%{!shared:crt0.o%s} crtbegin.o%s"
++
++#undef ENDFILE_SPEC
++#define ENDFILE_SPEC "crtend.o%s"
++
++/* POSIX threads are part of libc; -pthread only defines _REENTRANT.  */
++#undef CPP_SPEC
++#define CPP_SPEC "%{pthread:-D_REENTRANT}"
++
++#undef LIB_SPEC
++#define LIB_SPEC "%{pthread:} -lc"
++
++/* Executables are static by default.  Shared objects use the ELF linker
++   defaults so they can be loaded by CykOS's ET_DYN loader.  */
++#undef LINK_SPEC
++#define LINK_SPEC "%{shared:-shared -z noexecstack} %{!shared:%{!r:-static -z noexecstack %{!T*:-T cykos-high.ld%s}}}"
+--- a/gcc/config.gcc	2026-12-05 14:54:05.300345184 -0600
++++ b/gcc/config.gcc	2026-12-05 16:29:31.054454330 -0600
+@@ -932,6 +932,17 @@
+   rust_target_objs="${rust_target_objs} freebsd-rust.o"
+   target_has_targetrustm=yes
+   ;;
++*-*-cykos*)
++  gas=yes
++  # -pthread (and -posix, -rdynamic) as driver options.
++  extra_options="${extra_options} gnu-user.opt"
++  gnu_ld=yes
++  default_use_cxa_atexit=yes
++  use_gcc_stdint=wrap
++  case ${enable_threads} in
++    "" | yes | posix) thread_file='posix' ;;
++  esac
++  ;;
+ *-*-fuchsia*)
+   native_system_header_dir=/include
+   tmake_file="t-fuchsia"
+@@ -2009,6 +2020,9 @@
+ i[34567]86-*-elfiamcu)
+ 	tm_file="${tm_file} i386/unix.h i386/att.h elfos.h newlib-stdint.h i386/iamcu.h"
+ 	;;
++i[34567]86-*-cykos*)
++	tm_file="${tm_file} i386/unix.h i386/att.h elfos.h glibc-stdint.h i386/i386elf.h cykos.h"
++	;;
+ i[34567]86-*-elf*)
+ 	tm_file="${tm_file} i386/unix.h i386/att.h elfos.h newlib-stdint.h i386/i386elf.h"
+ 	;;
+--- a/libgcc/config.host	2026-12-05 14:54:05.306034156 -0600
++++ b/libgcc/config.host	2026-12-05 14:54:05.349061919 -0600
+@@ -743,6 +743,10 @@
+ i[34567]86-*-elfiamcu)
+ 	tmake_file="$tmake_file i386/t-crtstuff t-softfp-sfdftf i386/32/t-softfp i386/32/t-iamcu i386/t-softfp t-softfp t-dfprules"
+ 	;;
++i[34567]86-*-cykos*)
++	extra_parts="$extra_parts crtbegin.o crtend.o"
++	tmake_file="$tmake_file i386/t-crtstuff t-crtstuff-pic t-libgcc-pic"
++	;;
+ i[34567]86-*-elf*)
+ 	tmake_file="$tmake_file i386/t-crtstuff t-crtstuff-pic t-libgcc-pic"
+ 	;;
+--- a/libstdc++-v3/crossconfig.m4	2026-12-05 14:54:05.311115667 -0600
++++ b/libstdc++-v3/crossconfig.m4	2026-12-05 14:54:05.349125889 -0600
+@@ -136,6 +136,20 @@
+     AC_CHECK_FUNCS(uselocale)
+     ;;
+ 
++  *-cykos*)
++    GLIBCXX_CHECK_COMPILER_FEATURES
++    GLIBCXX_CHECK_LINKER_FEATURES
++    GLIBCXX_CHECK_MATH_SUPPORT
++    GLIBCXX_CHECK_STDLIB_SUPPORT
++    GCC_CHECK_TLS
++    AC_CHECK_FUNCS(__cxa_thread_atexit_impl)
++    AC_CHECK_FUNCS(aligned_alloc posix_memalign memalign _aligned_malloc)
++    AC_CHECK_FUNCS(timespec_get)
++    AC_CHECK_FUNCS(sockatmark)
++    AC_CHECK_FUNCS(uselocale)
++    AC_CHECK_FUNCS(secure_getenv)
++    AM_ICONV
++    ;;
+   *-fuchsia*)
+     SECTION_FLAGS='-ffunction-sections -fdata-sections'
+     AC_SUBST(SECTION_FLAGS)
+--- a/libstdc++-v3/libsupc++/eh_globals.cc
++++ b/libstdc++-v3/libsupc++/eh_globals.cc
+@@ -44,1 +44,1 @@
+-#if _GLIBCXX_HAVE_TLS
++#if _GLIBCXX_HAVE_TLS && !defined(__cykos__)

@@ -215,11 +215,11 @@ static int e1000_module_init(void) {
     }
 
     unsigned int mmio_base = dev.bar0 & ~0xFu;
-    if (!mmio_base || paging_map_mmio_range(mmio_base, 0x20000u) != 0) {
+    g_mmio = mmio_base ? (volatile unsigned int*)paging_ioremap(mmio_base, 0x20000u) : 0;
+    if (!g_mmio) {
         print_color_string("[e1000] Failed to map MMIO BAR0.\n", VGA_RED);
         return -1;
     }
-    g_mmio = (volatile unsigned int*)mmio_base;
 
     /* Enable PCI Memory Space and Bus Mastering */
     unsigned short cmd = pci_read_config_word(dev.bus, dev.slot, dev.func, PCI_COMMAND);

@@ -620,7 +620,17 @@
  	selection_destroy(html->sel);
 --- a/netsurf/content/handlers/html/html.h
 +++ b/netsurf/content/handlers/html/html.h
-@@ -99,6 +99,7 @@
+@@ -78,6 +78,9 @@
+ 	} data;	/**< Script data */
+ 	struct dom_string *mimetype;
+ 	struct dom_string *encoding;
++	/** CykOS: the element of an external script, until its load or
++	 * error event has been fired (NULL afterwards) */
++	struct dom_node *node;
+ 	bool already_started;
+ 	bool parser_inserted;
+ 	bool force_async;
+@@ -99,6 +102,7 @@
  	/** Bitmap of acceptable content types */
  	content_type permitted_types;
  	bool background;  /**< This object is a background image. */
@@ -840,23 +850,172 @@
 +struct form_control *html_control_for_node(html_content *htmlc, dom_node *node);
 +
  #endif
+--- a/netsurf/content/handlers/html/script.c
++++ b/netsurf/content/handlers/html/script.c
+@@ -55,6 +55,31 @@
+ }
+ 
+ 
++/**
++ * CykOS: fire load or error at the element of external script I, once.
++ *
++ * Pages that add scripts from JavaScript wait for these (module loaders
++ * such as SystemJS). Listeners may add scripts and so move c->scripts:
++ * the entry is cleared before anything runs.
++ */
++static void script_fire_event(html_content *c, unsigned int i, dom_string *type)
++{
++	dom_node *node = c->scripts[i].node;
++	dom_event *evt;
++	bool success;
++
++	if (node == NULL) return;
++	c->scripts[i].node = NULL;
++	if (c->jsthread != NULL &&
++	    dom_event_create(&evt) == DOM_NO_ERR) {
++		if (dom_event_init(evt, type, false, false) == DOM_NO_ERR) {
++			(void) dom_event_target_dispatch_event(node, evt, &success);
++		}
++		dom_event_unref(evt);
++	}
++	dom_node_unref(node);
++}
++
+ /* exported internal interface documented in html/html_internal.h */
+ nserror html_script_exec(html_content *c, bool allow_defer)
+ {
+@@ -106,6 +131,8 @@
+ 				s = &(c->scripts[i]);
+ 
+ 				s->already_started = true;
++				script_fire_event(c, i, corestring_dom_load);
++				s = &(c->scripts[i]);
+ 
+ 			}
+ 		}
+@@ -138,6 +165,7 @@
+ 	nscript = &c->scripts[c->scripts_count];
+ 	c->scripts_count++;
+ 
++	nscript->node = NULL;
+ 	nscript->already_started = false;
+ 	nscript->parser_inserted = false;
+ 	nscript->force_async = true;
+@@ -196,6 +224,7 @@
+ 		s->data.handle = NULL;
+ 		parent->base.active--;
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
++		script_fire_event(parent, i, corestring_dom_error);
+ 
+ 		break;
+ 
+@@ -259,6 +288,7 @@
+ 		s->data.handle = NULL;
+ 		parent->base.active--;
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
++		script_fire_event(parent, i, corestring_dom_error);
+ 
+ 		break;
+ 
+@@ -326,6 +356,7 @@
+ 			script_handler(parent->jsthread, data, size,
+ 				       nsurl_access(hlcache_handle_get_url(s->data.handle)));
+ 		}
++		script_fire_event(parent, i, corestring_dom_load);
+ 
+ 		/* continue parse */
+ 		if (parent->parser != NULL && active_sync_scripts == 0) {
+@@ -349,6 +380,7 @@
+ 		NSLOG(netsurf, INFO, "%d fetches active", parent->base.active);
+ 
+ 		s->already_started = true;
++		script_fire_event(parent, i, corestring_dom_error);
+ 
+ 		/* continue parse */
+ 		if (parent->parser != NULL && active_sync_scripts == 0) {
+@@ -463,6 +495,9 @@
+ 		return DOM_HUBBUB_NOMEM;
+ 	}
+ 
++	/* CykOS: keep the element for its load/error event */
++	nscript->node = dom_node_ref(node);
++
+ 	/* set up child fetch encoding and quirks */
+ 	child.charset = c->encoding;
+ 	child.quirks = c->base.quirks;
+@@ -486,6 +521,8 @@
+ 		 */
+ 		/* mark duff script fetch as already started */
+ 		nscript->already_started = true;
++		dom_node_unref(nscript->node);
++		nscript->node = NULL;
+ 		NSLOG(netsurf, INFO, "Fetch failed with error %d", ns_error);
+ 	} else {
+ 		/* update base content active fetch count */
+@@ -591,6 +628,23 @@
+ 	exc = dom_element_get_attribute(node, corestring_dom_type, &mimetype);
+ 	if (exc != DOM_NO_ERR || mimetype == NULL) {
+ 		mimetype = dom_string_ref(corestring_dom_text_javascript);
++	} else {
++		/* CykOS: ES modules are not supported. Like any browser without
++		 * them, skip type="module" scripts (pages then run their
++		 * nomodule fallbacks) rather than run them as classic scripts.
++		 * An empty type means JavaScript. */
++		const char *t = dom_string_data(mimetype);
++		size_t len = dom_string_byte_length(mimetype);
++		while (len > 0 && isspace((unsigned char)*t)) { t++; len--; }
++		while (len > 0 && isspace((unsigned char)t[len - 1])) len--;
++		if (len == 6 && strncasecmp(t, "module", 6) == 0) {
++			dom_string_unref(mimetype);
++			return DOM_HUBBUB_OK;
++		}
++		if (len == 0) {
++			dom_string_unref(mimetype);
++			mimetype = dom_string_ref(corestring_dom_text_javascript);
++		}
+ 	}
+ 
+ 	exc = dom_element_get_attribute(node, corestring_dom_src, &src);
+@@ -637,6 +691,9 @@
+ 	unsigned int i;
+ 
+ 	for (i = 0; i != html->scripts_count; i++) {
++		if (html->scripts[i].node != NULL) {
++			dom_node_unref(html->scripts[i].node);
++		}
+ 		if (html->scripts[i].mimetype != NULL) {
+ 			dom_string_unref(html->scripts[i].mimetype);
+ 		}
 --- a/netsurf/content/handlers/javascript/duktape/dukky.c
 +++ b/netsurf/content/handlers/javascript/duktape/dukky.c
-@@ -33,6 +33,8 @@
+@@ -25,6 +25,9 @@
+  */
+ 
+ #include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <strings.h>
+ #include <nsutils/time.h>
+ 
+ #include "netsurf/inttypes.h"
+@@ -33,6 +36,10 @@
  #include "utils/log.h"
  #include "utils/corestrings.h"
  #include "content/content.h"
 +#include "content/llcache.h"
++#include "content/content_protected.h"
++#include "content/urldb.h"
 +#include "utils/nsurl.h"
  
  #include "javascript/js.h"
  #include "javascript/content.h"
-@@ -73,8 +75,252 @@
+@@ -73,8 +80,388 @@
  	jsheap *heap; /**< The heap this thread belongs to */
  	duk_context *ctx; /**< The duktape thread context */
  	duk_uarridx_t thread_idx; /**< The thread number */
 +	struct cykos_fetch *fetches; /**< CykOS: requests in progress */
 +	duk_uarridx_t next_fetch; /**< CykOS: request counter */
++	struct content *page; /**< CykOS: the document; its URL is the origin */
  };
  
 +/* ---- CykOS: network requests for XMLHttpRequest and fetch() ---------------
@@ -865,19 +1024,29 @@
 + * low-level cache (so cookies and the cache apply) and returns its number;
 + * the callback gets (error) or (null, finalURL, headers, text, arrayBuffer)
 + * when it completes. __cykosFetchAbort(number) stops it. The page-facing
-+ * XMLHttpRequest and fetch() are built on these in JavaScript (dom.js),
-+ * which also applies the same-origin rule and CORS.
++ * XMLHttpRequest and fetch() are built on these in JavaScript (dom.js).
++ *
++ * The same-origin rule and CORS are applied here, not in dom.js: page scripts
++ * share the realm with dom.js and could change what its checks see (an
++ * Object.prototype getter for a header that was not sent, say). A response
++ * from another origin reaches the page only with Access-Control-Allow-Origin
++ * approval. Requests always carry the user's cookies, so when the server has
++ * cookies for the URL the request counts as one with credentials: "*" is not
++ * enough then, the page's own origin and Access-Control-Allow-Credentials:
++ * true are needed, as browsers require for credentialed requests.
 + */
 +
 +#define CYKOS_FETCH_MAGIC MAGIC(CykosFetches)
 +#define CYKOS_THREAD_MAGIC MAGIC(CykosThread)
-+#define CYKOS_FETCH_MAX (32 * 1024 * 1024)
++#define CYKOS_FETCH_MAX (16 * 1024 * 1024)
 +
 +struct cykos_fetch {
 +	struct cykos_fetch *next;
 +	struct jsthread *thread;
 +	duk_uarridx_t id;
 +	llcache_handle *handle;
++	nsurl *url; /**< as requested */
++	bool credentialed; /**< cookies went with the request */
 +	char *post;
 +	uint8_t *buf;
 +	size_t len, cap;
@@ -905,9 +1074,116 @@
 +
 +static void cykos_fetch_free(struct cykos_fetch *f)
 +{
++	if (f->url != NULL)
++		nsurl_unref(f->url);
 +	free(f->post);
 +	free(f->buf);
 +	free(f);
++}
++
++/* The URL of the page that runs the thread (after redirects), or NULL. */
++static nsurl *cykos_page_url(jsthread *thread)
++{
++	return thread->page != NULL ? content_get_url(thread->page) : NULL;
++}
++
++/* Whether the user's cookies go with a request for url. */
++static bool cykos_has_cookies(nsurl *url)
++{
++	char *cookies = urldb_get_cookie(url, true);
++	bool has = cookies != NULL && cookies[0] != '\0';
++	free(cookies);
++	return has;
++}
++
++/* The serialised origin of url ("https://host[:port]"), or NULL. */
++static char *cykos_origin(nsurl *url)
++{
++	lwc_string *scheme = nsurl_get_component(url, NSURL_SCHEME);
++	lwc_string *host = nsurl_get_component(url, NSURL_HOST);
++	lwc_string *port = nsurl_get_component(url, NSURL_PORT);
++	char *origin = NULL;
++
++	if (scheme != NULL && host != NULL) {
++		size_t n = lwc_string_length(scheme) + lwc_string_length(host) +
++			(port != NULL ? lwc_string_length(port) : 0) + 5;
++		origin = malloc(n);
++		if (origin != NULL)
++			snprintf(origin, n, "%.*s://%.*s%s%.*s",
++				 (int)lwc_string_length(scheme), lwc_string_data(scheme),
++				 (int)lwc_string_length(host), lwc_string_data(host),
++				 port != NULL ? ":" : "",
++				 port != NULL ? (int)lwc_string_length(port) : 0,
++				 port != NULL ? lwc_string_data(port) : "");
++	}
++	if (scheme != NULL)
++		lwc_string_unref(scheme);
++	if (host != NULL)
++		lwc_string_unref(host);
++	if (port != NULL)
++		lwc_string_unref(port);
++	return origin;
++}
++
++/* Header values may carry spaces around them. */
++static bool cykos_header_is(const char *value, const char *want)
++{
++	size_t n = strlen(want);
++	while (*value == ' ' || *value == '\t')
++		value++;
++	if (strncasecmp(value, want, n) != 0)
++		return false;
++	value += n;
++	while (*value == ' ' || *value == '\t')
++		value++;
++	return *value == '\0';
++}
++
++/* NULL when the page may read the response that came from final; else why
++ * not (the same-origin rule and CORS). */
++static const char *cykos_fetch_blocked(struct cykos_fetch *f, nsurl *final)
++{
++	static const char *cors = "blocked by CORS policy";
++	nsurl *page = cykos_page_url(f->thread);
++	enum nsurl_scheme_type page_type, final_type;
++	const char *acao, *acac;
++	char *origin;
++	bool ok;
++
++	if (page == NULL || final == NULL)
++		return cors;
++	page_type = nsurl_get_scheme_type(page);
++	final_type = nsurl_get_scheme_type(final);
++	if (final_type == NSURL_SCHEME_DATA)
++		return NULL; /* the data is in the URL the page gave */
++	if (final_type == NSURL_SCHEME_FILE || page_type == NSURL_SCHEME_FILE) {
++		if (final_type == page_type)
++			return NULL;
++		if (final_type == NSURL_SCHEME_FILE)
++			return "a page from the network cannot read file: URLs";
++	} else if (page_type == final_type &&
++		   nsurl_compare(page, final, NSURL_SCHEME | NSURL_HOST | NSURL_PORT)) {
++		return NULL;
++	}
++
++	/* another origin: the server must approve */
++	acao = llcache_handle_get_header(f->handle, "Access-Control-Allow-Origin");
++	if (acao == NULL)
++		return cors;
++	if (!f->credentialed && cykos_header_is(acao, "*"))
++		return NULL;
++	origin = page_type == NSURL_SCHEME_FILE ? strdup("null") : cykos_origin(page);
++	ok = origin != NULL && cykos_header_is(acao, origin);
++	free(origin);
++	if (!ok)
++		return cors;
++	if (f->credentialed) {
++		acac = llcache_handle_get_header(f->handle,
++				"Access-Control-Allow-Credentials");
++		if (acac == NULL || !cykos_header_is(acac, "true"))
++			return "blocked by CORS policy (the request carried cookies)";
++	}
++	return NULL;
 +}
 +
 +/* Completes a request: calls its JavaScript callback. */
@@ -924,6 +1200,14 @@
 +	duk_context *ctx = thread->ctx;
 +	nsurl *url = f->handle != NULL ? nsurl_ref(llcache_handle_get_url(f->handle)) : NULL;
 +	int nargs = 1;
++
++	if (error == NULL) {
++		/* redirected to another server: its cookies went too */
++		if (!f->credentialed && url != NULL && f->url != NULL &&
++		    !nsurl_compare(url, f->url, NSURL_SCHEME | NSURL_HOST | NSURL_PORT))
++			f->credentialed = cykos_has_cookies(url);
++		error = cykos_fetch_blocked(f, url);
++	}
 +
 +	/* off the thread's list first: the callback may abort requests */
 +	for (struct cykos_fetch **pp = &thread->fetches; *pp != NULL; pp = &(*pp)->next) {
@@ -957,9 +1241,17 @@
 +				}
 +			}
 +			duk_push_lstring(ctx, (const char *)f->buf, f->len);
-+			void *ab = duk_push_buffer(ctx, f->len, false);
-+			if (f->len > 0)
-+				memcpy(ab, f->buf, f->len);
++			if (f->len > 0) {
++				/* the ArrayBuffer takes the data over: no copy */
++				uint8_t *b = realloc(f->buf, f->len);
++				if (b != NULL)
++					f->buf = b;
++				duk_cykos_push_owned_buffer(ctx, f->buf, f->len);
++				f->buf = NULL;
++				f->len = f->cap = 0;
++			} else {
++				duk_push_buffer(ctx, 0, false);
++			}
 +			nargs = 5;
 +		}
 +		(void) dukky_pcall(ctx, nargs, true);
@@ -1047,6 +1339,8 @@
 +	}
 +	f->thread = thread;
 +	f->id = thread->next_fetch++;
++	f->url = nsurl_ref(url);
++	f->credentialed = cykos_has_cookies(url);
 +	if (strcasecmp(method, "POST") == 0) {
 +		f->post = strdup((duk_is_null(ctx, 2) || duk_is_undefined(ctx, 2)) ? "" : duk_safe_to_string(ctx, 2));
 +		post.type = LLCACHE_POST_URL_ENCODED;
@@ -1104,7 +1398,7 @@
  static duk_ret_t dukky_populate_object(duk_context *ctx, void *udata)
  {
  	/* ... obj args protoname nargs */
-@@ -609,13 +855,8 @@
+@@ -609,13 +996,8 @@
  		ret,
  		NULL);
  	if (ret->ctx == NULL) { free(ret); return NSERROR_NOMEM; }
@@ -1120,7 +1414,11 @@
  	/* Now create the thread map */
  	duk_push_object(ctx);
  	duk_put_global_string(ctx, THREAD_MAP);
-@@ -672,6 +913,10 @@
+@@ -669,9 +1051,14 @@
+ 	ret->heap = heap;
+ 	ret->ctx = duk_require_context(heap->ctx, -1);
+ 	ret->thread_idx = heap->next_thread++;
++	ret->page = doc_priv;
  	duk_put_prop_index(heap->ctx, -2, ret->thread_idx);
  	heap->live_threads++;
  	duk_pop(heap->ctx); /* ... */
@@ -1131,7 +1429,7 @@
  	duk_push_int(CTX, 0);
  	duk_push_int(CTX, 1);
  	duk_push_int(CTX, 2);
-@@ -684,6 +929,16 @@
+@@ -684,6 +1071,16 @@
  	duk_put_prop_string(CTX, -2, PROTO_MAGIC);
  	duk_set_global_object(CTX);
  
@@ -1148,7 +1446,7 @@
  	/* Now we need to prepare our node mapping table */
  	duk_push_object(CTX);
  	duk_push_pointer(CTX, NULL);
-@@ -787,6 +1042,13 @@
+@@ -787,6 +1184,13 @@
  	assert(thread->in_use == 0);
  	assert(thread->pending_destroy == true);
  
@@ -1204,6 +1502,18 @@
  		} else {
  		    var attr = target.getNamedItem(key);
  		    if (attr) {
+--- a/netsurf/content/handlers/javascript/duktape/Node.bnd
++++ b/netsurf/content/handlers/javascript/duktape/Node.bnd
+@@ -406,7 +406,8 @@
+ 
+ 	dom_node *before = NULL;
+ 
+-	if (duk_get_top(ctx) == 2) {
++	/* CykOS: a null (or missing) reference node means append */
++	if (duk_get_top(ctx) == 2 && !duk_is_null(ctx, 1) && !duk_is_undefined(ctx, 1)) {
+ 		if (!dukky_instanceof(ctx, 1, PROTO_NAME(NODE))) return 0;
+ 		duk_get_prop_string(ctx, 1, PRIVATE_MAGIC);
+ 		node_private_t *another = duk_get_pointer(ctx, -1);
 --- a/netsurf/frontends/framebuffer/fbtk/event.c
 +++ b/netsurf/frontends/framebuffer/fbtk/event.c
 @@ -283,13 +283,13 @@

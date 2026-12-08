@@ -473,9 +473,10 @@ static int ohci_bulk_transfer(unsigned char address, unsigned char endpoint, int
 }
 
 static int ohci_reset_controller(usb_controller_t* controller) {
-    unsigned int base;
-    if (usb_mmio_bar0_base(controller, &base) != 0 ||
-        paging_map_mmio_range(base, 0x1000u) != 0) return -1;
+    unsigned int physical;
+    if (usb_mmio_bar0_base(controller, &physical) != 0) return -1;
+    unsigned int base = (unsigned int)paging_ioremap(physical, 0x1000u);
+    if (!base) return -1;
     controller->mmio_base = base;
     g_ohci_registers = (volatile unsigned int*)base;
     unsigned short command = pci_read_config_word(controller->pci.bus, controller->pci.slot,
@@ -667,9 +668,11 @@ static int ehci_interrupt_transfer(unsigned char address, unsigned char endpoint
 }
 
 static int ehci_reset_controller(usb_controller_t* controller) {
-    unsigned int cap_base;
-    if (usb_mmio_bar0_base(controller, &cap_base) != 0 ||
-        paging_map_mmio_range(cap_base, 0x1000u) != 0) return -1;
+    unsigned int cap_physical;
+    if (usb_mmio_bar0_base(controller, &cap_physical) != 0) return -1;
+    /* The operational registers follow the capabilities in the same page. */
+    unsigned int cap_base = (unsigned int)paging_ioremap(cap_physical, 0x1000u);
+    if (!cap_base) return -1;
     volatile unsigned char* capabilities = (volatile unsigned char*)cap_base;
     unsigned char cap_length = capabilities[0];
     if (cap_length < 0x10 || cap_length > 0x40) return -1;
@@ -692,8 +695,8 @@ static int ehci_reset_controller(usb_controller_t* controller) {
                 controller->pci.func, (unsigned char)(legacy + 4u), 0);
         }
     }
-    unsigned int op_base = cap_base + cap_length;
-    if (paging_map_mmio_range(op_base, 0x1000u) != 0) return -1;
+    unsigned int op_base = (unsigned int)paging_ioremap(cap_physical + cap_length, 0x1000u);
+    if (!op_base) return -1;
     controller->mmio_base = op_base;
     g_ehci_registers = (volatile unsigned int*)op_base;
     unsigned int hcsparams = *(volatile unsigned int*)(cap_base + 4);
@@ -1477,15 +1480,15 @@ int usb_stack_init(void) {
                     unsigned int bar_upper = 0;
                     if (!(bar & 1u) && (bar & 0x6u) == 0x4u)
                         bar_upper = pci_read_config_dword((unsigned char)bus, slot, func, PCI_BAR1);
-                    unsigned int bar_base = bar & 0xFFFFFFF0u;
-                    if (!(bar & 1u) && !bar_upper && bar_base) {
+                    unsigned long long bar_base = ((unsigned long long)bar_upper << 32) | (bar & 0xFFFFFFF0u);
+                    if (!(bar & 1u) && bar_base) {
                         unsigned short command = pci_read_config_word((unsigned char)bus, slot,
                                                                        func, PCI_COMMAND);
                         pci_write_config_word((unsigned char)bus, slot, func, PCI_COMMAND,
                                               (unsigned short)(command | 0x0006u));
                         if (xhci_init(bar_base) == 0) {
                             controller->port_count = (unsigned char)xhci_port_count();
-                            controller->mmio_base = bar_base;
+                            controller->mmio_base = (unsigned int)bar_base;   /* informational */
                             controller->initialized = 1;
                             g_xhci_initialized = 1;
                             usb_select_controller(controller_index);

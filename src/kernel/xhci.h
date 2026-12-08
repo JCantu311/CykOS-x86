@@ -2,7 +2,7 @@
 #define CYKOS_XHCI_H
 
 /* Minimal xHCI register/ring layer. Device enumeration uses this backend. */
-int xhci_init(unsigned int capability_base);
+int xhci_init(unsigned long long physical_base);   /* BAR0, which may lie above 4 GiB */
 unsigned int xhci_port_count(void);
 unsigned int xhci_port_status(unsigned int port);
 unsigned int xhci_port_speed(unsigned int port);

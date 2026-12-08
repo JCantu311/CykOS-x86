@@ -1,6 +1,10 @@
 #ifndef _FCNTL_H
 #define _FCNTL_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 #include <sys/types.h>
 
 #define O_RDONLY    0x0000
@@ -21,9 +25,42 @@
 #define F_SETFD     2
 #define F_GETFL     3
 #define F_SETFL     4
+#define F_GETLK     5
+#define F_SETLK     6
+#define F_SETLKW    7
+#define F_DUPFD_CLOEXEC 1030
 #define FD_CLOEXEC  1
 
+#define F_RDLCK     0
+#define F_WRLCK     1
+#define F_UNLCK     2
+
+struct flock {
+    short l_type;
+    short l_whence;
+    off_t l_start;
+    off_t l_len;
+    pid_t l_pid;
+};
+
 int open(const char* pathname, int flags, ...);
+int creat(const char* pathname, mode_t mode);
 int fcntl(int fd, int cmd, ...);
+
+#define O_DIRECTORY 0x10000
+#define O_NOFOLLOW  0x20000
+
+/* The *at() functions accept AT_FDCWD or an absolute path; CykOS does not
+ * record the paths of open directories, so other descriptors give ENOTSUP. */
+#define AT_FDCWD            (-100)
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_REMOVEDIR        0x200
+#define AT_SYMLINK_FOLLOW   0x400
+#define AT_EACCESS          0x200
+int openat(int dirfd, const char* path, int flags, ...);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

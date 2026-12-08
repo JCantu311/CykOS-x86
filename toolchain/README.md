@@ -69,6 +69,76 @@ thresholds; they do not remove the runtime's address-space and memory limits.
 The GCC build pins its garbage collector's page size to CykOS's 4 KiB user
 mapping granularity.
 
+## The i686-cykos cross toolchain (GCC 16, C++)
+
+`toolchain/build-cross-toolchain.sh` (or `make cross-toolchain`) builds a
+modern cross toolchain that runs on the build machine: Binutils 2.45, GCC
+16.2 for C and C++, and libstdc++, for the target `i686-cykos`. It installs
+into `toolchain/cross` (not committed; about 1 GB) and builds in
+`~/.cache/cykos-cross`. The first build takes 20-30 minutes.
+
+    toolchain/build-cross-toolchain.sh            # everything
+    toolchain/build-cross-toolchain.sh sysroot    # restage libc only
+    toolchain/build-cross-toolchain.sh libstdc++  # reconfigure and rebuild libstdc++
+
+Ports then build like on any Unix cross target:
+
+    export PATH=$PWD/toolchain/cross/bin:$PATH
+    i686-cykos-g++ -std=c++23 -O2 prog.cpp -o prog
+    ./configure --host=i686-cykos ...
+
+The target is defined by `toolchain/patches/binutils-2.45-cykos.patch` and
+`toolchain/patches/gcc-16.2.0-cykos.patch`; GCC's target header is
+`gcc/config/cykos.h` in the GCC patch. It gives:
+
+- the i386 GNU/Linux ABI types (`size_t` is `unsigned int`, `wchar_t` is a
+  32-bit `long int`), so objects agree with the host `gcc -m32` builds;
+- static linking with `crt0.o crtbegin.o ... crtend.o`, `-lc`, and
+  `cykos-high.ld` (unless the link names its own `-T` script);
+- `__cykos__` and `__unix__` predefined, SSE2 code (`-march=pentium4`);
+- C++ exceptions (crtbegin.o registers `.eh_frame` with the unwinder through
+  `.init_array`), `__cxa_atexit` for static destructors, native `thread_local`
+  (each thread's static TLS block), and the POSIX thread model: `std::thread`,
+  `std::mutex` and the rest use libc's pthreads (kernel threads and futexes).
+  `-pthread` is accepted and only defines `_REENTRANT`.
+
+The sysroot (`toolchain/cross/sysroot`) holds the libc headers, `libc.a`,
+`crt0.o`, the linker script, and empty `libm.a`, `libpthread.a`, `librt.a`
+and `libdl.a` (libc has those functions). A change to the GCC configure line
+in the script rebuilds GCC from scratch. libstdc++'s configure
+records what libc offers, so rebuild it with `libstdc++` after adding libc
+functions it looks for. The GCC 16.2 tarball is over GitHub's file limit and
+is not committed; the script downloads it.
+
+Sources (sha256):
+- `binutils-2.45.tar.xz` `c50c0e7f9cb188980e2cc97e4537626b1672441815587f1eab69d2a1bfbef5d2`
+- `gcc-16.2.0.tar.xz` `e6738e29597f733270731aa90600f37ffdc045079dfc27ec7e8192cc81085c3e`
+- `autoconf-2.69.tar.xz` (to regenerate libstdc++'s configure)
+
+## Native GCC 16 for CykOS (Canadian cross)
+
+`toolchain/build-native-toolchain.sh` builds Binutils 2.45 and GCC 16.2 (C,
+C++, libstdc++) that run on CykOS, using the cross toolchain above: built on
+the build machine, hosted on and targeting `i686-cykos`. GMP 6.3.0, MPFR
+4.2.2 and MPC 1.3.1 are built in-tree for CykOS. It works in
+`~/.cache/cykos-native` and installs into `toolchain/native-root/usr`; when
+that exists, makeext2.py puts it in the image instead of the older C-only
+GCC from `toolchain/root`, and grows the image to fit; the image build then
+no longer rebuilds `toolchain/root` (set `CYKOS_BUILD_TOOLCHAIN=1` to force
+it). Run it with `make native-toolchain`.
+
+Inside CykOS, `gcc`, `g++`, `as` and `ld` are in `/usr/bin`; programs link
+statically with `cykos-high.ld` like cross-built ones. Using `<iostream>`,
+`<format>` and `<thread>`, a C++23 file compiles in about 15 seconds under
+KVM. cc1plus is about 40 MB: the kernel streams high-address executables
+by segment, so they may be up to 256 MB, while low-address ones are still
+read whole and capped at 32 MB. Without PCH, libstdc++ builds without
+`<bits/stdc++.h>` precompiled. Archives keep their symbols but not their
+debug information, which brings the tree from 171 MB to 130 MB.
+
+Sources (sha512 in GCC's `contrib/prerequisites.sha512`):
+`gmp-6.3.0.tar.bz2`, `mpfr-4.2.2.tar.bz2`, `mpc-1.3.1.tar.gz`.
+
 ## Host-side user application sysroot
 
 `toolchain/build.sh` is a separate helper that builds libc objects and headers

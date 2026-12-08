@@ -9,6 +9,8 @@
 #undef ntohs
 #undef htonl
 #undef ntohl
+const struct in6_addr in6addr_any = IN6ADDR_ANY_INIT;
+const struct in6_addr in6addr_loopback = IN6ADDR_LOOPBACK_INIT;
 uint16_t htons(uint16_t v) { return __cykos_bswap16(v); }
 uint16_t ntohs(uint16_t v) { return __cykos_bswap16(v); }
 uint32_t htonl(uint32_t v) { return __cykos_bswap32(v); }

@@ -1,8 +1,8 @@
 [bits 16]
 org 0x8000
-%define FAT_LBA 2052
-%define ROOT_LBA 2116
-%define DATA_LBA 2148
+; The FAT16 geometry is read from the boot partition's BPB at run time, so
+; the loader keeps working if makeext2.py changes the layout.
+%define MBR_TABLE 0x7DBE           ; partition table of the MBR still at 0x7C00
 %define LOAD_SEG 0x1000
 %define SCRATCH 0x7000
 start:
@@ -20,8 +20,58 @@ start:
     mov dword [0x04EC], 0
     mov [drive], dl
     call e820
-    mov dword [root_lba], ROOT_LBA
-    mov byte [root_sectors], 32
+    ; Find the boot volume: the first FAT16 or EFI System partition (types
+    ; 04h, 06h, 0Eh, EFh; makeext2.py writes EFh).
+    mov si, MBR_TABLE
+    mov cx, 4
+.part:
+    mov al, [si+4]
+    cmp al, 0xEF
+    je .part_found
+    cmp al, 0x04
+    je .part_found
+    cmp al, 0x06
+    je .part_found
+    cmp al, 0x0E
+    je .part_found
+    add si, 16
+    loop .part
+    jmp fail
+.part_found:
+    mov eax, [si+8]                 ; first LBA
+    mov word [dap_offset], SCRATCH
+    mov word [dap_segment], 0
+    push eax
+    call read_sector
+    pop edx                         ; partition start
+    jc fail
+    cmp word [SCRATCH+510], 0xAA55
+    jne fail
+    cmp word [SCRATCH+11], 512      ; bytes per sector
+    jne fail
+    mov al, [SCRATCH+13]            ; sectors per cluster
+    test al, al
+    jz fail
+    mov [cluster_size], al
+    movzx eax, word [SCRATCH+14]    ; reserved sectors
+    add eax, edx
+    mov [fat_lba], eax
+    movzx ecx, byte [SCRATCH+16]    ; number of FATs
+    movzx edx, word [SCRATCH+22]    ; sectors per FAT
+    test ecx, ecx
+    jz fail
+    test edx, edx
+    jz fail
+    imul ecx, edx
+    add eax, ecx
+    mov [root_lba], eax
+    movzx ecx, word [SCRATCH+17]    ; root directory entries
+    add ecx, 15
+    shr ecx, 4                      ; 16 entries per sector
+    jz fail
+    mov [root_sectors], cx
+    add eax, ecx
+    mov [data_lba], eax
 .root_read:
     mov eax, [root_lba]
     mov word [dap_offset], SCRATCH
@@ -49,7 +99,7 @@ start:
     add si, 32
     loop .find
     inc dword [root_lba]
-    dec byte [root_sectors]
+    dec word [root_sectors]
     jnz .root_read
     jmp fail
 .found:
@@ -71,10 +121,12 @@ start:
     cmp eax, 2
     jb fail
     sub eax, 2
-    shl eax, 2
-    add eax, DATA_LBA
+    movzx ecx, byte [cluster_size]
+    imul eax, ecx
+    add eax, [data_lba]
     mov [sector_lba], eax
-    mov byte [cluster_sectors], 4
+    mov al, [cluster_size]
+    mov [cluster_sectors], al
 .read_cluster:
     cmp dword [remaining], 0
     je .enter_pm
@@ -100,7 +152,7 @@ start:
     and dx, 511
     mov [fat_offset], dx
     shr eax, 9
-    add eax, FAT_LBA
+    add eax, [fat_lba]
     mov word [dap_offset], SCRATCH
     mov word [dap_segment], 0
     call read_sector
@@ -125,20 +177,33 @@ fail:
     test al, al
     jz .halt
     mov ah, 0x0E
+    mov bx, 0x0007
     int 0x10
     jmp .print
 .halt:
     cli
     hlt
     jmp .halt
+; Reads sector EAX into dap_segment:dap_offset; CF set on failure. Real
+; drives (USB sticks especially) can fail a first read: reset and retry.
 read_sector:
     mov [dap_lba], eax
     mov dword [dap_lba+4], 0
-    mov word [dap_count], 1
+    mov byte [retries], 3
+.try:
+    mov word [dap_count], 1         ; the BIOS may change it on failure
     mov si, dap
     mov ah, 0x42
     mov dl, [drive]
     int 0x13
+    jnc .done
+    xor ah, ah                      ; reset the drive
+    mov dl, [drive]
+    int 0x13
+    dec byte [retries]
+    jnz .try
+    stc
+.done:
     ret
 e820:
     mov dword [0x04FC], 0
@@ -165,7 +230,11 @@ e820:
     ret
 drive: db 0
 root_lba: dd 0
-root_sectors: db 0
+root_sectors: dw 0
+fat_lba: dd 0
+data_lba: dd 0
+cluster_size: db 0
+retries: db 0
 filename: db 'KERNEL  BIN'
 fail_text: db 'CykOS: kernel FAT16 load failed', 0
 cluster: dw 0

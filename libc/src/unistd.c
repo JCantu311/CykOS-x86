@@ -245,8 +245,21 @@ void _exit(int status) {
     for (;;) asm volatile("hlt");
 }
 
+/* pthread_atfork handlers (pthread.c): phase 0 prepare, 1 parent, 2 child. */
+void (*__cykos_atfork)(int phase);
+
+void __stdio_fork(int phase);
+void __malloc_fork(int phase);
+
 pid_t fork(void) {
+    if (__cykos_atfork) __cykos_atfork(0);
+    __stdio_fork(0);
+    __malloc_fork(0);
     int ret = __syscall0(SYS_FORK);
+    int phase = ret == 0 ? 2 : 1;
+    __malloc_fork(phase);
+    __stdio_fork(phase);
+    if (__cykos_atfork) __cykos_atfork(phase);
     if (ret < 0) return __syscall_fail(ret, EAGAIN);
     return (pid_t)ret;
 }
@@ -336,7 +349,37 @@ long sysconf(int name) {
         case _SC_OPEN_MAX: return 64;   /* the kernel allows descriptors 0..63 */
         case _SC_CLK_TCK:  return 100;
         case _SC_ARG_MAX:  return 16384;
-        default: return -1;
+        case _SC_NPROCESSORS_CONF:
+        case _SC_NPROCESSORS_ONLN: return 1;
+        case _SC_PHYS_PAGES:
+        case _SC_AVPHYS_PAGES: {
+            unsigned int pages[2];
+            if (__syscall1(SYS_MEMINFO, (int)pages) != 0) return -1;
+            return (long)(name == _SC_PHYS_PAGES ? pages[0] : pages[1]);
+        }
+        case _SC_CHILD_MAX: return 60;
+        case _SC_NGROUPS_MAX: return 1;
+        case _SC_STREAM_MAX: return 64;
+        case _SC_TZNAME_MAX: return 6;
+        case _SC_VERSION:
+        case _SC_THREADS:
+        case _SC_THREAD_SAFE_FUNCTIONS:
+        case _SC_MONOTONIC_CLOCK: return 200809L;
+        case _SC_LINE_MAX: return 2048;
+        case _SC_IOV_MAX: return 1024;
+        case _SC_GETGR_R_SIZE_MAX:
+        case _SC_GETPW_R_SIZE_MAX: return 1024;
+        case _SC_LOGIN_NAME_MAX: return 32;
+        case _SC_TTY_NAME_MAX: return 32;
+        case _SC_THREAD_DESTRUCTOR_ITERATIONS: return 4;
+        case _SC_THREAD_KEYS_MAX: return 128;
+        case _SC_THREAD_STACK_MIN: return 16384;
+        case _SC_THREAD_THREADS_MAX: return 60;   /* the kernel runs 64 tasks in all */
+        case _SC_SEM_NSEMS_MAX: return 0x7FFFFFFF;
+        case _SC_HOST_NAME_MAX: return 64;
+        default:
+            errno = EINVAL;
+            return -1;
     }
 }
 
@@ -344,6 +387,34 @@ int pipe(int pipefd[2]) {
     int ret = __syscall1(SYS_PIPE, (int)pipefd);
     if (ret < 0) return __syscall_fail(ret, EMFILE);
     return 0;
+}
+
+pid_t gettid(void) {
+    return (pid_t)__syscall0(SYS_GETTID);
+}
+
+/* pipe() with O_CLOEXEC and O_NONBLOCK applied to both ends. */
+int pipe2(int pipefd[2], int flags) {
+    if (flags & ~(O_CLOEXEC | O_NONBLOCK)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (pipe(pipefd) != 0) return -1;
+    for (int i = 0; i < 2; i++) {
+        if (flags & O_CLOEXEC) fcntl(pipefd[i], F_SETFD, FD_CLOEXEC);
+        if (flags & O_NONBLOCK) fcntl(pipefd[i], F_SETFL, fcntl(pipefd[i], F_GETFL) | O_NONBLOCK);
+    }
+    return 0;
+}
+
+int dup3(int oldfd, int newfd, int flags) {
+    if (oldfd == newfd || (flags & ~O_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (dup2(oldfd, newfd) < 0) return -1;
+    if (flags & O_CLOEXEC) fcntl(newfd, F_SETFD, FD_CLOEXEC);
+    return newfd;
 }
 
 int dup(int oldfd) {
@@ -381,4 +452,51 @@ size_t confstr(int name, char* buf, size_t len) {
         buf[n - 1] = '\0';
     }
     return need;
+}
+
+#include <string.h>
+#include <sys/utsname.h>
+
+int gethostname(char* name, size_t len) {
+    struct utsname u;
+    if (uname(&u) != 0) return -1;
+    size_t n = strlen(u.nodename);
+    if (n >= len) { errno = ENAMETOOLONG; return -1; }
+    memcpy(name, u.nodename, n + 1);
+    return 0;
+}
+
+/* Every terminal is reached through /dev/tty. */
+int ttyname_r(int fd, char* buf, size_t buflen) {
+    if (!isatty(fd)) return errno == EBADF ? EBADF : ENOTTY;
+    if (buflen < sizeof("/dev/tty")) return ERANGE;
+    memcpy(buf, "/dev/tty", sizeof("/dev/tty"));
+    return 0;
+}
+
+char* ttyname(int fd) {
+    static char name[16];
+    int err = ttyname_r(fd, name, sizeof(name));
+    if (err) { errno = err; return NULL; }
+    return name;
+}
+
+int fchdir(int fd) {
+    (void)fd;
+    errno = ENOTSUP;
+    return -1;
+}
+
+/* With no signals to wait for, pause() would never return. */
+int pause(void) {
+    for (;;) __syscall1(SYS_MSLEEP, 0x7FFFFFFF);
+}
+
+int nice(int inc) {
+    (void)inc;
+    return 0;
+}
+
+pid_t getppid(void) {
+    return (pid_t)__syscall0(SYS_GETPPID);
 }

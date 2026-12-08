@@ -1,0 +1,13 @@
+prefix=/home/cyka/CykOS-x86
+exec_prefix=${prefix}
+libdir=${exec_prefix}
+includedir=${prefix}/include ${prefix}/../.cache/cykos-ports/build/openssl-3.4.1/include 
+enginesdir=${libdir}/engines
+modulesdir=${libdir}/providers
+
+Name: OpenSSL-libcrypto
+Description: OpenSSL cryptography library
+Version: 3.4.1
+Libs: -L${libdir} -lcrypto
+Libs.private: -ldl -pthread
+Cflags: -I${prefix}/include  -I${prefix}/../.cache/cykos-ports/build/openssl-3.4.1/include 

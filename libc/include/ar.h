@@ -1,6 +1,10 @@
 #ifndef _AR_H
 #define _AR_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Layout of the common ("System V"/GNU) ar archive format. */
 
 #define ARMAG  "!<arch>\n"   /* archive magic string */
@@ -16,5 +20,9 @@ struct ar_hdr {
     char ar_size[10];  /* member size in bytes, decimal */
     char ar_fmag[2];   /* ARFMAG */
 };
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif /* _AR_H */

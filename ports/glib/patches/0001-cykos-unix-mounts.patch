@@ -1,0 +1,35 @@
+--- a/gio/gunixmounts.c
++++ b/gio/gunixmounts.c
+@@ -1113,7 +1113,7 @@
+ }
+ 
+ /* QNX {{{2 */
+-#elif defined (HAVE_QNX)
++#elif defined (HAVE_QNX) || defined (__cykos__)
+ 
+ static char *
+ get_mtab_monitor_file (void)
+@@ -1758,6 +1758,23 @@
+ }
+ 
+ /* Common code {{{2 */
++#elif defined (__cykos__)
++
++static GList *
++_g_get_unix_mount_points (void)
++{
++  return NULL;
++}
++
++static GUnixMountPoint **
++_g_unix_mount_points_get_from_file (const char *table_path,
++                                    uint64_t   *time_read_out,
++                                    size_t     *n_points_out)
++{
++  if (time_read_out != NULL) *time_read_out = 0;
++  if (n_points_out != NULL) *n_points_out = 0;
++  return NULL;
++}
+ #else
+ #error No g_get_mount_table() implementation for system
+ #endif

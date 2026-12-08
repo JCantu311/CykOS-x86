@@ -149,15 +149,84 @@ pub fn itoa(n: i64) -> Bytes {
     let mut buf = [0u8; 24];
     let mut i = buf.len();
     let neg = n < 0;
-    let mut u = if neg { (n as i128).unsigned_abs() as u64 } else { n as u64 };
+    let mut u = n.unsigned_abs();
     loop {
         i -= 1;
-        buf[i] = b'0' + (u % 10) as u8;
-        u /= 10;
+        let (quotient, remainder) = div_rem_u64(u, 10);
+        buf[i] = b'0' + remainder as u8;
+        u = quotient;
         if u == 0 { break; }
     }
     if neg { i -= 1; buf[i] = b'-'; }
     buf[i..].to_vec()
+}
+
+// Keep i64 shell arithmetic independent of compiler-provided 64-bit division.
+fn div_rem_u64(value: u64, divisor: u64) -> (u64, u64) {
+    let mut quotient = 0u64;
+    let mut remainder = 0u64;
+    for bit in (0..64).rev() {
+        remainder = (remainder << 1) | ((value >> bit) & 1);
+        if remainder >= divisor {
+            remainder -= divisor;
+            quotient |= 1u64 << bit;
+        }
+    }
+    (quotient, remainder)
+}
+
+fn wrapping_div_rem_i64(dividend: i64, divisor: i64) -> (i64, i64) {
+    let (quotient, remainder) = div_rem_u64(dividend.unsigned_abs(), divisor.unsigned_abs());
+    let quotient = if (dividend < 0) != (divisor < 0) {
+        (quotient as i64).wrapping_neg()
+    } else {
+        quotient as i64
+    };
+    let remainder = if dividend < 0 {
+        (remainder as i64).wrapping_neg()
+    } else {
+        remainder as i64
+    };
+    (quotient, remainder)
+}
+
+#[cfg(test)]
+mod division_tests {
+    use super::{div_rem_u64, format_int, itoa, wrapping_div_rem_i64};
+
+    #[test]
+    fn unsigned_division_matches_rust_for_edge_values() {
+        let values = [0, 1, 9, 10, u32::MAX as u64, 1u64 << 32, 1u64 << 63, u64::MAX];
+        let divisors = [1, 2, 3, 7, 10, 16, 1u64 << 32, 1u64 << 63, u64::MAX];
+        for value in values {
+            for divisor in divisors {
+                let (quotient, remainder) = div_rem_u64(value, divisor);
+                assert_eq!(quotient, value / divisor);
+                assert_eq!(remainder, value % divisor);
+            }
+        }
+    }
+
+    #[test]
+    fn signed_wrapping_division_matches_rust_for_edge_values() {
+        let values = [i64::MIN, i64::MIN + 1, -101, -1, 0, 1, 101, i64::MAX];
+        let divisors = [i64::MIN, -17, -1, 1, 17, i64::MAX];
+        for dividend in values {
+            for divisor in divisors {
+                let (quotient, remainder) = wrapping_div_rem_i64(dividend, divisor);
+                assert_eq!(quotient, dividend.wrapping_div(divisor));
+                assert_eq!(remainder, dividend.wrapping_rem(divisor));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_formatting_handles_signed_extremes() {
+        assert_eq!(itoa(i64::MIN), b"-9223372036854775808");
+        assert_eq!(itoa(i64::MAX), b"9223372036854775807");
+        assert_eq!(format_int(i64::MIN, b'd', &[], None), b"-9223372036854775808");
+        assert_eq!(format_int(-1, b'x', &[], None), b"ffffffffffffffff");
+    }
 }
 
 /// Parses a decimal integer (with optional sign and surrounding blanks).
@@ -189,11 +258,22 @@ pub struct Parser<'a> {
     pos: usize,
     peeked: Option<Tok>,
     here: Vec<Rc<RefCell<Here>>>,
+    /// Compound commands open around the one being parsed.
+    nest: u32,
 }
+
+/// Deepest nesting of compound commands ({ }, ( ), if, while...) the parser
+/// accepts. The parser and executor recurse once per level, on the kernel
+/// stack in CykShell's case, so the input must not choose the depth.
+const MAX_PARSE_NEST: u32 = 64;
+/// Deepest nesting of $(...): each level keeps a capture buffer.
+const MAX_SUBST_NEST: u32 = 8;
+/// Deepest nesting of operators and parentheses in $((...)).
+const MAX_ARITH_NEST: u32 = 128;
 
 impl<'a> Parser<'a> {
     pub fn new(s: &'a [u8]) -> Self {
-        Parser { s, pos: 0, peeked: None, here: Vec::new() }
+        Parser { s, pos: 0, peeked: None, here: Vec::new(), nest: 0 }
     }
 
     fn at(&self, i: usize) -> u8 { if i < self.s.len() { self.s[i] } else { 0 } }
@@ -562,6 +642,16 @@ impl<'a> Parser<'a> {
     }
 
     fn command(&mut self) -> Result<Cmd, PErr> {
+        if self.nest >= MAX_PARSE_NEST {
+            return Err(PErr::Syntax(b"commands nested too deeply".to_vec()));
+        }
+        self.nest += 1;
+        let r = self.command_inner();
+        self.nest -= 1;
+        r
+    }
+
+    fn command_inner(&mut self) -> Result<Cmd, PErr> {
         let t = self.peek()?.clone();
         let c = match t {
             Tok::Word(ref w) => match &w[..] {
@@ -997,6 +1087,8 @@ pub struct Shell {
     pub tail_exec: bool,
     cond: u32,
     depth: u32,
+    /// $(...) being expanded around the current command.
+    subst_nest: u32,
     loops: u32,
     subst_status: Option<i32>,
     exit_trap: Option<Bytes>,
@@ -1100,6 +1192,7 @@ impl Shell {
             tail_exec: false,
             cond: 0,
             depth: 0,
+            subst_nest: 0,
             loops: 0,
             subst_status: None,
             exit_trap: None,
@@ -1240,7 +1333,21 @@ impl Shell {
 
     /// Runs shell text, command by command, letting break, return, exit and
     /// errors through to the caller.
+    /// Runs text (eval, ., $(...), traps). Counts towards the same nesting
+    /// limit as function calls: eval and . can recurse without a function.
     pub fn exec_text(&mut self, h: &mut dyn Host, text: &[u8]) -> R {
+        if self.depth >= h.max_depth() {
+            self.err_msg(h, &[b"eval, . or $(...) nested too deeply"]);
+            self.status = 2;
+            return Err(Flow::Error(2));
+        }
+        self.depth += 1;
+        let r = self.exec_text_inner(h, text);
+        self.depth -= 1;
+        r
+    }
+
+    fn exec_text_inner(&mut self, h: &mut dyn Host, text: &[u8]) -> R {
         let mut p = Parser::new(text);
         let mut status = 0;
         loop {
@@ -1611,7 +1718,7 @@ impl Shell {
             if !self.noglob && has_glob(&s, &m) {
                 let mut found = self.glob(h, &s, &m);
                 if !found.is_empty() {
-                    found.sort();
+                    found.sort_unstable();
                     out.extend(found);
                     continue;
                 }
@@ -1728,8 +1835,16 @@ impl Shell {
     }
 
     fn command_subst(&mut self, h: &mut dyn Host, cmd: &[u8]) -> Bytes {
+        if self.subst_nest >= MAX_SUBST_NEST {
+            self.err_msg(h, &[b"$(...) nested too deeply"]);
+            self.subst_status = Some(2);
+            self.status = 2;
+            return Vec::new();
+        }
         let cmd = cmd.to_vec();
+        self.subst_nest += 1;
         let (status, mut out) = h.capture(self, &mut |sh: &mut Shell, h: &mut dyn Host| flow_status(sh.exec_text(h, &cmd)));
+        self.subst_nest -= 1;
         self.subst_status = Some(status);
         self.status = status;
         while out.last() == Some(&b'\n') { out.pop(); }
@@ -1963,7 +2078,7 @@ impl Shell {
                 for p in &paths {
                     let dir: &[u8] = if p.is_empty() { b"." } else { p };
                     if let Some(mut names) = h.list_dir(dir) {
-                        names.sort();
+                        names.sort_unstable();
                         for n in names {
                             if n == b"." || n == b".." { continue; }
                             if n.first() == Some(&b'.') && comp.first() != Some(&b'.') { continue; }
@@ -2000,7 +2115,7 @@ impl Shell {
     // ---- arithmetic ---------------------------------------------------------
 
     pub fn arith(&mut self, h: &mut dyn Host, s: &[u8]) -> Result<i64, Bytes> {
-        let mut a = Arith { s, p: 0, depth: 0 };
+        let mut a = Arith { s, p: 0, depth: 0, nest: 0 };
         let v = self.a_comma(h, &mut a, false)?;
         a.ws();
         if a.p < s.len() { return Err(cat(&[b"syntax error near '", &s[a.p..], b"'"])); }
@@ -2013,7 +2128,7 @@ impl Shell {
         if t.is_empty() { return Ok(0); }
         if let Some(n) = parse_num(t) { return Ok(n); }
         if depth > 20 { return Err(cat(&[name, b": expression recursion"])); }
-        let mut a = Arith { s: t, p: 0, depth: depth + 1 };
+        let mut a = Arith { s: t, p: 0, depth: depth + 1, nest: 0 };
         let r = self.a_comma(h, &mut a, false)?;
         Ok(r)
     }
@@ -2025,6 +2140,14 @@ impl Shell {
     }
 
     fn a_assign(&mut self, h: &mut dyn Host, a: &mut Arith, skip: bool) -> Result<i64, Bytes> {
+        if a.nest >= MAX_ARITH_NEST { return Err(b"expression nested too deeply".to_vec()); }
+        a.nest += 1;
+        let r = self.a_assign_inner(h, a, skip);
+        a.nest -= 1;
+        r
+    }
+
+    fn a_assign_inner(&mut self, h: &mut dyn Host, a: &mut Arith, skip: bool) -> Result<i64, Bytes> {
         a.ws();
         let save = a.p;
         if a.p < a.s.len() && is_name_start(a.s[a.p]) {
@@ -2047,7 +2170,8 @@ impl Shell {
                         b'*' => cur.wrapping_mul(rhs),
                         b'/' | b'%' => {
                             if rhs == 0 { return Err(b"division by zero".to_vec()); }
-                            if op[0] == b'/' { cur.wrapping_div(rhs) } else { cur.wrapping_rem(rhs) }
+                            let (quotient, remainder) = wrapping_div_rem_i64(cur, rhs);
+                            if op[0] == b'/' { quotient } else { remainder }
                         }
                         b'<' => cur.wrapping_shl(rhs as u32),
                         b'>' => cur.wrapping_shr(rhs as u32),
@@ -2125,13 +2249,24 @@ impl Shell {
                 b"*" => left.wrapping_mul(right),
                 _ => {
                     if right == 0 { if skip { 0 } else { return Err(b"division by zero".to_vec()); } }
-                    else if op == b"/" { left.wrapping_div(right) } else { left.wrapping_rem(right) }
+                    else {
+                        let (quotient, remainder) = wrapping_div_rem_i64(left, right);
+                        if op == b"/" { quotient } else { remainder }
+                    }
                 }
             };
         }
     }
 
     fn a_unary(&mut self, h: &mut dyn Host, a: &mut Arith, skip: bool) -> Result<i64, Bytes> {
+        if a.nest >= MAX_ARITH_NEST { return Err(b"expression nested too deeply".to_vec()); }
+        a.nest += 1;
+        let r = self.a_unary_inner(h, a, skip);
+        a.nest -= 1;
+        r
+    }
+
+    fn a_unary_inner(&mut self, h: &mut dyn Host, a: &mut Arith, skip: bool) -> Result<i64, Bytes> {
         a.ws();
         if a.eat(b"++") || a.eat(b"--") {
             let inc = a.s[a.p - 1] == b'+';
@@ -2551,7 +2686,7 @@ impl Shell {
         if a.is_empty() {
             let mut out = Vec::new();
             let mut vars: Vec<&Var> = self.vars.iter().filter(|v| v.val.is_some()).collect();
-            vars.sort_by(|x, y| x.name.cmp(&y.name));
+            vars.sort_unstable_by(|x, y| x.name.cmp(&y.name));
             for v in vars {
                 out.extend_from_slice(&v.name);
                 out.push(b'=');
@@ -2880,6 +3015,8 @@ struct Arith<'a> {
     s: &'a [u8],
     p: usize,
     depth: u32,
+    /// Unary operators and parentheses open around the current operand.
+    nest: u32,
 }
 
 impl<'a> Arith<'a> {
@@ -2928,9 +3065,10 @@ fn format_int(v: i64, conv: u8, flags: &[u8], prec: Option<usize>) -> Bytes {
     let mut u: u64 = if matches!(conv, b'd' | b'i') { v.unsigned_abs() } else { v as u64 };
     let base = match conv { b'x' | b'X' => 16, b'o' => 8, _ => 10 };
     loop {
-        let d = (u % base) as u8;
+        let (quotient, remainder) = div_rem_u64(u, base as u64);
+        let d = remainder as u8;
         digits.push(if d < 10 { b'0' + d } else if conv == b'X' { b'A' + d - 10 } else { b'a' + d - 10 });
-        u /= base;
+        u = quotient;
         if u == 0 { break; }
     }
     if let Some(p) = prec { while digits.len() < p { digits.push(b'0'); } }

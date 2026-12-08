@@ -1,6 +1,10 @@
 #ifndef _MATH_H
 #define _MATH_H
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* Constants */
 #define M_E        2.71828182845904523536
 #define M_LOG2E    1.44269504088896340736
@@ -22,8 +26,17 @@
 #define INFINITY   __builtin_inff()
 #define NAN        __builtin_nanf("")
 
+/* The types float and double expressions are evaluated in. */
+#if __FLT_EVAL_METHOD__ == 2
+typedef long double float_t;
+typedef long double double_t;
+#elif __FLT_EVAL_METHOD__ == 1
+typedef double float_t;
 typedef double double_t;
+#else
 typedef float float_t;
+typedef double double_t;
+#endif
 
 /* Classification */
 #define FP_NAN       0
@@ -38,11 +51,11 @@ typedef float float_t;
 #define math_errhandling 0
 
 int __fpclassify(double x);
-#define fpclassify(x) __fpclassify((double)(x))
+#define fpclassify(x) __builtin_fpclassify(FP_NAN, FP_INFINITE, FP_NORMAL, FP_SUBNORMAL, FP_ZERO, x)
 #define isnan(x)      __builtin_isnan(x)
 #define isinf(x)      __builtin_isinf(x)
 #define isfinite(x)   __builtin_isfinite(x)
-#define isnormal(x)   (fpclassify(x) == FP_NORMAL)
+#define isnormal(x)   __builtin_isnormal(x)
 #define signbit(x)    __builtin_signbit(x)
 #define isgreater(x, y)      __builtin_isgreater(x, y)
 #define isgreaterequal(x, y) __builtin_isgreaterequal(x, y)
@@ -135,16 +148,89 @@ float ldexpf(float x, int n); float scalbnf(float x, int n);
 float frexpf(float x, int* e); float modff(float x, float* ip);
 float nanf(const char* tag);
 
-/* long double (computed at double precision except fabsl and sqrtl) */
+/* More float versions */
+float scalblnf(float x, long n);
+long long llrintf(float x);
+long long llroundf(float x);
+float remquof(float x, float y, int* quo);
+float nexttowardf(float x, long double y);
+float erff(float x);
+float erfcf(float x);
+float lgammaf(float x);
+float tgammaf(float x);
+
+/* Error and gamma functions */
+double erf(double x);
+double erfc(double x);
+double lgamma(double x);
+double tgamma(double x);
+extern int signgam;             /* sign of the last lgamma() argument's Gamma */
+double remquo(double x, double y, int* quo);
+double nexttoward(double x, long double y);
+
+/* long double versions. Rounding, scaling, remainders, comparisons and
+ * fabsl/sqrtl are exact; the other functions are computed at double
+ * precision. */
 long double fabsl(long double x);
 long double sqrtl(long double x);
+long double cbrtl(long double x);
+long double hypotl(long double x, long double y);
+long double powl(long double x, long double y);
 long double floorl(long double x);
 long double ceill(long double x);
+long double truncl(long double x);
+long double roundl(long double x);
+long double rintl(long double x);
+long double nearbyintl(long double x);
+long lrintl(long double x);
+long long llrintl(long double x);
+long lroundl(long double x);
+long long llroundl(long double x);
 long double fmodl(long double x, long double y);
-long double powl(long double x, long double y);
-long double expl(long double x);
-long double logl(long double x);
+long double remainderl(long double x, long double y);
+long double remquol(long double x, long double y, int* quo);
+long double copysignl(long double x, long double y);
+long double nanl(const char* tag);
+long double nextafterl(long double x, long double y);
+long double nexttowardl(long double x, long double y);
+long double fminl(long double x, long double y);
+long double fmaxl(long double x, long double y);
+long double fdiml(long double x, long double y);
+long double fmal(long double x, long double y, long double z);
 long double frexpl(long double x, int* e);
 long double ldexpl(long double x, int n);
+long double scalbnl(long double x, int n);
+long double scalblnl(long double x, long n);
+long double modfl(long double x, long double* ip);
+long double logbl(long double x);
+int ilogbl(long double x);
+long double expl(long double x);
+long double exp2l(long double x);
+long double expm1l(long double x);
+long double logl(long double x);
+long double log2l(long double x);
+long double log10l(long double x);
+long double log1pl(long double x);
+long double sinl(long double x);
+long double cosl(long double x);
+long double tanl(long double x);
+long double asinl(long double x);
+long double acosl(long double x);
+long double atanl(long double x);
+long double atan2l(long double y, long double x);
+long double sinhl(long double x);
+long double coshl(long double x);
+long double tanhl(long double x);
+long double asinhl(long double x);
+long double acoshl(long double x);
+long double atanhl(long double x);
+long double erfl(long double x);
+long double erfcl(long double x);
+long double lgammal(long double x);
+long double tgammal(long double x);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

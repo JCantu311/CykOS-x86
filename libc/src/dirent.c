@@ -4,23 +4,33 @@
 #include <string.h>
 #include "syscall.h"
 
-#define DIR_MAX_ENTRIES 128
+#define DIR_CHUNK 256   /* the most entries one SYS_LISTDIR_FROM returns */
 
+/* Reads the whole directory up front, DIR_CHUNK entries per system call. */
 DIR* opendir(const char* name) {
     if (!name || !name[0]) {
         errno = ENOENT;
         return (void*)0;
     }
-    struct dirent* buf = (struct dirent*)calloc(DIR_MAX_ENTRIES, sizeof(struct dirent));
-    if (!buf) {
-        errno = ENOMEM;
-        return (void*)0;
-    }
-    int count = __syscall3(SYS_LISTDIR, (int)name, (int)buf, DIR_MAX_ENTRIES);
-    if (count < 0) {
-        free(buf);
-        errno = ENOENT;
-        return (void*)0;
+    struct dirent* buf = (void*)0;
+    int count = 0;
+    for (;;) {
+        struct dirent* bigger = (struct dirent*)realloc(buf, (size_t)(count + DIR_CHUNK) * sizeof(struct dirent));
+        if (!bigger) {
+            free(buf);
+            errno = ENOMEM;
+            return (void*)0;
+        }
+        buf = bigger;
+        memset(buf + count, 0, DIR_CHUNK * sizeof(struct dirent));
+        int got = __syscall4(SYS_LISTDIR_FROM, (int)name, (int)(buf + count), DIR_CHUNK, count);
+        if (got < 0) {
+            free(buf);
+            errno = ENOENT;
+            return (void*)0;
+        }
+        count += got;
+        if (got < DIR_CHUNK) break;
     }
     DIR* d = (DIR*)malloc(sizeof(DIR));
     if (!d) {
@@ -53,6 +63,16 @@ int closedir(DIR* dirp) {
 
 void rewinddir(DIR* dirp) {
     if (dirp) dirp->pos = 0;
+}
+
+DIR* fdopendir(int fd) {
+    errno = fd < 0 ? EBADF : ENOTSUP;
+    return (void*)0;
+}
+
+int dirfd(DIR* dirp) {
+    errno = dirp ? ENOTSUP : EINVAL;
+    return -1;
 }
 
 /* Reads directory DIR into a new array of entries for which FILTER (if

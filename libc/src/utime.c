@@ -9,3 +9,10 @@ int utime(const char* filename, const struct utimbuf* times) {
     }
     return 0;
 }
+
+#include <sys/time.h>
+
+int utimes(const char* path, const struct timeval times[2]) {
+    (void)times;
+    return utime(path, NULL);
+}

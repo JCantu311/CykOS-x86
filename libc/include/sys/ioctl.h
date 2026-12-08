@@ -4,6 +4,23 @@
 /* ioctl() with the Linux i386 request numbers. Terminal requests work on the
  * console descriptors 0-2 and on pseudo-terminals (<pty.h>). */
 
+#ifndef _IOC
+#define _IOC_NRBITS  8
+#define _IOC_TYPEBITS 8
+#define _IOC_SIZEBITS 14
+#define _IOC_DIRBITS 2
+#define _IOC_NONE  0U
+#define _IOC_WRITE 1U
+#define _IOC_READ  2U
+#define _IOC(dir, type, nr, size) \
+    (((unsigned int)(dir) << 30) | ((unsigned int)(size) << 16) | \
+     ((unsigned int)(type) << 8) | (unsigned int)(nr))
+#define _IO(type, nr)       _IOC(_IOC_NONE, type, nr, 0)
+#define _IOR(type, nr, size)  _IOC(_IOC_READ, type, nr, sizeof(size))
+#define _IOW(type, nr, size)  _IOC(_IOC_WRITE, type, nr, sizeof(size))
+#define _IOWR(type, nr, size) _IOC(_IOC_READ | _IOC_WRITE, type, nr, sizeof(size))
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -35,7 +52,8 @@ struct winsize {
 #define TIOCSPTLCK  0x40045431 /* pty master: lock (1) or unlock (0) the slave */
 /* CykOS: the number of interrupt keys (Ctrl+C, Ctrl+\) typed at this terminal
  * since the last call, then reset. The keys stop every program on the terminal
- * but its session leader, which can poll this to notice them. */
+ * but its session leader, which can poll this to notice them. Only the
+ * session leader may use it (EACCES otherwise). */
 #define TIOCCYKINTR 0x80045470
 
 int ioctl(int fd, unsigned long request, ...);

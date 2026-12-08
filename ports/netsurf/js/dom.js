@@ -14,14 +14,18 @@
  *    blur(), geometry (zero: scripts cannot see the layout);
  *  - Document: querySelector(All), getElementsByClassName/Name, title,
  *    readyState, forms/images/links/scripts, defaultView, ...;
- *  - Event, CustomEvent, MouseEvent, KeyboardEvent... constructors;
+ *  - Event, CustomEvent, MouseEvent, KeyboardEvent... constructors,
+ *    document.createEvent(interface) with the init*Event() methods, and
+ *    addEventListener options ({capture, once, passive, signal});
  *  - MutationObserver (on the DOM's mutation events);
  *  - fetch(), XMLHttpRequest, Headers, Request, Response, FormData, Blob
  *    (through NetSurf's cache; see "networking" below);
  *  - window: requestAnimationFrame, queueMicrotask, performance,
  *    getComputedStyle, matchMedia, localStorage/sessionStorage (kept for
  *    the page's lifetime only), atob/btoa, TextEncoder/TextDecoder, URL,
- *    URLSearchParams, structuredClone, screen, history, scroll functions.
+ *    URLSearchParams, structuredClone, screen, history, scroll functions;
+ *  - new Image(), new Option(), new Audio(); a 2D canvas context that keeps
+ *    its state but draws nothing; createElementNS() in the XHTML namespace.
  *
  * Selector matching supports type, #id, .class, [attr] with = ~= |= ^= $=
  * *= (and the i flag), the combinators " ", >, + and ~, and the
@@ -737,6 +741,17 @@ reflectURL("HTMLFormElement", "action", "action");
 reflectURL("HTMLIFrameElement", "src", "src");
 reflectURL("HTMLSourceElement", "src", "src");
 reflectURL("HTMLMediaElement", "src", "src");
+reflectURL("HTMLLinkElement", "href", "href");
+reflectURL("HTMLScriptElement", "src", "src");
+reflectURL("HTMLImageElement", "src", "src");
+reflectURL("HTMLEmbedElement", "src", "src");
+reflectURL("HTMLInputElement", "src", "src");
+/* <base href> resolves against the document's own URL. */
+if (G.HTMLBaseElement) accessor(HTMLBaseElement.prototype, "href", function () {
+	var v = this.getAttribute("href");
+	if (v === null) return location.href;
+	try { return new URL(v, location.href).href; } catch (e) { return v; }
+}, function (v) { this.setAttribute("href", String(v)); });
 reflect("HTMLAnchorElement", "download");
 reflect("HTMLAnchorElement", "type");
 reflect("HTMLAnchorElement", "ping");
@@ -785,6 +800,96 @@ if (G.HTMLImageElement) {
 	accessor(IP, "naturalWidth", function () { return parseInt(this.getAttribute("width"), 10) || 0; });
 	accessor(IP, "naturalHeight", function () { return parseInt(this.getAttribute("height"), 10) || 0; });
 	accessor(IP, "currentSrc", function () { return this.src; });
+	method(IP, "decode", function () { return Promise.resolve(); });
+}
+/* new Image(), new Option(), new Audio(): elements of this document. */
+function elementCtor(name, tag, init) {
+	var proto = G[name] && G[name].prototype;
+	if (!proto) return;
+	var ctor = function () {
+		var el = document.createElement(tag);
+		if (init) init.apply(el, arguments);
+		return el;
+	};
+	ctor.prototype = proto;
+	value(G, { HTMLImageElement: "Image", HTMLOptionElement: "Option", HTMLAudioElement: "Audio" }[name], ctor);
+}
+elementCtor("HTMLImageElement", "img", function (w, h) {
+	if (w !== undefined) this.setAttribute("width", String(w));
+	if (h !== undefined) this.setAttribute("height", String(h));
+});
+elementCtor("HTMLOptionElement", "option", function (text, val, defSel, sel) {
+	if (text !== undefined) this.textContent = String(text);
+	if (val !== undefined) this.setAttribute("value", String(val));
+	if (defSel) this.setAttribute("selected", "");
+	if (sel) this.selected = true;
+});
+elementCtor("HTMLAudioElement", "audio", function (src) {
+	if (src !== undefined) this.setAttribute("src", String(src));
+});
+/* Canvas: only the 2D context's pixel access is native. Drawing does
+ * nothing (pages cannot see the result anyway); state is kept so scripts
+ * that read it back work. */
+if (G.HTMLCanvasElement) {
+	var CanP = HTMLCanvasElement.prototype, nativeGetContext = CanP.getContext;
+	method(CanP, "getContext", function (type) {
+		if (String(type) !== "2d" || !nativeGetContext) return null;
+		var c = nativeGetContext.apply(this, arguments);
+		return c === undefined ? null : c;
+	});
+	method(CanP, "toDataURL", function () { return "data:,"; });
+	method(CanP, "toBlob", function (cb) { var self = this; setTimeout(function () { cb(null); }, 0); });
+	method(CanP, "captureStream", function () { return null; });
+}
+if (G.CanvasRenderingContext2D) {
+	/* NetSurf implements canvas, width, height and the ImageData methods;
+	 * its other members are stubs that return undefined. */
+	var C2P = CanvasRenderingContext2D.prototype;
+	var c2State = { fillStyle: "#000000", strokeStyle: "#000000", lineWidth: 1, lineCap: "butt",
+		lineJoin: "miter", miterLimit: 10, lineDashOffset: 0, font: "10px sans-serif", textAlign: "start",
+		textBaseline: "alphabetic", direction: "ltr", globalAlpha: 1, globalCompositeOperation: "source-over",
+		imageSmoothingEnabled: true, imageSmoothingQuality: "low", shadowBlur: 0, shadowColor: "rgba(0, 0, 0, 0)",
+		shadowOffsetX: 0, shadowOffsetY: 0, filter: "none" };
+	var c2Key = Symbol("state");
+	var c2Get = function (ctx) {
+		if (!hasOwn.call(ctx, c2Key)) value(ctx, c2Key, { cur: Object.assign({}, c2State), stack: [] });
+		return ctx[c2Key];
+	};
+	Object.keys(c2State).forEach(function (k) {
+		accessor(C2P, k, function () { return c2Get(this).cur[k]; }, function (v) { c2Get(this).cur[k] = v; });
+	});
+	var nop = function () {};
+	["fillRect", "clearRect", "strokeRect", "beginPath", "closePath", "moveTo", "lineTo", "arc", "arcTo",
+	 "ellipse", "rect", "roundRect", "quadraticCurveTo", "bezierCurveTo", "fill", "stroke", "clip",
+	 "translate", "scale", "rotate", "transform", "setTransform", "resetTransform", "drawImage",
+	 "fillText", "strokeText", "drawFocusIfNeeded", "scrollPathIntoView", "reset"].forEach(function (k) {
+		method(C2P, k, nop);
+	});
+	var lineDash = Symbol("dash");
+	method(C2P, "setLineDash", function (d) { value(this, lineDash, Array.from(d || [])); });
+	method(C2P, "getLineDash", function () { return (this[lineDash] || []).slice(); });
+	method(C2P, "save", function () { var s = c2Get(this); s.stack.push(Object.assign({}, s.cur)); });
+	method(C2P, "restore", function () { var s = c2Get(this); if (s.stack.length) s.cur = s.stack.pop(); });
+	method(C2P, "isPointInPath", function () { return false; });
+	method(C2P, "isPointInStroke", function () { return false; });
+	method(C2P, "measureText", function (t) {
+		var m = /(\d+(?:\.\d+)?)px/.exec(String(this.font || "")), size = m ? parseFloat(m[1]) : 10;
+		var w = String(t).length * size * 0.5;
+		return { width: w, actualBoundingBoxLeft: 0, actualBoundingBoxRight: w,
+			actualBoundingBoxAscent: size * 0.8, actualBoundingBoxDescent: size * 0.2,
+			fontBoundingBoxAscent: size * 0.8, fontBoundingBoxDescent: size * 0.2 };
+	});
+	var gradient = function () { return { addColorStop: nop }; };
+	["createLinearGradient", "createRadialGradient", "createConicGradient"].forEach(function (k) {
+		method(C2P, k, gradient);
+	});
+	method(C2P, "createPattern", function () { return { setTransform: nop }; });
+	method(C2P, "getTransform", function () {
+		return { a: 1, b: 0, c: 0, d: 1, e: 0, f: 0, is2D: true, isIdentity: true };
+	});
+	method(C2P, "getContextAttributes", function () {
+		return { alpha: true, desynchronized: false, colorSpace: "srgb", willReadFrequently: false };
+	});
 }
 if (G.HTMLFormElement) {
 	var FP = HTMLFormElement.prototype;
@@ -854,13 +959,17 @@ if (G.HTMLOptionElement) {
 if (G.HTMLTextAreaElement) {
 	accessor(HTMLTextAreaElement.prototype, "textLength", function () { return this.value.length; });
 }
-if (G.HTMLTemplateElement) {
-	accessor(HTMLTemplateElement.prototype, "content", function () {
-		var f = this.ownerDocument.createDocumentFragment();
-		for (var c = this.firstChild; c; c = c.nextSibling) f.appendChild(c.cloneNode(true));
-		return f;
-	});
+/* <template>.content: a copy of its children. NetSurf may make templates
+ * plain HTMLElements, so it is also on HTMLElement for TEMPLATE only
+ * (interfaces with their own content, like <meta>, override it). */
+function templateContent() {
+	if (this.tagName !== "TEMPLATE") return undefined;
+	var f = this.ownerDocument.createDocumentFragment();
+	for (var c = this.firstChild; c; c = c.nextSibling) f.appendChild(c.cloneNode(true));
+	return f;
 }
+if (G.HTMLTemplateElement) accessor(HTMLTemplateElement.prototype, "content", templateContent);
+if (HTMLElementP && !hasOwn.call(HTMLElementP, "content")) accessor(HTMLElementP, "content", templateContent);
 
 /* ---- Document --------------------------------------------------------- */
 
@@ -913,6 +1022,17 @@ if (DocumentP) {
 	method(DocumentP, "queryCommandSupported", function () { return false; });
 	method(DocumentP, "open", function () { return this; });
 	method(DocumentP, "close", function () {});
+	/* NetSurf gives elements made in the XHTML namespace no HTML
+	 * interface (a canvas without getContext): in an HTML document they
+	 * are the same as createElement's. */
+	var nativeCreateNS = DocumentP.createElementNS;
+	method(DocumentP, "createElementNS", function (ns, qname) {
+		if (ns === "http://www.w3.org/1999/xhtml") {
+			var name = String(qname), colon = name.indexOf(":");
+			return this.createElement(colon >= 0 ? name.slice(colon + 1) : name);
+		}
+		return nativeCreateNS.apply(this, arguments);
+	});
 }
 document.addEventListener("DOMContentLoaded", function () { if (readyState === "loading") readyState = "interactive"; }, true);
 G.addEventListener("load", function () { readyState = "complete"; }, true);
@@ -930,7 +1050,9 @@ function makeEvent(type, init, extra) {
 	}
 	return e;
 }
+var eventExtras = {};
 function eventCtor(name, extra) {
+	eventExtras[name] = extra;
 	var proto = G[name] && G[name].prototype;
 	var C = function (type, init) {
 		if (!new.target) throw new TypeError("Failed to construct '" + name + "': use new");
@@ -964,6 +1086,47 @@ eventCtor("PopStateEvent", { state: null });
 eventCtor("MessageEvent", { data: null, origin: "", lastEventId: "", source: null, ports: [] });
 eventCtor("ProgressEvent", { lengthComputable: false, loaded: 0, total: 0 });
 eventCtor("StorageEvent", { key: null, oldValue: null, newValue: null, url: "", storageArea: null });
+/* document.createEvent(interface) and the legacy init*Event() methods;
+ * NetSurf's createEvent makes a plain Event whatever is asked for. */
+if (DocumentP && DocumentP.createEvent) {
+	var nativeCreateEvent = DocumentP.createEvent;
+	var legacyEvents = { events: "Event", htmlevents: "Event", svgevents: "Event", uievents: "UIEvent",
+		mouseevents: "MouseEvent", keyboardevents: "KeyboardEvent", messageevent: "MessageEvent" };
+	method(DocumentP, "createEvent", function (iface) {
+		var key = String(iface).toLowerCase(), name = legacyEvents[key];
+		if (!name) for (var n in eventExtras) if (n.toLowerCase() === key) name = n;
+		if (!name) {
+			var err = new Error("The provided event type ('" + iface + "') is invalid.");
+			err.name = "NotSupportedError";
+			throw err;
+		}
+		var e = nativeCreateEvent.call(this, "Event");
+		var extra = eventExtras[name];
+		for (var k in extra) Object.defineProperty(e, k, { value: extra[k], writable: true, configurable: true, enumerable: true });
+		if (G[name] && G[name].prototype && name !== "Event") Object.setPrototypeOf(e, G[name].prototype);
+		return e;
+	});
+}
+function legacyInit(names) {
+	return function (type, bubbles, cancelable) {
+		this.initEvent(String(type), !!bubbles, !!cancelable);
+		for (var i = 0; i < names.length; i++) {
+			var v = arguments[i + 3];
+			if (v !== undefined) Object.defineProperty(this, names[i], { value: v, writable: true, configurable: true, enumerable: true });
+		}
+	};
+}
+if (G.Event) {
+	var mouseInitNames = ["view", "detail", "screenX", "screenY", "clientX", "clientY", "ctrlKey", "altKey", "shiftKey", "metaKey", "button", "relatedTarget"];
+	[["CustomEvent", "initCustomEvent", ["detail"]],
+	 ["UIEvent", "initUIEvent", ["view", "detail"]],
+	 ["MouseEvent", "initMouseEvent", mouseInitNames],
+	 ["KeyboardEvent", "initKeyboardEvent", ["view", "key", "location", "ctrlKey", "altKey", "shiftKey", "metaKey"]],
+	 ["MessageEvent", "initMessageEvent", ["data", "origin", "lastEventId", "source", "ports"]]].forEach(function (d) {
+		var P = G[d[0]] && G[d[0]].prototype;
+		method(P && P !== Event.prototype ? P : Event.prototype, d[1], legacyInit(d[2]));
+	});
+}
 if (G.Event) {
 	["NONE", "CAPTURING_PHASE", "AT_TARGET", "BUBBLING_PHASE"].forEach(function (k, i) { value(Event, k, i); });
 	method(Event.prototype, "composedPath", function () {
@@ -1005,10 +1168,61 @@ SimpleTarget.prototype.dispatchEvent = function (ev) {
 	if (typeof h === "function") try { h.call(this, ev); } catch (err) { reportError(err); }
 	return !ev.defaultPrevented;
 };
-function reportError(err) { try { console.error(String(err && err.stack || err)); } catch (e) {} }
+function reportError(err) { try { console.error(err); } catch (e) {} }
+/* Logged errors show their stack, as in other browsers. */
+if (G.console) ["log", "info", "warn", "error", "debug", "trace"].forEach(function (k) {
+	var orig = console[k];
+	if (typeof orig !== "function") return;
+	value(console, k, function () {
+		var args = Array.prototype.map.call(arguments, function (a) {
+			return a instanceof Error && a.stack ? String(a) + "\n" + a.stack : a;
+		});
+		return orig.apply(console, args);
+	});
+});
 value(G, "reportError", reportError);
 if (G.EventTarget) {
 	var NativeET = G.EventTarget;
+	/* NetSurf takes only a boolean third argument: accept an options
+	 * object ({capture, once, passive, signal}) as well. */
+	var NETP = NativeET.prototype, nativeAdd = NETP.addEventListener, nativeRemove = NETP.removeEventListener;
+	var onceWrappers = new WeakMap();
+	method(NETP, "addEventListener", function (type, fn, opts) {
+		if (fn == null) return;
+		var capture = opts !== null && typeof opts === "object" ? !!opts.capture : !!opts;
+		if (opts !== null && typeof opts === "object") {
+			var signal = opts.signal, self = this, listener = fn;
+			if (signal && signal.aborted) return;
+			if (opts.once) {
+				var orig = fn, fired = false;
+				/* NetSurf may still call a listener removed while its
+				 * event is being dispatched: the flag keeps it to once. */
+				listener = function (ev) {
+					if (fired) return;
+					fired = true;
+					nativeRemove.call(self, type, listener, capture);
+					return typeof orig === "function" ? orig.call(this, ev) : orig.handleEvent(ev);
+				};
+				var byType = onceWrappers.get(orig);
+				if (!byType) onceWrappers.set(orig, byType = {});
+				byType[type + (capture ? "/c" : "/b")] = listener;
+			}
+			if (signal && typeof signal.addEventListener === "function")
+				signal.addEventListener("abort", function () { nativeRemove.call(self, type, listener, capture); });
+			fn = listener;
+		}
+		return nativeAdd.call(this, type, fn, capture);
+	});
+	method(NETP, "removeEventListener", function (type, fn, opts) {
+		if (fn == null) return;
+		var capture = opts !== null && typeof opts === "object" ? !!opts.capture : !!opts;
+		var byType = onceWrappers.get(fn), key = type + (capture ? "/c" : "/b");
+		if (byType && byType[key]) {
+			nativeRemove.call(this, type, byType[key], capture);
+			delete byType[key];
+		}
+		return nativeRemove.call(this, type, fn, capture);
+	});
 	var ET = function EventTarget() {
 		if (!new.target) throw new TypeError("use new");
 		SimpleTarget.call(this);
@@ -1636,7 +1850,9 @@ value(G, "URLSearchParams", URLSearchParams);
  * native __cykosFetch. GET, HEAD and POST (with a URL-encoded or text body)
  * are supported; custom request headers are not sent. Reading a response
  * from another origin needs CORS approval (Access-Control-Allow-Origin);
- * pages from the network cannot read file: URLs.
+ * pages from the network cannot read file: URLs. Those rules are enforced by
+ * the native side (dukky.c), which page scripts cannot influence; the checks
+ * here only make the errors clearer.
  */
 
 var nativeFetch = G.__cykosFetch, nativeAbort = G.__cykosFetchAbort;

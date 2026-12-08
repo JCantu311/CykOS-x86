@@ -101,21 +101,24 @@ static int ext2_load_live_image_to_ram(void) {
     if (!g_ext2.image_blocks || image_bytes / 2048u != g_ext2.image_blocks ||
         LIVE_RAMDISK_BASE > 0xFFFFFFFFu - image_bytes ||
         !ext2_memory_range_usable(LIVE_RAMDISK_BASE, LIVE_RAMDISK_BASE + image_bytes)) return -1;
-    if (paging_map_identity_range(LIVE_RAMDISK_BASE, image_bytes) != 0) return -1;
+    unsigned char* ram = (unsigned char*)paging_lowmem_pointer(LIVE_RAMDISK_BASE, image_bytes);
+    if (!ram) return -1;
+    paging_reserve_physical(LIVE_RAMDISK_BASE, image_bytes);   /* keep processes out */
 
     unsigned int block = 0;
     while (block < g_ext2.image_blocks) {
         unsigned int left = g_ext2.image_blocks - block;
         unsigned char count = (unsigned char)(left > 16u ? 16u : left);
-        unsigned int address = LIVE_RAMDISK_BASE + block * 2048u;
         if (ata_read_atapi_blocks(g_ext2.cd_drive, g_ext2.iso_image_lba + block,
-                                  count, (unsigned short*)address) != 0) return -1;
+                                  count, (unsigned short*)(ram + block * 2048u)) != 0) {
+            paging_release_physical(LIVE_RAMDISK_BASE, image_bytes);
+            return -1;
+        }
         block += count;
     }
     g_ext2.ramdisk = 1;
-    g_ext2.ramdisk_base = LIVE_RAMDISK_BASE;
+    g_ext2.ramdisk_base = (unsigned int)ram;
     g_ext2.ramdisk_bytes = image_bytes;
-    paging_reserve_physical(LIVE_RAMDISK_BASE, image_bytes);   /* keep processes out */
     return 0;
 }
 
@@ -1436,19 +1439,18 @@ static int ext2_mount_root(void) {
         unsigned int bytes = multiboot_disk[2];
         if (!source || bytes < 512u || source > 0xFFFFFFFFu - bytes ||
             bytes > 0xFFFFFFFFu - LIVE_RAMDISK_BASE ||
-            !ext2_memory_range_usable(LIVE_RAMDISK_BASE, LIVE_RAMDISK_BASE + bytes) ||
-            paging_map_identity_range(source, bytes) != 0 ||
-            paging_map_identity_range(LIVE_RAMDISK_BASE, bytes) != 0) return -1;
+            !ext2_memory_range_usable(LIVE_RAMDISK_BASE, LIVE_RAMDISK_BASE + bytes)) return -1;
+        unsigned char* ram = (unsigned char*)paging_lowmem_pointer(LIVE_RAMDISK_BASE, bytes);
         /* Reserve the fixed live-RAM range above app heaps and copy the
          * Multiboot module there before kernel allocations can reuse it. */
-        memmove((void*)LIVE_RAMDISK_BASE, (const void*)source, bytes);
+        if (!ram || paging_copy_physical(LIVE_RAMDISK_BASE, source, bytes) != 0) return -1;
         /* The page allocator kept away from the module until now; hand its
          * frames back, then keep it away from the RAM disk instead. */
         paging_release_physical(source, bytes);
         paging_reserve_physical(LIVE_RAMDISK_BASE, bytes);
         g_ext2.live_cd = 1;
         g_ext2.ramdisk = 1;
-        g_ext2.ramdisk_base = LIVE_RAMDISK_BASE;
+        g_ext2.ramdisk_base = (unsigned int)ram;
         g_ext2.ramdisk_bytes = bytes;
         if (ext2_read_sectors(0, 1, g_ext2_sector) != 0) return -1;
         unsigned char* mbr = (unsigned char*)g_ext2_sector;

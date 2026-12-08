@@ -200,6 +200,7 @@ enum {
     CYKWIN_ERROR_BAD_ID,       /* unknown or duplicate window or buffer id */
     CYKWIN_ERROR_BAD_BUFFER,   /* buffer too small, too large or not mappable */
     CYKWIN_ERROR_NO_MEMORY,
+    CYKWIN_ERROR_DENIED,       /* a request for the session's own programs */
 };
 
 typedef struct {

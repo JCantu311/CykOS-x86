@@ -11,6 +11,7 @@
  * are physically adjacent. The allocator is not thread-safe (CykOS processes
  * are single-threaded). */
 
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,7 +30,9 @@ typedef struct {
     block_t* prev_free;
 } free_links_t;
 
-#define ALIGNMENT    8u
+/* 16 as on i386 glibc: max_align_t and C++ operator new assume it. The
+ * 16-byte header keeps payloads aligned. */
+#define ALIGNMENT    16u
 #define HEADER       ((size_t)sizeof(block_t))
 #define MIN_PAYLOAD  ((size_t)sizeof(free_links_t))
 #define MIN_SPLIT    (HEADER + 32u)      /* smallest remainder worth splitting off */
@@ -178,8 +181,10 @@ static block_t* grow_heap(size_t size) {
     return b;
 }
 
-void* malloc(size_t size) {
-    if (size == 0) return NULL;
+static void* do_malloc(size_t size) {
+    /* malloc(0) returns a unique pointer, as glibc and musl do: code that
+     * treats NULL as failure (calloc(1, sizeof empty_struct)) relies on it. */
+    if (size == 0) size = 1;
     size = request_size(size);
     if (!size) return NULL;
 
@@ -190,25 +195,17 @@ void* malloc(size_t size) {
     return b + 1;
 }
 
-void free(void* ptr) {
+static void do_free(void* ptr) {
     if (!ptr) return;
     block_t* b = (block_t*)ptr - 1;
     if (b->is_free) return; /* double free: ignore */
     release(b);
 }
 
-void* calloc(size_t nmemb, size_t size) {
-    if (nmemb && size > (size_t)-1 / nmemb) return NULL;
-    size_t total = nmemb * size;
-    void* p = malloc(total);
-    if (p) memset(p, 0, total);
-    return p;
-}
-
-void* realloc(void* ptr, size_t size) {
-    if (!ptr) return malloc(size);
+static void* do_realloc(void* ptr, size_t size) {
+    if (!ptr) return do_malloc(size);
     if (size == 0) {
-        free(ptr);
+        do_free(ptr);
         return NULL;
     }
     size_t needed = request_size(size);
@@ -242,10 +239,10 @@ void* realloc(void* ptr, size_t size) {
         }
     }
 
-    void* moved = malloc(size);
+    void* moved = do_malloc(size);
     if (!moved) return NULL;
     memcpy(moved, ptr, b->size);
-    free(ptr);
+    do_free(ptr);
     return moved;
 }
 
@@ -254,4 +251,111 @@ void* realloc(void* ptr, size_t size) {
 size_t malloc_usable_size(void* ptr) {
     if (!ptr) return 0;
     return ((block_t*)ptr - 1)->size;
+}
+
+/* Memory aligned to `alignment` (a power of two): over-allocate, then split
+ * the block so the payload starts at an aligned address and release the
+ * leading part. */
+static void* do_aligned_alloc(size_t alignment, size_t size) {
+    if (alignment == 0 || (alignment & (alignment - 1u))) {
+        errno = EINVAL;
+        return NULL;
+    }
+    if (alignment <= ALIGNMENT) return do_malloc(size);
+    size_t needed = request_size(size ? size : 1);
+    if (!needed || needed > SIZE_MAX_REQ - alignment - HEADER - MIN_SPLIT) {
+        errno = ENOMEM;
+        return NULL;
+    }
+    unsigned char* raw = do_malloc(needed + alignment + HEADER + MIN_SPLIT);
+    if (!raw) return NULL;
+    block_t* b = (block_t*)raw - 1;
+    uintptr_t p = ((uintptr_t)raw + alignment - 1u) & ~(uintptr_t)(alignment - 1u);
+    if (p != (uintptr_t)raw) {
+        /* The leading part must hold a header and a minimal payload. */
+        while (p - (uintptr_t)raw < HEADER + MIN_PAYLOAD) p += alignment;
+        block_t* aligned = (block_t*)p - 1;
+        aligned->size = b->size - (p - (uintptr_t)raw);
+        aligned->is_free = 0;
+        aligned->prev = b;
+        aligned->next = b->next;
+        if (b->next) b->next->prev = aligned;
+        else g_last = aligned;
+        b->next = aligned;
+        b->size = (size_t)((unsigned char*)aligned - raw);
+        release(b);
+        b = aligned;
+    }
+    trim(b, needed);
+    return b + 1;
+}
+
+/* ---- public entry points: one lock serialises the heap between threads ---- */
+
+void __cykos_lock(volatile int* lock);
+void __cykos_unlock(volatile int* lock);
+static volatile int g_heap_lock;
+
+/* fork(): hold the heap across it; the child (one thread) starts unlocked. */
+void __malloc_fork(int phase) {
+    if (phase == 0) __cykos_lock(&g_heap_lock);
+    else if (phase == 1) __cykos_unlock(&g_heap_lock);
+    else g_heap_lock = 0;
+}
+
+void* malloc(size_t size) {
+    __cykos_lock(&g_heap_lock);
+    void* p = do_malloc(size);
+    __cykos_unlock(&g_heap_lock);
+    return p;
+}
+
+void free(void* ptr) {
+    if (!ptr) return;
+    __cykos_lock(&g_heap_lock);
+    do_free(ptr);
+    __cykos_unlock(&g_heap_lock);
+}
+
+void* calloc(size_t nmemb, size_t size) {
+    if (nmemb && size > (size_t)-1 / nmemb) return NULL;
+    size_t total = nmemb * size;
+    void* p = malloc(total);
+    if (p) memset(p, 0, total);
+    return p;
+}
+
+void* realloc(void* ptr, size_t size) {
+    __cykos_lock(&g_heap_lock);
+    void* p = do_realloc(ptr, size);
+    __cykos_unlock(&g_heap_lock);
+    return p;
+}
+
+void* aligned_alloc(size_t alignment, size_t size) {
+    __cykos_lock(&g_heap_lock);
+    void* p = do_aligned_alloc(alignment, size);
+    __cykos_unlock(&g_heap_lock);
+    return p;
+}
+
+int posix_memalign(void** memptr, size_t alignment, size_t size) {
+    if (alignment < sizeof(void*) || (alignment & (alignment - 1u))) return EINVAL;
+    int saved = errno;
+    void* p = aligned_alloc(alignment, size);
+    if (!p) {
+        int err = errno == EINVAL ? EINVAL : ENOMEM;
+        errno = saved;
+        return err;
+    }
+    *memptr = p;
+    return 0;
+}
+
+void* memalign(size_t alignment, size_t size) {
+    return aligned_alloc(alignment, size);
+}
+
+void* valloc(size_t size) {
+    return aligned_alloc(4096u, size);
 }

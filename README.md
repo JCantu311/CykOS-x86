@@ -1,6 +1,65 @@
 # CykOS-x86
 The Beginning of my Operating System Development
 
+## Roadmap
+
+This list tracks what CykOS can do and what is planned, so that anyone
+working on it (people or agents) can see where things stand. Update it when
+a milestone is finished or a plan changes. Details are in the sections below
+and in `ports/README.md`, `ports/wpewebkit/README.md` and `toolchain/README.md`.
+
+**Implemented**
+- **Boot:** BIOS (FAT16 loader) and UEFI (GRUB, Multiboot2); an installer ISO
+  with a live session.
+- **Memory:** PAE paging. CykOS uses up to 64 GiB of RAM, and each process
+  has about 3 GiB of address space. Pages can be no-execute (see
+  [Memory](#memory)).
+- **Processes:** preemptive scheduling of up to 64 tasks; `fork`,
+  `execve`, `waitpid` and pipes; kernel threads behind pthreads and futexes;
+  user signal delivery (`sigaction`, `siginfo_t`, masks, `sigsuspend` and
+  `pthread_kill`, including the nested SIGUSR1 suspend/resume pattern WTF uses;
+  tested in QEMU, with some POSIX semantics still incomplete);
+  `mmap`, `mprotect` and `madvise`; shared memory; Unix sockets with
+  descriptor passing; pseudo-terminals.
+- **Storage:** IDE, AHCI, NVMe and USB mass storage; FAT16, FAT32 and an
+  ext2 root.
+- **Networking:** e1000, DHCP, TCP/IP sockets and DNS; HTTPS through
+  wolfSSL (curl, git).
+- **Input and output:** PS/2 and USB keyboards, a mouse, the Bochs/QEMU
+  display and UEFI framebuffers, PC speaker sound.
+- **Desktop:** a window server (`cykws`), the `cykui` toolkit, a terminal,
+  file manager, text editor, image viewer, settings, Doom, and the Links
+  and NetSurf browsers.
+- **Toolchains:** a GCC 16.2 cross compiler (`make cross-toolchain`) and a
+  native GCC 16.2 with binutils 2.45 and libstdc++ (`make native-toolchain`),
+  plus the older bundled GCC 4.6.4.
+- **Ports:** make, git 2.56.1 with HTTPS, ICU 79.1, and JavaScriptCore from
+  WPE WebKit 2.54.4 (the `jsc` shell); libpsl 0.21.5, nghttp2 1.65.0,
+  OpenSSL 3.4.1, libsoup 3.6.5, and the glib-networking OpenSSL GIO module
+  are staged. Mesa 24.3.4 softpipe provides staged surfaceless EGL/GLES2,
+  and libwpe 1.16.2 builds against it. The EGL QEMU smoke test still faults
+  during shared-library loading, and WebKit configuration currently needs
+  libepoxy. GLib uses its `poll` loop, so `epoll` and `eventfd` are not
+  currently required.
+
+**Planned, roughly in order**
+1. **Web engine:** finish the EGL shared-library runtime and port the missing
+   libepoxy dependency, then build WebCore/WebKit. Add a CykOS WPE backend
+   that composites in software and presents frames through `libcykwin`.
+   See `ports/wpewebkit/README.md` for the verification checklist.
+2. **Kernel features the engine needs:**
+   - remaining signal semantics only if WebKit requires them (`SA_RESTART`,
+     alternate signal stacks and synchronous fault-to-signal delivery);
+   - triple-indirect blocks in ext2, so files can be larger than about 64 MiB.
+3. **Memory:** copy-on-write `fork` and pages allocated on first touch (today
+   both copy or allocate every page at once); more kernel heap than the
+   current 4 MiB.
+4. **x86_64:** a 64-bit kernel and userland after the browser work. The PAE
+   page tables already use the long-mode entry format.
+
+Known limits are listed under [Hardware Limitations](#hardware-limitations)
+and [Memory](#memory).
+
 ## Build and run
 
 Build the bootable raw disk and, when conversion tools are installed, virtual disk images:
@@ -117,6 +176,30 @@ Every command sets `$?`: CykShell's own commands (`ls`, `cat`, `grep`, `rm`, ...
 The VFS probes registered filesystem drivers and mounts the first supported volume. The ext2 backend is registered before FAT16/FAT32 and probes MBR Linux partitions (type `0x83`); it supports 1 KiB blocks, ordinary ext2 directory entries, sparse-file reads, and direct, single-indirect, and double-indirect file blocks. It supports file creation, whole-file replacement, deletion, directory creation, and removal of empty directories. Whole-file replacement writes a new inode and switches the directory entry after the new contents are ready; failed cleanup places the mount into a write-protected state. This reduces exposure to interrupted rewrites and reports later writes as failures. It does not provide power-loss atomicity: ext2 metadata updates have no journal or recovery pass. The driver uses compatibility case-insensitive path lookup and rejects unsupported feature flags. The image builder creates an 80 MiB disk when no bundled toolchain is present, and a 256 MiB disk when it is bundled. The FAT16 BIOS boot partition contains the boot files, and the ext2 root partition contains the complete OS tree. The bootloader still loads the kernel from FAT16; after startup, ext2 provides `/`. FAT16 root mounting remains as a legacy fallback for older disk images. Triple-indirect files are unsupported. Building the image requires `mke2fs` and `debugfs` from e2fsprogs.
 
 Filesystem code should implement the `vfs_driver_t` operations in `vfs.h` and register its driver in `vfs_mount_root()` in `vfs.c`. Existing FAT16 entry points remain available for compatibility, but kernel, shell, and bundled app I/O use the VFS.
+
+## Memory
+
+The kernel uses PAE paging: 64-bit page table entries, physical memory up to
+64 GiB and a no-execute bit. Every address space has this layout:
+
+| Addresses | Use |
+|---|---|
+| `0x00000000`-`0x01FFFFFF` | The low 32 MiB, identity-mapped: the kernel, its stacks and its 4 MiB heap (4-8 MiB). Each process has its own copy of these page tables, so ordinary apps linked low can own pages there. |
+| `0x02000000`-`0xBFFFFFFF` | User space. High-address programs (`toolchain/cykos-high.ld`) load at `0x04000000`. Their `brk` heap grows from the end of the program to `0x40000000`, and their `mmap` area runs from there to `0xC0000000`, past the TLS block and the 1 MiB main stack at `0x5EFF0000`-`0x5F100000`. |
+| `0xC0000000`-`0xEFFFFFFF` | Physical memory 0-768 MiB ("lowmem"), for the kernel only. Page tables, shared memory, pipe buffers and the live RAM disk are kept here. |
+| `0xF0000000`-`0xFF7FFFFF` | Device registers and framebuffers, mapped by `paging_ioremap`. A device may sit anywhere the CPU can address, including 64-bit BARs above 4 GiB. |
+| `0xFF800000` and up | Short-lived kernel mappings of frames above lowmem. |
+
+- **Page allocator:** one bit per 4 KiB frame up to the top of RAM.
+  - User pages come from above lowmem first, then from lowmem.
+  - Kernel structures come from the top of lowmem down.
+  - `sysinfo()` and `sysconf(_SC_PHYS_PAGES)` report the totals.
+- **Protection:** `mprotect` with `PROT_EXEC` controls execution when the CPU
+  has NX. Pages are executable unless a program removes `PROT_EXEC`. A
+  system call that would write into a read-only or inaccessible buffer
+  fails with `EFAULT`.
+- **Requirements:** the CPU needs PAE (every x86 CPU since the Pentium Pro).
+  A RAM disk for the live session must fit below 768 MiB.
 
 ## Syscalls
 
@@ -243,7 +326,7 @@ documented UHCI/OHCI/EHCI/xHCI boot-keyboard and BOT mass-storage paths. HDA
 playback, USB hubs and hot-plug, UAS, USB boot, GPT, and native partition
 management are outside the implemented support set.
 
-CykOS runs in 32-bit protected mode on x64 hardware; audio programming uses legacy x86 I/O ports (PIT 0x42/0x43, speaker 0x61), available in protected mode.
+CykOS runs in 32-bit protected mode with PAE paging on x64 hardware (see [Memory](#memory)); audio programming uses legacy x86 I/O ports (PIT 0x42/0x43, speaker 0x61), available in protected mode.
 
 ## Graphics
 

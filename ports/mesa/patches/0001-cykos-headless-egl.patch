@@ -1,0 +1,136 @@
+--- a/meson.build
++++ b/meson.build
+@@ -289,6 +289,6 @@
+ 
+ with_dri = false
+-if with_gallium and system_has_kms_drm
++if with_gallium and (system_has_kms_drm or host_machine.system() == 'cykos')
+   _glx = get_option('glx')
+   _egl = get_option('egl')
+   if _glx == 'dri' or _egl.enabled() or (_glx == 'disabled' and _egl.allowed())
+--- a/src/util/anon_file.c
++++ b/src/util/anon_file.c
+@@ -120,4 +120,8 @@
+    if (!debug_name)
+       debug_name = "mesa-shared";
++#ifdef __cykos__
++   fd = memfd_create(debug_name, MFD_CLOEXEC);
++#else
+    fd = memfd_create(debug_name, MFD_CLOEXEC | MFD_ALLOW_SEALING);
++#endif
+ #elif DETECT_OS_ANDROID
+--- a/src/util/memstream.h
++++ b/src/util/memstream.h
+@@ -46,9 +46,11 @@
+ struct u_memstream
+ {
+    FILE *f;
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__cykos__)
+    char **bufp;
+    size_t *sizep;
++#endif
++#ifdef _WIN32
+    char temp[PATH_MAX];
+ #endif
+ };
+--- a/src/util/memstream.c
++++ b/src/util/memstream.c
+@@ -66,1 +66,11 @@
+-#else
++#elif defined(__cykos__)
++   FILE *const f = tmpfile();
++   if (!f)
++      return false;
++   *bufp = NULL;
++   *sizep = 0;
++   mem->f = f;
++   mem->bufp = bufp;
++   mem->sizep = sizep;
++   return true;
++#else
+@@ -73,1 +83,1 @@
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__cykos__)
+@@ -90,1 +100,1 @@
+-#endif /* _WIN32 */
++#endif /* _WIN32 || __cykos__ */
+@@ -97,6 +107,8 @@
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__cykos__)
+    u_memstream_update_buffer(mem);
++#ifdef _WIN32
+    remove(mem->temp);
+ #endif
++#endif
+ 
+    fclose(f);
+@@ -107,1 +119,1 @@
+-#ifndef _WIN32
++#if !defined(_WIN32) && !defined(__cykos__)
+--- a/src/util/detect_os.h
++++ b/src/util/detect_os.h
+@@ -18,1 +18,5 @@
+-#if defined(__linux__)
++#if defined(__cykos__)
++#define DETECT_OS_CYKOS 1
++#define DETECT_OS_POSIX 1
++#endif
++#if defined(__linux__)
+@@ -105,1 +109,4 @@
+-#ifndef DETECT_OS_DRAGONFLY
++#ifndef DETECT_OS_CYKOS
++#define DETECT_OS_CYKOS 0
++#endif
++#ifndef DETECT_OS_DRAGONFLY
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -60,1 +60,4 @@
+-#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
++#elif DETECT_OS_CYKOS
++#  include <sys/sysinfo.h>
++#  include <unistd.h>
++#elif DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
+@@ -287,1 +290,1 @@
+-#if DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
++#if DETECT_OS_CYKOS || DETECT_OS_LINUX || DETECT_OS_CYGWIN || DETECT_OS_SOLARIS || DETECT_OS_HURD || DETECT_OS_MANAGARM
+@@ -367,1 +370,7 @@
+-#elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
++#elif DETECT_OS_CYKOS
++   struct sysinfo info;
++   if (sysinfo(&info) != 0)
++      return false;
++   *size = (uint64_t)info.freeram * (uint64_t)info.mem_unit;
++   return true;
++#elif DETECT_OS_OPENBSD || DETECT_OS_FREEBSD
+--- a/src/util/os_memory_fd.c
++++ b/src/util/os_memory_fd.c
+@@ -130,1 +130,1 @@
+-#if defined(HAVE_MEMFD_CREATE) || DETECT_OS_ANDROID
++#if (defined(HAVE_MEMFD_CREATE) && !DETECT_OS_CYKOS) || DETECT_OS_ANDROID
+--- a/meson.build
++++ b/meson.build
+@@ -579,1 +579,1 @@
+-with_dri2 = (with_dri or with_any_vk) and (with_dri_platform == 'drm' or with_dri_platform == 'apple')
++with_dri2 = (with_dri or with_any_vk) and (with_dri_platform == 'drm' or with_dri_platform == 'apple' or host_machine.system() == 'cykos')
+--- a/meson.build
++++ b/meson.build
+@@ -1609,8 +1609,10 @@
+-if host_machine.system() == 'windows'
+-  dep_regex = meson.get_compiler('c').find_library('regex', required : false)
+-  if not dep_regex.found()
+-    dep_regex = declare_dependency(compile_args : ['-DNO_REGEX'])
+-  endif
+-else
+-  dep_regex = null_dep
+-endif
++if not cc.has_header('regex.h')
++  dep_regex = declare_dependency(compile_args : ['-DNO_REGEX'])
++elif host_machine.system() == 'windows'
++  dep_regex = meson.get_compiler('c').find_library('regex', required : false)
++  if not dep_regex.found()
++    dep_regex = declare_dependency(compile_args : ['-DNO_REGEX'])
++  endif
++else
++  dep_regex = null_dep
++endif
