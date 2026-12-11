@@ -6,7 +6,8 @@
  * are entered, images open in the image viewer, programs (.bin) run, and
  * other files open in the text editor. Backspace goes up. The toolbar has
  * Up, Home, New folder, Delete (press twice), and Terminal, which opens a
- * terminal in the folder shown; the path can be typed. */
+ * terminal in the folder shown; the path can be typed (Ctrl+L). The desktop
+ * bar's File and Edit menus have the same commands. */
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -18,10 +19,12 @@
 
 #include <cykui.h>
 
-#define FOLDER GFX_RGB(84, 136, 220)
-#define IMAGE GFX_RGB(80, 176, 110)
-#define PROGRAM GFX_RGB(226, 150, 60)
-#define DOCUMENT GFX_RGB(160, 166, 180)
+CYKWIN_APP("Files", "Accessories", ""); /* for the Home menu (cykwin.h) */
+
+#define FOLDER GFX_RGB(240, 204, 80)
+#define IMAGE GFX_RGB(0, 128, 128)
+#define PROGRAM GFX_RGB(0, 0, 128)
+#define DOCUMENT GFX_RGB(255, 255, 255)
 
 static cykwin_conn_t* conn;
 static ui_window_t* win;
@@ -48,6 +51,17 @@ static int is_image(const char* name) {
     return !strcasecmp(e, "png") || !strcasecmp(e, "jpg") || !strcasecmp(e, "jpeg") || !strcasecmp(e, "webp") ||
            !strcasecmp(e, "bmp");
 }
+
+/* Video and sound files, which the FFmpeg port's player (cykplay) opens. */
+static int is_media(const char* name) {
+    static const char* const MEDIA[] = { "mp4", "m4v", "mkv", "webm", "mov", "avi", "mpg", "mpeg", "ogv", "ogg",
+                                         "opus", "mp3", "flac", "wav", "m4a", "aac" };
+    const char* e = extension(name);
+    for (size_t i = 0; i < sizeof(MEDIA) / sizeof(MEDIA[0]); i++)
+        if (!strcasecmp(e, MEDIA[i])) return 1;
+    return 0;
+}
+#define PLAYER "/usr/bin/cykplay"
 
 static int is_program(const char* name) { return !strcasecmp(extension(name), "bin"); }
 
@@ -174,6 +188,7 @@ static void open_entry(ui_widget_t* l, void* data) {
     }
     char* argv[3] = { 0, full, 0 };
     if (is_image(entries[i].name)) argv[0] = "/usr/bin/cykview.bin";
+    else if (is_media(entries[i].name) && access(PLAYER, X_OK) == 0) argv[0] = PLAYER;
     else if (is_program(entries[i].name)) argv[0] = full, argv[1] = 0;
     else argv[0] = "/usr/bin/cykedit.bin";
     if (chdir(cwd) < 0) { /* programs start in the folder shown */
@@ -276,6 +291,46 @@ static int keys(ui_window_t* w, const cykwin_event_t* ev, void* data) {
     return 0;
 }
 
+/* The bar's menus. */
+enum { MENU_OPEN = 1, MENU_NEW_FOLDER, MENU_TERMINAL, MENU_REFRESH, MENU_UP, MENU_HOME, MENU_DELETE, MENU_LOCATION };
+
+static const cykwin_menu_item_t MENU[] = {
+    { "File", MENU_OPEN, "Open", "Enter", 0 },
+    { "File", MENU_NEW_FOLDER, "New Folder", 0, 0 },
+    { "File", MENU_TERMINAL, "Terminal Here", 0, 0 },
+    { "File", 0, "", 0, CYKWIN_MENU_SEPARATOR },
+    { "File", MENU_UP, "Up", "Backspace", 0 },
+    { "File", MENU_HOME, "Home Folder", 0, 0 },
+    { "File", MENU_REFRESH, "Refresh", "F5", 0 },
+    { "Edit", MENU_DELETE, "Delete", "Delete", 0 },
+    { "Edit", 0, "", 0, CYKWIN_MENU_SEPARATOR },
+    { "Edit", MENU_LOCATION, "Type a Location", "Ctrl+L", 0 },
+};
+
+static void on_menu(ui_window_t* w, unsigned int id, void* data) {
+    cykwin_event_t key;
+    memset(&key, 0, sizeof key);
+    key.type = CYKWIN_EVENT_KEY;
+    key.value = 1;
+    switch (id) {
+    case MENU_OPEN: open_entry(list, 0); break;
+    case MENU_NEW_FOLDER: make_folder(newdir, 0); break;
+    case MENU_TERMINAL: open_terminal(term, 0); break;
+    case MENU_UP: go_up(up, 0); break;
+    case MENU_HOME: go_home(home, 0); break;
+    case MENU_DELETE: delete_selected(del, 0); break;
+    case MENU_REFRESH:
+        key.key = CYK_KEY_F5;
+        keys(w, &key, data);
+        break;
+    case MENU_LOCATION:
+        key.key = CYK_KEY_L;
+        key.modifiers = CYK_MOD_CTRL;
+        keys(w, &key, data);
+        break;
+    }
+}
+
 static void layout(ui_window_t* w, int width, int height, void* data) {
     (void)w, (void)data;
     int x = 8, y = 8, h = 28;
@@ -315,6 +370,7 @@ int main(int argc, char** argv) {
     cykwin_window_set_size_limits(ui_window_cykwin(win), 520, 240, 0, 0);
     ui_window_set_layout(win, layout, 0);
     ui_window_set_keys(win, keys, 0);
+    ui_window_set_menu(win, MENU, (int)(sizeof MENU / sizeof MENU[0]), on_menu, 0);
     char start[512];
     if (argc > 1) snprintf(start, sizeof(start), "%s", argv[1]);
     else if (h && *h) snprintf(start, sizeof(start), "%s", h);

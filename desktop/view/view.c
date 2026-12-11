@@ -5,7 +5,8 @@
  * Shows PNG, JPEG, WebP and BMP images, fitted to the window or zoomed.
  * Left and Right (or the toolbar) go through the other images in the same
  * folder; + and - (or the wheel) zoom, 0 fits the window, 1 shows actual
- * size; dragging moves a zoomed image. */
+ * size; dragging moves a zoomed image. The desktop bar's File and Settings
+ * menus have the same commands. */
 #include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
@@ -14,6 +15,8 @@
 #include <strings.h>
 
 #include <cykui.h>
+
+CYKWIN_APP("Image Viewer", "Graphics", ""); /* for the Home menu (cykwin.h) */
 
 static cykwin_conn_t* conn;
 static ui_window_t* win;
@@ -104,11 +107,11 @@ static void neighbour(int dir) {
 
 static void draw(ui_widget_t* g, gfx_surface_t* s, void* data) {
     (void)g, (void)data;
-    gfx_clear(s, GFX_RGB(40, 42, 50));
+    gfx_clear(s, UI_BACKGROUND);
     if (!image) {
         const char* msg = path[0] ? "This file is not an image CykOS can read." : "Open an image from the Files program.";
         int w = (int)strlen(msg) * gfx_font_width(ui_font());
-        gfx_draw_text(s, ui_font(), (s->width - w) / 2, s->height / 2 - 8, msg, GFX_RGB(200, 204, 214));
+        gfx_draw_text(s, ui_font(), (s->width - w) / 2, s->height / 2 - 8, msg, UI_TEXT_DIM);
         return;
     }
     int z = effective_zoom();
@@ -206,6 +209,31 @@ static int keys(ui_window_t* w, const cykwin_event_t* ev, void* data) {
     return 0;
 }
 
+/* The bar's menus. */
+enum { MENU_PREV = 1, MENU_NEXT, MENU_FIT, MENU_ACTUAL, MENU_IN, MENU_OUT };
+
+static const cykwin_menu_item_t MENU[] = {
+    { "File", MENU_PREV, "Previous Image", "Left", 0 },
+    { "File", MENU_NEXT, "Next Image", "Right", 0 },
+    { "Settings", MENU_FIT, "Fit to Window", "0", 0 },
+    { "Settings", MENU_ACTUAL, "Actual Size", "1", 0 },
+    { "Settings", 0, "", 0, CYKWIN_MENU_SEPARATOR },
+    { "Settings", MENU_IN, "Zoom In", "+", 0 },
+    { "Settings", MENU_OUT, "Zoom Out", "-", 0 },
+};
+
+static void on_menu(ui_window_t* w, unsigned int id, void* data) {
+    (void)w, (void)data;
+    switch (id) {
+    case MENU_PREV: on_prev(0, 0); break;
+    case MENU_NEXT: on_next(0, 0); break;
+    case MENU_FIT: on_fit(0, 0); break;
+    case MENU_ACTUAL: on_actual(0, 0); break;
+    case MENU_IN: on_in(0, 0); break;
+    case MENU_OUT: on_out(0, 0); break;
+    }
+}
+
 static void layout(ui_window_t* w, int width, int height, void* data) {
     (void)w, (void)data;
     ui_set_rect(prev_b, gfx_rect(8, 8, 40, 28));
@@ -250,6 +278,7 @@ int main(int argc, char** argv) {
     cykwin_window_set_size_limits(ui_window_cykwin(win), 420, 200, 0, 0);
     ui_window_set_layout(win, layout, 0);
     ui_window_set_keys(win, keys, 0);
+    ui_window_set_menu(win, MENU, (int)(sizeof MENU / sizeof MENU[0]), on_menu, 0);
     if (argc > 1) {
         gfx_surface_destroy(first);
         load(argv[1]);

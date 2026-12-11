@@ -98,6 +98,9 @@ static int g_ready;
 static int g_running;
 static int g_app_stream;              /* an application has the stream open */
 static unsigned int g_write_pos;
+/* Nothing written since the stream started or last ran dry: the ring holds
+ * only the silent lead, so the stream API reports nothing queued. */
+static int g_stream_empty;
 static unsigned int g_last_pos;
 static unsigned int g_last_poll_ms;
 static unsigned int g_volume = 80;    /* 0-100 */
@@ -507,6 +510,7 @@ static void start_dma(void) {
     g_running = 1;
     g_last_pos = dma_position();
     g_write_pos = (g_last_pos + HDA_LEAD_BYTES) % HDA_BUFFER_BYTES;
+    g_stream_empty = 1;
     g_last_poll_ms = idt_get_millis();
 }
 
@@ -533,6 +537,7 @@ static void hda_update(void) {
     if (played > queued || estimated > queued + HDA_BUFFER_BYTES / 8u) {
         memset(g_buffer, 0, HDA_BUFFER_BYTES);
         g_write_pos = (pos + HDA_LEAD_BYTES) % HDA_BUFFER_BYTES;
+        g_stream_empty = 1;
     } else {
         zero_ring(g_last_pos, pos);
     }
@@ -564,6 +569,7 @@ static unsigned int write_frames(const short* samples, unsigned int bytes) {
         if (++index == ring_samples) index = 0;
     }
     g_write_pos = (g_write_pos + bytes) % HDA_BUFFER_BYTES;
+    if (bytes) g_stream_empty = 0;
     return bytes;
 }
 
@@ -603,7 +609,7 @@ static int hda_stream_write(const void* frames, unsigned int bytes) {
 static int hda_stream_queued(void) {
     if (!g_ready || !g_running) return 0;
     hda_update();
-    return (int)queued_bytes();
+    return g_stream_empty ? 0 : (int)queued_bytes();
 }
 
 static void hda_stream_close(void) {

@@ -55,6 +55,7 @@ static unsigned short g_ext2_sector[256];
 static unsigned short g_ext2_block[EXT2_BLOCK_SIZE / 2];
 static unsigned short g_ext2_indirect[EXT2_BLOCK_SIZE / 2] __attribute__((aligned(4)));
 static unsigned short g_ext2_indirect2[EXT2_BLOCK_SIZE / 2] __attribute__((aligned(4)));
+static unsigned short g_ext2_indirect3[EXT2_BLOCK_SIZE / 2] __attribute__((aligned(4)));
 static unsigned short g_ext2_dir_block[EXT2_BLOCK_SIZE / 2];
 static unsigned short g_ext2_bitmap[EXT2_BLOCK_SIZE / 2];
 static unsigned short g_ext2_cd_block[2048 / 2] __attribute__((aligned(4)));
@@ -521,118 +522,169 @@ static int ext2_initialize_inode(unsigned int number, const ext2_inode_t* inode)
     return ext2_write_block(block, g_ext2_block);
 }
 
+/* Block numbers per indirect block, and the logical blocks that the tree
+ * under inode->block[11 + depth] covers for depth 1 (single), 2 (double) and
+ * 3 (triple indirect). With 1 KiB blocks triple indirection reaches 16 GiB,
+ * past the 4 GiB a 32-bit i_size can describe. */
+#define EXT2_PER_BLOCK (EXT2_BLOCK_SIZE / 4u)
+#define EXT2_MAX_DEPTH 3u
+
+static unsigned int ext2_span(unsigned int depth) {
+    unsigned int span = 1;
+    while (depth--) span *= EXT2_PER_BLOCK;
+    return span;
+}
+
+/* One table buffer per indirection depth, so walking a tree recursively never
+ * overwrites a parent's table. ext2_alloc_block/ext2_free_block use only
+ * g_ext2_bitmap and g_ext2_block. */
+static unsigned int* ext2_level_buffer(unsigned int depth) {
+    if (depth == 1) return (unsigned int*)g_ext2_indirect2;
+    if (depth == 2) return (unsigned int*)g_ext2_indirect;
+    return (unsigned int*)g_ext2_indirect3;
+}
+
+/* Splits a logical block past the 12 direct ones into the depth of the tree
+ * that holds it and its index inside that tree; 0 if beyond triple. */
+static unsigned int ext2_tree_of(unsigned int logical, unsigned int* index) {
+    logical -= 12;
+    for (unsigned int depth = 1; depth <= EXT2_MAX_DEPTH; depth++) {
+        unsigned int span = ext2_span(depth);
+        if (logical < span) {
+            *index = logical;
+            return depth;
+        }
+        logical -= span;
+    }
+    return 0;
+}
+
 static unsigned int ext2_data_block(const ext2_inode_t* inode, unsigned int logical) {
     if (logical < 12) return inode->block[logical];
-    logical -= 12;
-    if (logical < EXT2_BLOCK_SIZE / 4) {
-        unsigned int indirect = inode->block[12];
-        if (!indirect || ext2_read_block(indirect, g_ext2_indirect) != 0) return 0;
-        return ((unsigned int*)g_ext2_indirect)[logical];
+    unsigned int index;
+    unsigned int depth = ext2_tree_of(logical, &index);
+    if (!depth) return 0;
+    unsigned int block = inode->block[11 + depth];
+    while (depth) {
+        if (!block || ext2_read_block(block, g_ext2_indirect) != 0) return 0;
+        unsigned int span = ext2_span(--depth);
+        block = ((unsigned int*)g_ext2_indirect)[index / span];
+        index %= span;
     }
-    logical -= EXT2_BLOCK_SIZE / 4;
-    if (logical < (EXT2_BLOCK_SIZE / 4) * (EXT2_BLOCK_SIZE / 4)) {
-        unsigned int indirect = inode->block[13];
-        if (!indirect || ext2_read_block(indirect, g_ext2_indirect) != 0) return 0;
-        unsigned int second = ((unsigned int*)g_ext2_indirect)[logical / (EXT2_BLOCK_SIZE / 4)];
-        if (!second || ext2_read_block(second, g_ext2_block) != 0) return 0;
-        return ((unsigned int*)g_ext2_block)[logical % (EXT2_BLOCK_SIZE / 4)];
+    return block;
+}
+
+/* Frees the blocks of the tree rooted at *slot (depth levels of indirect
+ * blocks above the data; 0 is a data block) whose index inside the tree is
+ * >= first, and the indirect blocks left empty. Clears *slot and sets
+ * *cleared when the whole tree went away. */
+static int ext2_free_tree(ext2_inode_t* inode, unsigned int* slot, unsigned int depth,
+                          unsigned int first, int* cleared) {
+    if (!*slot) return 0;
+    if (depth > 0) {
+        unsigned int* table = ext2_level_buffer(depth);
+        unsigned int child_span = ext2_span(depth - 1);
+        int left = 0, changed = 0;
+        if (ext2_read_block(*slot, table) != 0) return -1;
+        for (unsigned int i = 0; i < EXT2_PER_BLOCK; i++) {
+            if (!table[i]) continue;
+            unsigned int lo = i * child_span;
+            if (lo + child_span <= first) {
+                left = 1;
+                continue;
+            }
+            int child_cleared = 0;
+            if (ext2_free_tree(inode, &table[i], depth - 1, first > lo ? first - lo : 0,
+                               &child_cleared) != 0) return -1;
+            if (child_cleared) changed = 1;
+            if (table[i]) left = 1;
+        }
+        if (left) {
+            if (changed && ext2_write_block(*slot, table) != 0) return -1;
+            return 0;
+        }
+    } else if (first > 0) {
+        return 0;
+    }
+    if (ext2_free_block(*slot) != 0) return -1;
+    *slot = 0;
+    inode->blocks -= 2;
+    *cleared = 1;
+    return 0;
+}
+
+/* Frees the data blocks at logical index >= keep and any indirect block left
+ * empty. Updates inode->block[] and inode->blocks; the caller stores it. */
+static int ext2_free_blocks_from(ext2_inode_t* inode, unsigned int keep) {
+    for (unsigned int i = keep; i < 12; i++) {
+        if (!inode->block[i]) continue;
+        if (ext2_free_block(inode->block[i]) != 0) return -1;
+        inode->block[i] = 0;
+        inode->blocks -= 2;
+    }
+    unsigned int base = 12;
+    for (unsigned int depth = 1; depth <= EXT2_MAX_DEPTH; depth++) {
+        unsigned int span = ext2_span(depth);
+        unsigned int root = inode->block[11 + depth];
+        int cleared = 0;
+        if (keep < base + span &&
+            ext2_free_tree(inode, &root, depth, keep > base ? keep - base : 0, &cleared) != 0) return -1;
+        inode->block[11 + depth] = root;
+        base += span;
     }
     return 0;
 }
 
 static int ext2_free_inode_blocks(const ext2_inode_t* inode) {
-    if (inode->block[14]) return -1;
-    for (unsigned int i = 0; i < 12; i++) {
-        if (inode->block[i] && ext2_free_block(inode->block[i]) != 0) return -1;
+    ext2_inode_t copy = *inode;
+    return ext2_free_blocks_from(&copy, 0);
+}
+
+/* Finds, allocating as needed, the data block at index in the tree rooted at
+ * *slot. Sets *slot_changed when *slot was allocated, so the caller writes
+ * its own table (or the inode) back. A new indirect block is zeroed on disk
+ * before its parent points at it. */
+static int ext2_ensure_in_tree(ext2_inode_t* inode, unsigned int* slot, int* slot_changed,
+                               unsigned int depth, unsigned int index, unsigned int* physical) {
+    int fresh = 0;
+    if (!*slot) {
+        int allocated = depth ? ext2_alloc_block() : ext2_alloc_block_raw(0);
+        if (allocated < 0) return -1;
+        *slot = (unsigned int)allocated;
+        inode->blocks += 2;
+        *slot_changed = 1;
+        fresh = 1;
     }
-    if (inode->block[12]) {
-        if (ext2_read_block(inode->block[12], g_ext2_indirect) != 0) return -1;
-        unsigned int* table = (unsigned int*)g_ext2_indirect;
-        for (unsigned int i = 0; i < EXT2_BLOCK_SIZE / 4; i++) {
-            if (table[i] && ext2_free_block(table[i]) != 0) return -1;
-        }
-        if (ext2_free_block(inode->block[12]) != 0) return -1;
+    if (depth == 0) {
+        *physical = *slot;
+        return 0;
     }
-    if (inode->block[13]) {
-        if (ext2_read_block(inode->block[13], g_ext2_indirect) != 0) return -1;
-        unsigned int* top = (unsigned int*)g_ext2_indirect;
-        for (unsigned int i = 0; i < EXT2_BLOCK_SIZE / 4; i++) {
-            if (!top[i]) continue;
-            if (ext2_read_block(top[i], g_ext2_indirect2) != 0) return -1;
-            unsigned int* bottom = (unsigned int*)g_ext2_indirect2;
-            for (unsigned int j = 0; j < EXT2_BLOCK_SIZE / 4; j++) {
-                if (bottom[j] && ext2_free_block(bottom[j]) != 0) return -1;
-            }
-            if (ext2_free_block(top[i]) != 0) return -1;
-        }
-        if (ext2_free_block(inode->block[13]) != 0) return -1;
+    unsigned int* table = ext2_level_buffer(depth);
+    if (fresh) {
+        memset(table, 0, EXT2_BLOCK_SIZE);
+    } else if (ext2_read_block(*slot, table) != 0) {
+        return -1;
     }
+    unsigned int span = ext2_span(depth - 1);
+    int changed = 0;
+    if (ext2_ensure_in_tree(inode, &table[index / span], &changed, depth - 1, index % span,
+                            physical) != 0) return -1;
+    if (changed && ext2_write_block(*slot, table) != 0) return -1;
     return 0;
 }
 
 static int ext2_ensure_data_block(ext2_inode_t* inode, unsigned int logical, unsigned int* physical) {
-    if (logical < 12) {
-        if (!inode->block[logical]) {
-            int allocated = ext2_alloc_block_raw(0);
-            if (allocated < 0) return -1;
-            inode->block[logical] = (unsigned int)allocated;
-            inode->blocks += 2;
-        }
-        *physical = inode->block[logical];
-        return 0;
+    unsigned int index = 0, depth = 0, slot = logical;
+    if (logical >= 12) {
+        depth = ext2_tree_of(logical, &index);
+        if (!depth) return -1;
+        slot = 11 + depth;
     }
-    logical -= 12;
-    if (logical < EXT2_BLOCK_SIZE / 4) {
-        if (!inode->block[12]) {
-            int allocated = ext2_alloc_block();
-            if (allocated < 0) return -1;
-            inode->block[12] = (unsigned int)allocated;
-            inode->blocks += 2;
-            memset(g_ext2_indirect, 0, EXT2_BLOCK_SIZE);
-        } else if (ext2_read_block(inode->block[12], g_ext2_indirect) != 0) return -1;
-        unsigned int* table = (unsigned int*)g_ext2_indirect;
-        if (!table[logical]) {
-            int allocated = ext2_alloc_block_raw(0);
-            if (allocated < 0) return -1;
-            table[logical] = (unsigned int)allocated;
-            inode->blocks += 2;
-            if (ext2_write_block(inode->block[12], g_ext2_indirect) != 0) return -1;
-        }
-        *physical = table[logical];
-        return 0;
-    }
-    logical -= EXT2_BLOCK_SIZE / 4;
-    if (logical >= (EXT2_BLOCK_SIZE / 4) * (EXT2_BLOCK_SIZE / 4)) return -1;
-    if (!inode->block[13]) {
-        int allocated = ext2_alloc_block();
-        if (allocated < 0) return -1;
-        inode->block[13] = (unsigned int)allocated;
-        inode->blocks += 2;
-        memset(g_ext2_indirect, 0, EXT2_BLOCK_SIZE);
-    } else if (ext2_read_block(inode->block[13], g_ext2_indirect) != 0) return -1;
-    unsigned int* top = (unsigned int*)g_ext2_indirect;
-    unsigned int top_index = logical / (EXT2_BLOCK_SIZE / 4);
-    unsigned int second = top[top_index];
-    if (!second) {
-        int allocated = ext2_alloc_block();
-        if (allocated < 0) return -1;
-        second = (unsigned int)allocated;
-        top[top_index] = second;
-        inode->blocks += 2;
-        if (ext2_write_block(inode->block[13], g_ext2_indirect) != 0) return -1;
-        memset(g_ext2_indirect2, 0, EXT2_BLOCK_SIZE);
-    } else if (ext2_read_block(second, g_ext2_indirect2) != 0) return -1;
-    unsigned int* bottom = (unsigned int*)g_ext2_indirect2;
-    unsigned int bottom_index = logical % (EXT2_BLOCK_SIZE / 4);
-    if (!bottom[bottom_index]) {
-        int allocated = ext2_alloc_block_raw(0);
-        if (allocated < 0) return -1;
-        bottom[bottom_index] = (unsigned int)allocated;
-        inode->blocks += 2;
-        if (ext2_write_block(second, g_ext2_indirect2) != 0) return -1;
-    }
-    *physical = bottom[bottom_index];
-    return 0;
+    unsigned int root = inode->block[slot];
+    int changed = 0;
+    int result = ext2_ensure_in_tree(inode, &root, &changed, depth, index, physical);
+    inode->block[slot] = root;
+    return result;
 }
 
 static int ext2_write_inode_data(ext2_inode_t* inode, const void* data, unsigned int length) {
@@ -1218,84 +1270,6 @@ static int ext2_write_at(const vfs_file_t* file, unsigned int offset, const void
     int result = ext2_write_at_inner(file->first_cluster, offset, (const unsigned char*)data, length);
     int status = ext2_end_update_ex(result < 0 ? -1 : 0, 0);
     return status < 0 ? -1 : result;
-}
-
-/* Frees the data blocks at logical index >= keep and any indirect block left
- * empty. Updates inode->block[] and inode->blocks; the caller stores it. */
-static int ext2_free_blocks_from(ext2_inode_t* inode, unsigned int keep) {
-    const unsigned int per = EXT2_BLOCK_SIZE / 4;
-    if (inode->block[14]) return -1;
-    for (unsigned int i = keep; i < 12; i++) {
-        if (!inode->block[i]) continue;
-        if (ext2_free_block(inode->block[i]) != 0) return -1;
-        inode->block[i] = 0;
-        inode->blocks -= 2;
-    }
-    if (inode->block[12]) {
-        unsigned int first = keep > 12 ? keep - 12 : 0;
-        if (first < per) {
-            if (ext2_read_block(inode->block[12], g_ext2_indirect) != 0) return -1;
-            unsigned int* table = (unsigned int*)g_ext2_indirect;
-            int left = 0, changed = 0;
-            for (unsigned int j = 0; j < per; j++) {
-                if (!table[j]) continue;
-                if (j < first) { left = 1; continue; }
-                if (ext2_free_block(table[j]) != 0) return -1;
-                table[j] = 0;
-                inode->blocks -= 2;
-                changed = 1;
-            }
-            if (!left) {
-                if (ext2_free_block(inode->block[12]) != 0) return -1;
-                inode->block[12] = 0;
-                inode->blocks -= 2;
-            } else if (changed && ext2_write_block(inode->block[12], g_ext2_indirect) != 0) {
-                return -1;
-            }
-        }
-    }
-    if (inode->block[13]) {
-        unsigned int base = 12 + per;
-        unsigned int first = keep > base ? keep - base : 0;
-        if (first < per * per) {
-            if (ext2_read_block(inode->block[13], g_ext2_indirect) != 0) return -1;
-            unsigned int* top = (unsigned int*)g_ext2_indirect;
-            int top_left = 0, top_changed = 0;
-            for (unsigned int i = 0; i < per; i++) {
-                if (!top[i]) continue;
-                unsigned int lo = i * per;
-                if (lo + per <= first) { top_left = 1; continue; }
-                if (ext2_read_block(top[i], g_ext2_indirect2) != 0) return -1;
-                unsigned int* bottom = (unsigned int*)g_ext2_indirect2;
-                int left = 0, changed = 0;
-                for (unsigned int j = 0; j < per; j++) {
-                    if (!bottom[j]) continue;
-                    if (lo + j < first) { left = 1; continue; }
-                    if (ext2_free_block(bottom[j]) != 0) return -1;
-                    bottom[j] = 0;
-                    inode->blocks -= 2;
-                    changed = 1;
-                }
-                if (!left) {
-                    if (ext2_free_block(top[i]) != 0) return -1;
-                    top[i] = 0;
-                    inode->blocks -= 2;
-                    top_changed = 1;
-                } else {
-                    if (changed && ext2_write_block(top[i], g_ext2_indirect2) != 0) return -1;
-                    top_left = 1;
-                }
-            }
-            if (!top_left) {
-                if (ext2_free_block(inode->block[13]) != 0) return -1;
-                inode->block[13] = 0;
-                inode->blocks -= 2;
-            } else if (top_changed && ext2_write_block(inode->block[13], g_ext2_indirect) != 0) {
-                return -1;
-            }
-        }
-    }
-    return 0;
 }
 
 /* Sets a regular file's size. Growing leaves a hole (reads as zeroes);

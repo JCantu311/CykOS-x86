@@ -4,9 +4,20 @@
 #include "paging.h"
 #include "idt.h"
 
-#define SCHED_MAX_TASKS     64
+/* The task table holds every thread of every process. Its size is set at
+ * boot from the RAM the page allocator manages: one task for each
+ * SCHED_RAM_PER_TASK_PAGES pages, between SCHED_TASKS_MIN and
+ * SCHED_TASKS_MAX. The table and each task's kernel stack come from page
+ * frames, not the kernel heap. */
+#define SCHED_TASKS_MIN          64u
+#define SCHED_TASKS_MAX          1024u
+#define SCHED_RAM_PER_TASK_PAGES 1024u   /* 4 MiB */
 #define SCHED_TIME_SLICE_MS 10u
-#define SCHED_STACK_SIZE    16384u
+#define SCHED_STACK_SIZE    16384u   /* a multiple of the page size */
+
+/* The number of task slots (fixed after sched_init). Tables kept per
+ * task or per process elsewhere in the kernel use it as their size. */
+unsigned int sched_task_capacity(void);
 
 typedef enum {
     TASK_UNUSED = 0,
@@ -67,6 +78,10 @@ int sched_pid_alive(unsigned int pid);
 /* Asks every forked user task to end (Ctrl+Alt+Backspace): each one exits
  * with status 137 when it next returns to user mode or waits in the kernel. */
 void sched_kill_user_tasks(void);
+/* The same, sparing process `pid` (0: none) and its threads. */
+void sched_kill_user_tasks_except(unsigned int pid);
+/* How many user tasks besides process `pid`'s are still running. */
+int sched_user_tasks_alive(unsigned int pid);
 /* Asks one forked user task to end with `exit_status` (as above). */
 int sched_kill_task(unsigned int pid, int exit_status);
 /* The exit status the current task was asked to end with, or 0. */

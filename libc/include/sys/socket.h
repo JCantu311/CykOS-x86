@@ -117,7 +117,10 @@ struct ucred {
 #define SHUT_WR   1
 #define SHUT_RDWR 2
 
-#define SOMAXCONN 8
+/* The largest backlog listen() takes (as on Linux). The kernel clamps it
+ * to each socket type's own queue limit; programs such as GLib also use it
+ * as the upper bound of a backlog setting whose default is 10. */
+#define SOMAXCONN 4096
 
 #ifdef __cplusplus
 extern "C" {

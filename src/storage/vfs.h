@@ -39,6 +39,9 @@ struct vfs_driver {
 };
 
 int vfs_register_driver(const vfs_driver_t* driver);
+/* `hook` hears of every file about to be written, truncated, replaced,
+ * renamed or deleted through the VFS (the kernel's file cache). */
+void vfs_set_change_hook(void (*hook)(const vfs_file_t* file));
 int vfs_mount_root(void);
 const char* vfs_current_driver(void);
 int vfs_find_file(const char* path, vfs_file_t* out_file);
@@ -50,6 +53,10 @@ int vfs_can_write_at(const vfs_file_t* file);
 int vfs_write_at(const vfs_file_t* file, unsigned int offset, const void* data, unsigned int length);
 /* Flushes writes that write_at left in the drive's cache (close, shutdown). */
 int vfs_sync(void);
+/* Syncs when write_at data has waited a few seconds: call it from places
+ * that run often and may do disk I/O (system call entry, the shell's idle
+ * loop). */
+void vfs_writeback_poll(void);
 /* Sets a file's size; the caller has checked write permission. */
 int vfs_truncate(const char* path, unsigned int length);
 int vfs_delete_file(const char* path);

@@ -13,6 +13,8 @@
 
 #include <cykui.h>
 
+CYKWIN_APP("Settings", "System", ""); /* for the Home menu (cykwin.h) */
+
 #define CONFIG "/etc/cykde/session.conf"
 #define WALLPAPERS "/usr/share/wallpapers"
 #define TERMINAL "/usr/bin/cykterm.bin"
@@ -34,7 +36,7 @@ static ui_widget_t *mode_label, *modes, *wall_label, *walls, *preview, *boot_che
 static char lines[MAX_LINES][256];
 static int line_count;
 static int cur_mode = 6;
-static char cur_wallpaper[256] = WALLPAPERS "/default.jpg";
+static char cur_wallpaper[256] = "cykde";
 static gfx_surface_t* thumb;
 static char thumb_path[256];
 
@@ -110,6 +112,29 @@ static int save_config(void) {
     return fclose(f);
 }
 
+/* The CykDE wallpaper, the one-bit logo and patterns of CykOS-65, then plain colours, offered
+ * besides the images. List values: a pattern is -(index + 1), a colour is
+ * colour + 1, an image 0. */
+static const struct {
+    const char* name;
+    const char* value;
+} PATTERNS[] = {
+    { "CykDE (default)", "cykde" },       { "CykOS logo, one-bit", "logo:gray" },
+    { "Gray pattern", "pattern:gray" },
+    { "Light gray pattern", "pattern:ltgray" },
+    { "Dark gray pattern", "pattern:dkgray" }, { "Sparse dots", "pattern:light" },
+    { "Bricks", "pattern:FF808080FF080808" }, { "Diagonal lines", "pattern:8040201008040201" },
+    { "White", "pattern:white" },        { "Black", "pattern:black" },
+};
+#define PATTERN_COUNT ((int)(sizeof(PATTERNS) / sizeof(PATTERNS[0])))
+static const struct {
+    const char* name;
+    unsigned int rgb;
+} COLOURS[] = {
+    { "Teal", 0x008080 }, { "Navy", 0x000080 }, { "Slate", 0x3A6EA5 }, { "Olive", 0x808000 },
+};
+#define COLOUR_COUNT ((int)(sizeof(COLOURS) / sizeof(COLOURS[0])))
+
 static const char* selected_wallpaper(void) {
     int i = ui_list_selected(walls);
     return i >= 0 ? ui_list_text(walls, i) : 0;
@@ -117,8 +142,11 @@ static const char* selected_wallpaper(void) {
 
 static void wallpaper_path(char* out, size_t size) {
     const char* name = selected_wallpaper();
-    if (!name) snprintf(out, size, "%s", cur_wallpaper);
-    else if (name[0] == '/') snprintf(out, size, "%s", name);
+    long colour = ui_list_value(walls, ui_list_selected(walls));
+    if (name && colour < 0) snprintf(out, size, "%s", PATTERNS[-colour - 1].value);
+    else if (name && colour) snprintf(out, size, "#%06lX", (unsigned long)(colour - 1));
+    else if (!name) snprintf(out, size, "%s", cur_wallpaper);
+    else if (name[0] == '/' || name[0] == '#') snprintf(out, size, "%s", name);
     else snprintf(out, size, WALLPAPERS "/%s", name);
 }
 
@@ -128,12 +156,39 @@ static void draw_preview(ui_widget_t* g, gfx_surface_t* s, void* data) {
     wallpaper_path(p, sizeof(p));
     if (strcmp(p, thumb_path)) {
         gfx_surface_destroy(thumb);
-        thumb = gfx_image_load(p);
+        thumb = p[0] == '#' || !strncmp(p, "pattern:", 8) || !strncmp(p, "logo:", 5) || !strcmp(p, "cykde")
+                    ? 0 : gfx_image_load(p);
         snprintf(thumb_path, sizeof(thumb_path), "%s", p);
     }
-    gfx_fill_rounded_rect(s, gfx_rect(0, 0, s->width, s->height), 6, GFX_RGB(40, 42, 50));
+    gfx_fill_rect(s, gfx_rect(0, 0, s->width, s->height), GFX_WHITE);
+    gfx_draw_rect(s, gfx_rect(0, 0, s->width, s->height), 1, GFX_THEME_BORDER_STRONG);
+    gfx_pattern_t pattern;
+    if (!strcmp(p, "cykde")) { /* a small version of the server's drawing */
+        gfx_rect_t in = gfx_rect(4, 4, s->width - 8, s->height - 8);
+        gfx_fill_gradient(s, in, GFX_RGB(20, 29, 52), GFX_RGB(41, 72, 124), GFX_GRADIENT_VERTICAL);
+        int m = GFX_CYKOS_MARK_SIZE, x = in.x + in.w - m - 16, y = in.y + in.h - m - 16;
+        gfx_fill_rounded_rect(s, gfx_rect(x - 5, y - 5, m + 10, m + 10), 5, GFX_WHITE);
+        gfx_draw_cykos_mark_colour(s, x, y, 1, GFX_THEME_INK);
+        return;
+    }
+    if (!strncmp(p, "pattern:", 8) && gfx_pattern_parse(p + 8, &pattern)) {
+        gfx_fill_pattern(s, gfx_rect(4, 4, s->width - 8, s->height - 8), pattern, GFX_BLACK, GFX_WHITE);
+        return;
+    }
+    if (!strncmp(p, "logo:", 5) && gfx_pattern_parse(p + 5, &pattern)) {
+        gfx_fill_pattern(s, gfx_rect(4, 4, s->width - 8, s->height - 8), pattern, GFX_BLACK, GFX_WHITE);
+        int m = GFX_CYKOS_MARK_SIZE, x = (s->width - m) / 2 - 3, y = (s->height - m) / 2 - 3;
+        gfx_draw_round_box(s, gfx_rect(x, y, m + 6, m + 6), 3, 1, GFX_BLACK, GFX_WHITE);
+        gfx_draw_cykos_mark(s, x + 3, y + 3, 1, GFX_BLACK);
+        return;
+    }
+    if (p[0] == '#') {
+        unsigned long v = strtoul(p + 1, 0, 16);
+        gfx_fill_rect(s, gfx_rect(4, 4, s->width - 8, s->height - 8), GFX_RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF));
+        return;
+    }
     if (!thumb) {
-        gfx_draw_text(s, ui_font(), 12, s->height / 2 - 8, "(cannot read the image)", GFX_RGB(220, 220, 230));
+        gfx_draw_text(s, ui_font(), 12, s->height / 2 - 8, "(cannot read the image)", UI_TEXT_DIM);
         return;
     }
     /* Crop to the preview's shape, as the server does for the screen. */
@@ -191,19 +246,34 @@ static void close_window(ui_widget_t* b, void* data) {
     ui_quit();
 }
 
+/* The bar's File menu. */
+enum { MENU_APPLY = 1 };
+static const cykwin_menu_item_t MENU[] = {
+    { "File", MENU_APPLY, "Apply", 0, 0 },
+};
+
+static void on_menu(ui_window_t* w, unsigned int id, void* data) {
+    (void)w, (void)data;
+    if (id == MENU_APPLY) apply(apply_b, 0);
+}
+
 static void layout(ui_window_t* w, int width, int height, void* data) {
     (void)w, (void)data;
-    int col = (width - 24) / 2;
-    ui_set_rect(mode_label, gfx_rect(12, 10, col, 22));
-    ui_set_rect(modes, gfx_rect(12, 34, col, MODE_COUNT * 22 + 6));
-    ui_set_rect(boot_check, gfx_rect(12, 34 + MODE_COUNT * 22 + 18, col, 22));
-    ui_set_rect(term_check, gfx_rect(12, 34 + MODE_COUNT * 22 + 46, col, 22));
-    ui_set_rect(wall_label, gfx_rect(24 + col, 10, col - 12, 22));
-    ui_set_rect(walls, gfx_rect(24 + col, 34, col - 12, 5 * 22 + 6));
-    ui_set_rect(preview, gfx_rect(24 + col, 34 + 5 * 22 + 14, col - 12, height - (34 + 5 * 22 + 14) - 56));
-    ui_set_rect(note, gfx_rect(12, height - 40, width - 200, 28));
-    ui_set_rect(apply_b, gfx_rect(width - 184, height - 42, 84, 30));
-    ui_set_rect(close_b, gfx_rect(width - 94, height - 42, 82, 30));
+    int col = (width - 36) / 2;
+    int list_h = MODE_COUNT * 18 + 6;
+    ui_set_rect(mode_label, gfx_rect(12, 8, col, 24 + list_h + 12));
+    ui_set_rect(modes, gfx_rect(22, 30, col - 20, list_h));
+    int y = 8 + 24 + list_h + 12 + 12;
+    ui_set_rect(boot_check, gfx_rect(16, y, col, 22));
+    ui_set_rect(term_check, gfx_rect(16, y + 26, col, 22));
+    int gx = 24 + col, gh = height - 8 - 52;
+    ui_set_rect(wall_label, gfx_rect(gx, 8, col, gh));
+    ui_set_rect(walls, gfx_rect(gx + 10, 30, col - 20, 5 * 18 + 6));
+    int py = 30 + 5 * 18 + 6 + 8;
+    ui_set_rect(preview, gfx_rect(gx + 10, py, col - 20, 8 + gh - py - 10));
+    ui_set_rect(note, gfx_rect(12, height - 38, width - 200, 24));
+    ui_set_rect(apply_b, gfx_rect(width - 176, height - 38, 75, 23));
+    ui_set_rect(close_b, gfx_rect(width - 91, height - 38, 75, 23));
 }
 
 int main(void) {
@@ -216,7 +286,7 @@ int main(void) {
     load_config(&boot, &terminal);
     win = ui_window_create(conn, "Settings", 600, 420, CYKWIN_WINDOW_FIXED_SIZE);
     if (!win) return 1;
-    mode_label = ui_label(win, "Screen resolution");
+    mode_label = ui_group(win, "Screen resolution");
     modes = ui_list(win, 0, 0, 0);
     for (int i = 0; i < MODE_COUNT; i++) {
         ui_list_add(modes, MODES[i].name, 0, MODES[i].mode);
@@ -224,12 +294,29 @@ int main(void) {
     }
     boot_check = ui_checkbox(win, "Start the desktop when I log in", boot, 0, 0);
     term_check = ui_checkbox(win, "Open a terminal with the desktop", terminal, 0, 0);
-    wall_label = ui_label(win, "Wallpaper");
+    wall_label = ui_group(win, "Wallpaper");
     walls = ui_list(win, wallpaper_chosen, apply, 0);
     DIR* d = opendir(WALLPAPERS);
     const char* current = strrchr(cur_wallpaper, '/');
     current = current ? current + 1 : cur_wallpaper;
     int found = 0;
+    for (int i = 0; i < PATTERN_COUNT; i++) {
+        int k = ui_list_add(walls, PATTERNS[i].name, 0, -(long)(i + 1));
+        if (!strcasecmp(PATTERNS[i].value, cur_wallpaper)) {
+            ui_list_select(walls, k);
+            found = 1;
+        }
+    }
+    for (int i = 0; i < COLOUR_COUNT; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "#%06X", COLOURS[i].rgb);
+        unsigned int c = COLOURS[i].rgb;
+        int k = ui_list_add(walls, COLOURS[i].name, GFX_RGB(c >> 16, (c >> 8) & 0xFF, c & 0xFF), (long)c + 1);
+        if (!strcasecmp(name, cur_wallpaper)) {
+            ui_list_select(walls, k);
+            found = 1;
+        }
+    }
     if (d) {
         struct dirent* de;
         while ((de = readdir(d))) {
@@ -252,6 +339,7 @@ int main(void) {
     apply_b = ui_button(win, "Apply", apply, 0);
     close_b = ui_button(win, "Close", close_window, 0);
     ui_window_set_layout(win, layout, 0);
+    ui_window_set_menu(win, MENU, (int)(sizeof MENU / sizeof MENU[0]), on_menu, 0);
     ui_focus(modes);
     int r = ui_run(conn);
     cykwin_disconnect(conn);

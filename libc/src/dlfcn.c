@@ -19,11 +19,50 @@ typedef struct {
     size_t allocation_size;
 } cykos_tls_block_t;
 
+/* A thread's library TLS blocks by slot (module id - BASE), in mmap'd
+ * memory that grows when a library with a higher id needs a block. */
 typedef struct {
-    cykos_tls_block_t blocks[CYKOS_TLS_MAX_DSO_MODULES];
+    size_t mapped;              /* bytes of this mapping */
+    unsigned int count;         /* blocks[] entries */
+    cykos_tls_block_t blocks[];
 } cykos_tls_dtv_t;
 
-void* cykos_tls_get_addr(const cykos_tls_index_t* index) __asm__("___tls_get_addr");
+/* The thread's vector with room for `slot`, grown (copied) when needed. */
+static cykos_tls_dtv_t* cykos_tls_dtv(unsigned int* tcb, unsigned int slot) {
+    cykos_tls_dtv_t* dtv = (cykos_tls_dtv_t*)tcb[8];
+    if (dtv && slot < dtv->count) return dtv;
+    size_t need = sizeof(cykos_tls_dtv_t) + ((size_t)slot + 1u) * sizeof(cykos_tls_block_t);
+    size_t mapped = dtv ? dtv->mapped * 2u : 4096u;
+    while (mapped < need) mapped *= 2u;
+    cykos_tls_dtv_t* bigger = (cykos_tls_dtv_t*)mmap(NULL, mapped, PROT_READ | PROT_WRITE,
+                                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (bigger == MAP_FAILED) return (cykos_tls_dtv_t*)0;
+    memset(bigger, 0, mapped);
+    if (dtv) {
+        memcpy(bigger->blocks, dtv->blocks, dtv->count * sizeof(cykos_tls_block_t));
+        munmap(dtv, dtv->mapped);
+    }
+    bigger->mapped = mapped;
+    bigger->count = (unsigned int)((mapped - sizeof(cykos_tls_dtv_t)) / sizeof(cykos_tls_block_t));
+    tcb[8] = (unsigned int)bigger;
+    return bigger;
+}
+
+/* The i386 TLS ABI has two entry points: ___tls_get_addr (three
+ * underscores), which GCC's general-dynamic code calls with the tls_index
+ * pointer in %eax, and __tls_get_addr, which takes it on the stack. */
+static void* cykos_tls_get_addr(const cykos_tls_index_t* index);
+__attribute__((regparm(1))) void* cykos_tls_get_addr_regparm(const cykos_tls_index_t* index)
+    __asm__("___tls_get_addr");
+void* __tls_get_addr(const cykos_tls_index_t* index);
+
+__attribute__((regparm(1))) void* cykos_tls_get_addr_regparm(const cykos_tls_index_t* index) {
+    return cykos_tls_get_addr(index);
+}
+
+void* __tls_get_addr(const cykos_tls_index_t* index) {
+    return cykos_tls_get_addr(index);
+}
 
 static unsigned int* cykos_tls_current_tcb(void) {
     unsigned int* tcb;
@@ -31,7 +70,7 @@ static unsigned int* cykos_tls_current_tcb(void) {
     return tcb;
 }
 
-void* cykos_tls_get_addr(const cykos_tls_index_t* index) {
+static void* cykos_tls_get_addr(const cykos_tls_index_t* index) {
     if (!index) return (void*)0;
     unsigned int* tcb = cykos_tls_current_tcb();
     if (!tcb) return (void*)0;
@@ -44,19 +83,10 @@ void* cykos_tls_get_addr(const cykos_tls_index_t* index) {
         return (unsigned char*)tcb - size + index->offset;
     }
 
-    if (index->module < CYKOS_TLS_DSO_MODULE_BASE ||
-        index->module >= CYKOS_TLS_DSO_MODULE_BASE + CYKOS_TLS_MAX_DSO_MODULES) {
-        return (void*)0;
-    }
+    if (index->module < CYKOS_TLS_DSO_MODULE_BASE) return (void*)0;
     unsigned int slot = index->module - CYKOS_TLS_DSO_MODULE_BASE;
-    cykos_tls_dtv_t* dtv = (cykos_tls_dtv_t*)tcb[8];
-    if (!dtv) {
-        dtv = (cykos_tls_dtv_t*)mmap(NULL, 4096u, PROT_READ | PROT_WRITE,
-                                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-        if (dtv == MAP_FAILED) return (void*)0;
-        memset(dtv, 0, sizeof(*dtv));
-        tcb[8] = (unsigned int)dtv;
-    }
+    cykos_tls_dtv_t* dtv = cykos_tls_dtv(tcb, slot);
+    if (!dtv) return (void*)0;
     if (!dtv->blocks[slot].block) {
         cykos_tls_module_info_t info;
         if (__syscall2(SYS_TLS_MODULE_INFO, (int)index->module, (int)&info) != 0 ||
@@ -87,12 +117,23 @@ void __cykos_tls_cleanup(void) {
     unsigned int* tcb = cykos_tls_current_tcb();
     if (!tcb || !tcb[8]) return;
     cykos_tls_dtv_t* dtv = (cykos_tls_dtv_t*)tcb[8];
-    for (unsigned int i = 0; i < CYKOS_TLS_MAX_DSO_MODULES; i++) {
+    for (unsigned int i = 0; i < dtv->count; i++) {
         if (dtv->blocks[i].allocation)
             munmap(dtv->blocks[i].allocation, dtv->blocks[i].allocation_size);
     }
-    munmap(dtv, 4096u);
+    munmap(dtv, dtv->mapped);
     tcb[8] = 0;
+}
+
+/* Runs the constructors (DT_INIT, DT_INIT_ARRAY) of libraries the kernel
+ * has loaded, dependencies first; crt0 calls it before main for libraries
+ * loaded with the program. */
+void __cykos_run_constructors(void) {
+    for (;;) {
+        unsigned int f = (unsigned int)__syscall0(SYS_DL_INIT_NEXT);
+        if (!f || f >= 0xFFFFF000u) break;   /* 0, or an error from an older kernel */
+        ((void (*)(void))f)();
+    }
 }
 
 void* dlopen(const char* filename, int flags) {
@@ -106,6 +147,7 @@ void* dlopen(const char* filename, int flags) {
         return (void*)0;
     }
     g_dl_last_error = (void*)0;
+    __cykos_run_constructors();
     return (void*)h;
 }
 

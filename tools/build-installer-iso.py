@@ -66,7 +66,7 @@ def verify_embedded_file(iso_path, lba, source_path):
 
 def assemble_installer(output, image_lba, image_blocks, kernel_lba, kernel_blocks):
     run([
-        "nasm", "-f", "bin",
+        "nasm", "-f", "bin", "-I", "src/installer/",
         f"-DOS_IMAGE_LBA={image_lba}",
         f"-DOS_IMAGE_BLOCKS={image_blocks}",
         f"-DKERNEL_ISO_LBA={kernel_lba}",

@@ -1,6 +1,7 @@
 #include "vfs.h"
 #include "permissions.h"
 #include "cykastd.h"
+#include "idt.h"
 
 #define VFS_MAX_DRIVERS 8
 
@@ -11,6 +12,21 @@ extern const vfs_driver_t ext2_vfs_driver;
 static const vfs_driver_t* g_drivers[VFS_MAX_DRIVERS];
 static unsigned int g_driver_count;
 static const vfs_driver_t* g_root_driver;
+static void (*g_change_hook)(const vfs_file_t* file);
+
+void vfs_set_change_hook(void (*hook)(const vfs_file_t* file)) {
+    g_change_hook = hook;
+}
+
+/* Tells the hook (the kernel's file cache) that a file is about to change. */
+static void vfs_changing(const vfs_file_t* file) {
+    if (g_change_hook && file) g_change_hook(file);
+}
+
+static void vfs_changing_path(const char* path) {
+    vfs_file_t file;
+    if (g_change_hook && vfs_find_file(path, &file) == 0) g_change_hook(&file);
+}
 
 int vfs_register_driver(const vfs_driver_t* driver) {
     if (!driver || !driver->name || !driver->mount_root || g_driver_count >= VFS_MAX_DRIVERS) return -1;
@@ -55,15 +71,34 @@ int vfs_can_write_at(const vfs_file_t* file) {
     return file && file->driver && file->driver->write_at && !(file->attributes & 0x10);
 }
 
+/* Write-back: write_at may leave data in the filesystem's cache until a
+ * descriptor of the file closes. Data that has been dirty for this long is
+ * written back by vfs_writeback_poll even while files stay open, so a crash
+ * or a power-off loses at most a few seconds of writes. */
+#define VFS_WRITEBACK_MS 5000u
+static int g_vfs_dirty;
+static unsigned int g_vfs_dirty_since;
+
 int vfs_write_at(const vfs_file_t* file, unsigned int offset, const void* data, unsigned int length) {
     if (!vfs_can_write_at(file)) return -1;
-    return file->driver->write_at(file, offset, data, length);
+    vfs_changing(file);
+    int written = file->driver->write_at(file, offset, data, length);
+    if (written > 0 && !g_vfs_dirty) {
+        g_vfs_dirty = 1;
+        g_vfs_dirty_since = idt_get_millis();
+    }
+    return written;
+}
+
+void vfs_writeback_poll(void) {
+    if (g_vfs_dirty && idt_get_millis() - g_vfs_dirty_since >= VFS_WRITEBACK_MS) (void)vfs_sync();
 }
 
 int vfs_truncate(const char* path, unsigned int length) {
     vfs_file_t file;
     if (!g_root_driver || vfs_find_file(path, &file) != 0 || (file.attributes & 0x10)) return -1;
     if (file.size == length) return 0;
+    vfs_changing(&file);
     if (g_root_driver->truncate) return g_root_driver->truncate(&file, length);
     /* Fallback: rewrite the file with the kept prefix (bounded size). */
     if (length > 1024u * 1024u) return -1;
@@ -77,6 +112,7 @@ int vfs_truncate(const char* path, unsigned int length) {
 }
 
 int vfs_sync(void) {
+    g_vfs_dirty = 0;
     if (!g_root_driver || !g_root_driver->sync) return 0;
     return g_root_driver->sync();
 }
@@ -99,6 +135,10 @@ int vfs_write_file(const char* path, const void* data, unsigned int length) {
             : permissions_check_parent(path, CYK_PERMISSION_WRITE | CYK_PERMISSION_EXEC);
         if (allowed != 0) return -1;
     }
+    if (was_present) {
+        existing.driver = g_root_driver;
+        vfs_changing(&existing);
+    }
     if (g_root_driver->write_file(path, data, length) != 0) return -1;
     if (!privileged_metadata_write && !was_present && permissions_is_ready() &&
         permissions_create(path, 0666u, 0) != 0) {
@@ -112,6 +152,7 @@ int vfs_delete_file(const char* path) {
     if (!g_root_driver || !g_root_driver->delete_file) return -1;
     if (permissions_is_ready() &&
         permissions_check_parent(path, CYK_PERMISSION_WRITE | CYK_PERMISSION_EXEC) != 0) return -1;
+    vfs_changing_path(path);
     if (g_root_driver->delete_file(path) != 0) return -1;
     return !permissions_is_ready() || permissions_remove(path) == 0 ? 0 : -1;
 }
@@ -127,6 +168,8 @@ int vfs_rename(const char* old_path, const char* new_path) {
             return -13;                                          /* -EACCES */
         if (permissions_get(old_path, &mode, &uid, &gid) != 0) return -2;
     }
+    vfs_changing(&file);
+    vfs_changing_path(new_path);   /* a file replaced by the rename */
     if (g_root_driver->rename(old_path, new_path) != 0) return -5;   /* -EIO */
     if (permissions_is_ready() && permissions_rename(old_path, new_path, mode, uid, gid) != 0) return -5;
     return 0;

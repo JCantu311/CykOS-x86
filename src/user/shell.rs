@@ -44,6 +44,9 @@ const KEY_DELETE: u8   = 0x89;
 const SYS_WAIT: u32 = 7;
 
 // Level 1 Kernel & Driver C Function Declarations
+const POWER_OFF: i32 = 0;
+const POWER_RESTART: i32 = 1;
+
 extern "C" {
     fn clear_screen();
     fn console_clear();
@@ -54,12 +57,9 @@ extern "C" {
     fn kernel_print_color_string(s: *const u8, color: u8);
     fn get_char() -> u8;
     fn has_key() -> i32;
-    fn secwait(seconds: u32);
-    /// Flushes file data still in the disk's write cache.
-    fn vfs_sync() -> i32;
+    /// Ends the other programs, syncs, then powers off or restarts.
+    fn system_power(how: i32) -> !;
     fn console_put_cell(x: i32, y: i32, character: u8, attr: u8);
-    fn outb(port: u16, data: u8);
-    fn outw(port: u16, data: u16);
     fn get_cursor_pos(x: *mut i32, y: *mut i32);
     fn set_cursor_pos(x: i32, y: i32);
     fn vfs_list_directory(path: *const u8, callback: extern "C" fn(*const u8, u32, u8)) -> i32;
@@ -399,46 +399,15 @@ fn cmd_dir(_args: &[u8]) {
 
 // Built-in Command: reboot (Linux compatible system reboot)
 fn cmd_reboot(_args: &[u8]) {
-    puts(b"\nRebooting CykOS...\n");
-    unsafe {
-        vfs_sync();
-        secwait(1);
-
-        // 1. Standard 8042 PS/2 controller CPU RESET pulse
-        outb(0x64, 0xFE);
-
-        // 2. Fallback: Triple fault via invalid IDT
-        core::arch::asm!(
-            "lidt [{}]",
-            "int3",
-            in(reg) 0,
-            options(noreturn)
-        );
-    }
+    // Ends the other programs, writes the filesystems out and restarts
+    // (src/kernel/power.c, as the reboot system call does).
+    unsafe { system_power(POWER_RESTART) }
 }
 
 // Built-in Command: shutdown (Linux compatible system poweroff)
 fn cmd_shutdown(_args: &[u8]) {
-    puts(b"\nShutting down CykOS...\n");
-    unsafe {
-        vfs_sync();
-        secwait(3);
-
-        // 1. QEMU ACPI poweroff port
-        outw(0x604, 0x2000);
-
-        // 2. Bochs / VirtualBox / older QEMU poweroff port
-        outw(0xB004, 0x2000);
-
-        // 3. APM poweroff port
-        outw(0x4004, 0x3400);
-
-        // 4. Hardware fallback
-        puts(b"It is now safe to turn off your computer.\n");
-        loop {
-            core::arch::asm!("cli", "hlt");
-        }
-    }
+    // The same, then powers off through ACPI.
+    unsafe { system_power(POWER_OFF) }
 }
 
 // Built-in Command: rm / del (Delete file from FAT16)

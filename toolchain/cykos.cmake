@@ -28,6 +28,7 @@ set(BUILD_SHARED_LIBS OFF CACHE BOOL "")
 set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
 set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
 
-set(ENV{PKG_CONFIG_LIBDIR} "${CYKOS_PORTS_ROOT}/usr/lib/pkgconfig:${CYKOS_PORTS_ROOT}/usr/share/pkgconfig")
+# GStreamer's plugin .pc files (needed by static gst-full builds) are apart.
+set(ENV{PKG_CONFIG_LIBDIR} "${CYKOS_PORTS_ROOT}/usr/lib/pkgconfig:${CYKOS_PORTS_ROOT}/usr/share/pkgconfig:${CYKOS_PORTS_ROOT}/usr/lib/gstreamer-1.0/pkgconfig")
 set(ENV{PKG_CONFIG_SYSROOT_DIR} "${CYKOS_PORTS_ROOT}")
 set(ENV{PKG_CONFIG_PATH} "")

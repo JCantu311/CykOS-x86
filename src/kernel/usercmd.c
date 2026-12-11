@@ -12,6 +12,8 @@
 #include "sched.h"
 #include "e820.h"
 #include "shm.h"
+#include "filecache.h"
+#include "usercmd_internal.h"
 #include "../../libc/include/cykos/errno.h"
 
 #define USERCMDS_FILE     "/ETC/USERCMDS.LST"
@@ -21,825 +23,15 @@
 #define USER_BIN_DIR      "/USR/BIN/"
 #define LEGACY_BIN_DIR    "/CYKOS/"
 #define POSIX_BIN_DIR     "/usr/bin/"
-#define USER_APP_BASE     0x180000  // RAM arena above the BIOS/VGA memory hole
-#define USER_APP_MAX_SIZE 0x90000   // 576 KB, fixed app arena ends at 0x210000
-#define USER_DYNAMIC_APP_BASE 0x300000
-#define USER_DYNAMIC_APP_MAX_SIZE 0x100000
-#define USER_HIGH_DYNAMIC_APP_MAX_SIZE 0x02000000u
-#define USER_MAX_DYN_MODULES CYKOS_TLS_MAX_DSO_MODULES
-#define USER_MAX_DT_NEEDED   8
-#define USER_SHELL_STACK_BASE 0x210000
-#define USER_SHELL_STACK_SIZE 0x20000
-#define USER_APP_STACK_BASE 0x250000
-#define USER_APP_STACK_SIZE 0x40000 // Doom and other foreground apps get a 256 KiB stack.
-#define USER_APP_STACK_GUARD_SIZE 16
-#define USER_APP_STACK_GUARD_VALUE 0xC7A55AFEu
-#define USER_APP_HEAP_MAX_SIZE 0x1000000 // Bound app-owned heap arena to 16 MiB
-#define USER_APP_HEAP_BASE 0x800000
-#define USER_MMAP_BASE     0x1800000u
-#define USER_MMAP_LIMIT    0x2000000u
-#define USER_DEVICE_MAP_BASE  0x40000000u /* framebuffer mappings of ordinary apps */
-#define USER_DEVICE_MAP_LIMIT 0x50000000u
-#define USER_SHM_MAP_BASE  0x50000000u /* shared memory mappings of ordinary apps */
-#define USER_SHM_MAP_LIMIT 0x5C000000u
-#define USER_HIGH_ELF_MIN  0x04000000u
-#define USER_HIGH_ELF_LIMIT 0x30000000u
-/* mmap, shared memory and framebuffer mappings of high-address programs
- * (about 2 GiB); their heap may grow from the end of the ELF up to here. */
-#define USER_HIGH_MMAP_BASE 0x40000000u
-/* The mmap window runs past the TLS block and main stack (whose places
- * libc's pthread.c knows) to the end of user space; the hole scan steps
- * over them. */
-#define USER_HIGH_MMAP_LIMIT 0xC0000000u
-#define USER_HIGH_STACK_BASE 0x5F000000u
-#define USER_HIGH_STACK_SIZE 0x00100000u /* 1 MiB stack for large toolchains (GCC) */
-#define USER_HIGH_TLS_BASE 0x5EFF0000u
-#define USER_HIGH_TLS_SIZE 0x00010000u
-#define USER_TLS_TCB_SIZE 36u   /* TCB words, TLS template descriptor, and DTV */
-#define USER_APP_FILE_MAX  0x2000000  // Lift binary file limit to 32 MiB
-#define USER_HIGH_FILE_MAX 0x10000000 // High ELFs are streamed by segment, never staged whole
 #define USER_PATH_MAX     64
-static volatile int g_usercmd_cancel_requested;
+
+volatile int g_usercmd_cancel_requested;
 static volatile int g_usercmd_abort_requested;
 
 /* Absolute linker symbols keep the flat shell at its linked address while
  * sharing the reserved image window with src/user/shell.ld. */
 extern unsigned char __shell_image_base[];
 extern unsigned char __shell_image_limit[];
-
-#define ELF_ET_DYN        3
-#define ELF_ET_EXEC       2
-#define ELF_EM_386        3
-#define ELF_PT_LOAD       1
-#define ELF_PT_DYNAMIC    2
-#define ELF_PT_TLS        7
-#define ELF_PF_X          1
-#define ELF_DT_NULL       0
-#define ELF_DT_NEEDED     1
-#define ELF_DT_HASH       4
-#define ELF_DT_STRTAB     5
-#define ELF_DT_SYMTAB     6
-#define ELF_DT_STRSZ      10
-#define ELF_DT_SYMENT     11
-#define ELF_DT_REL        17
-#define ELF_DT_RELSZ      18
-#define ELF_DT_RELENT     19
-#define ELF_DT_PLTREL     20
-#define ELF_DT_JMPREL     23
-#define ELF_DT_PLTRELSZ   2
-#define ELF_SHN_UNDEF     0
-#define ELF_SHN_ABS       0xFFF1
-#define ELF_STB_WEAK      2
-#define ELF_R_386_NONE    0
-#define ELF_R_386_32      1
-#define ELF_R_386_PC32    2
-#define ELF_R_386_GLOB_DAT 6
-#define ELF_R_386_JMP_SLOT 7
-#define ELF_R_386_RELATIVE 8
-#define ELF_R_386_TLS_DTPMOD32 35
-#define ELF_R_386_TLS_DTPOFF32 36
-#define ELF_STT_TLS 6
-
-typedef struct __attribute__((packed)) {
-    unsigned char ident[16];
-    unsigned short type;
-    unsigned short machine;
-    unsigned int version;
-    unsigned int entry;
-    unsigned int phoff;
-    unsigned int shoff;
-    unsigned int flags;
-    unsigned short ehsize;
-    unsigned short phentsize;
-    unsigned short phnum;
-    unsigned short shentsize;
-    unsigned short shnum;
-    unsigned short shstrndx;
-} elf32_ehdr_t;
-
-typedef struct __attribute__((packed)) {
-    unsigned int type;
-    unsigned int offset;
-    unsigned int vaddr;
-    unsigned int paddr;
-    unsigned int filesz;
-    unsigned int memsz;
-    unsigned int flags;
-    unsigned int align;
-} elf32_phdr_t;
-
-typedef struct __attribute__((packed)) {
-    unsigned int tag;
-    unsigned int value;
-} elf32_dyn_t;
-
-typedef struct __attribute__((packed)) {
-    unsigned int offset;
-    unsigned int info;
-} elf32_rel_t;
-
-typedef struct __attribute__((packed)) {
-    unsigned int name;
-    unsigned int value;
-    unsigned int size;
-    unsigned char info;
-    unsigned char other;
-    unsigned short shndx;
-} elf32_sym_t;
-
-static int image_range(unsigned int vaddr, unsigned int length,
-                       unsigned int min_vaddr, unsigned int max_vaddr) {
-    return vaddr >= min_vaddr && vaddr <= max_vaddr && length <= max_vaddr - vaddr;
-}
-
-static int zero_elf_bss(const elf32_phdr_t* ph, unsigned int count,
-                        unsigned int load_bias) {
-    for (unsigned int i = 0; i < count; i++) {
-        if (ph[i].type != ELF_PT_LOAD || ph[i].memsz <= ph[i].filesz) continue;
-        unsigned int bss_start = load_bias + ph[i].vaddr + ph[i].filesz;
-        unsigned int remaining = ph[i].memsz - ph[i].filesz;
-        while (remaining) {
-            if (g_usercmd_cancel_requested) return -1;
-            unsigned int chunk = remaining > 4096u ? 4096u : remaining;
-            memset((void*)bss_start, 0, chunk);
-            bss_start += chunk;
-            remaining -= chunk;
-        }
-    }
-    return 0;
-}
-
-static int copy_elf_load_segments(const unsigned char* file,
-                                  const elf32_phdr_t* ph, unsigned int count,
-                                  unsigned int load_bias) {
-    for (unsigned int i = 0; i < count; i++) {
-        if (ph[i].type != ELF_PT_LOAD || !ph[i].memsz) continue;
-        unsigned int destination = load_bias + ph[i].vaddr;
-        unsigned int source = ph[i].offset;
-        unsigned int remaining = ph[i].filesz;
-        while (remaining) {
-            if (g_usercmd_cancel_requested) return -1;
-            unsigned int chunk = remaining > 4096u ? 4096u : remaining;
-            memcpy((void*)destination, file + source, chunk);
-            destination += chunk;
-            source += chunk;
-            remaining -= chunk;
-        }
-    }
-    return 0;
-}
-
-typedef struct {
-    int used;
-    int refcount;
-    char name[64];
-    unsigned int load_bias;
-    unsigned int min_vaddr;
-    unsigned int max_vaddr;
-    const elf32_sym_t* symtab;
-    unsigned int sym_count;
-    const char* strtab;
-    unsigned int str_size;
-    const unsigned int* hash;
-    unsigned int tls_image;
-    unsigned int tls_file_size;
-    unsigned int tls_memory_size;
-    unsigned int tls_alignment;
-    unsigned int tls_module_id;
-} dyn_module_t;
-
-static char dyn_to_upper(char c) {
-    return (c >= 'a' && c <= 'z') ? (char)(c - 'a' + 'A') : c;
-}
-
-static int dyn_str_eq_nocase(const char* a, const char* b) {
-    if (!a || !b) return 0;
-    while (*a && *b) {
-        if (dyn_to_upper(*a) != dyn_to_upper(*b)) return 0;
-        a++; b++;
-    }
-    return *a == *b;
-}
-
-static const char* dyn_basename(const char* path) {
-    if (!path) return "";
-    const char* last = path;
-    for (const char* p = path; *p; p++) {
-        if (*p == '/' || *p == '\\') last = p + 1;
-    }
-    return last;
-}
-
-static unsigned int elf_sysv_hash(const char* name) {
-    unsigned int h = 0, g;
-    while (*name) {
-        h = (h << 4) + (unsigned char)*name++;
-        g = h & 0xF0000000u;
-        if (g) h ^= g >> 24;
-        h &= ~g;
-    }
-    return h;
-}
-
-static const elf32_sym_t* dyn_find_symbol_in_module(const dyn_module_t* mod,
-                                                     const char* name) {
-    if (!mod || !mod->used || !mod->symtab || !mod->strtab || !name) return (void*)0;
-    if (mod->hash && mod->hash[0] > 0) {
-        unsigned int nbucket = mod->hash[0];
-        unsigned int nchain = mod->hash[1];
-        const unsigned int* buckets = &mod->hash[2];
-        const unsigned int* chains = &mod->hash[2 + nbucket];
-        unsigned int idx = buckets[elf_sysv_hash(name) % nbucket];
-        unsigned int guard = 0;
-        while (idx != 0 && idx < mod->sym_count && idx < nchain && guard++ < nchain) {
-            const elf32_sym_t* sym = &mod->symtab[idx];
-            if (sym->shndx != ELF_SHN_UNDEF && (sym->info >> 4) != 0 && sym->name < mod->str_size) {
-                const char* sname = mod->strtab + sym->name;
-                unsigned int n = 0;
-                while (sname[n] && name[n] && sname[n] == name[n]) n++;
-                if (sname[n] == '\0' && name[n] == '\0') return sym;
-            }
-            idx = chains[idx];
-        }
-        return (void*)0;
-    }
-
-    for (unsigned int i = 1; i < mod->sym_count; i++) {
-        const elf32_sym_t* sym = &mod->symtab[i];
-        if (sym->shndx == ELF_SHN_UNDEF || (sym->info >> 4) == 0 || sym->name >= mod->str_size) continue;
-        const char* sname = mod->strtab + sym->name;
-        unsigned int n = 0;
-        while (sname[n] && name[n] && sname[n] == name[n]) n++;
-        if (sname[n] == '\0' && name[n] == '\0') return sym;
-    }
-    return (void*)0;
-}
-
-static int dyn_lookup_in_module(const dyn_module_t* mod, const char* name, unsigned int* out_addr) {
-    const elf32_sym_t* sym = dyn_find_symbol_in_module(mod, name);
-    if (!sym || !out_addr) return -1;
-    *out_addr = sym->shndx == ELF_SHN_ABS ? sym->value : mod->load_bias + sym->value;
-    return 0;
-}
-
-static int dyn_lookup_global_tls(const dyn_module_t* modules, unsigned int module_count,
-                                 const char* name, const dyn_module_t** out_module,
-                                 const elf32_sym_t** out_symbol) {
-    if (!modules || !name || !out_module || !out_symbol) return -1;
-    for (unsigned int i = 0; i < module_count; i++) {
-        const elf32_sym_t* sym = dyn_find_symbol_in_module(&modules[i], name);
-        if (sym) {
-            *out_module = &modules[i];
-            *out_symbol = sym;
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static int dyn_lookup_global(const dyn_module_t* modules, unsigned int module_count,
-                             const char* name, unsigned int* out_addr) {
-    if (!modules || !name || !out_addr) return -1;
-    for (unsigned int i = 0; i < module_count; i++) {
-        if (modules[i].used && dyn_lookup_in_module(&modules[i], name, out_addr) == 0) {
-            return 0;
-        }
-    }
-    return -1;
-}
-
-static int dyn_find_loaded(const dyn_module_t* modules, unsigned int module_count, const char* name) {
-    const char* base = dyn_basename(name);
-    for (unsigned int i = 0; i < module_count; i++) {
-        if (modules[i].used && dyn_str_eq_nocase(modules[i].name, base)) {
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-static int dyn_open_library_file(const char* name, unsigned char** out_buf, unsigned int* out_size) {
-    if (!name || !name[0] || !out_buf || !out_size) return -1;
-    const char* prefixes[] = { "", "/USR/LIB/", "/LIB/", "/USR/BIN/" };
-    char path[128];
-    vfs_file_t entry;
-
-    for (unsigned int p = 0; p < 4u; p++) {
-        if (p == 0 && name[0] != '/') continue;
-        unsigned int pos = 0;
-        const char* pre = prefixes[p];
-        while (*pre && pos < sizeof(path) - 1u) path[pos++] = *pre++;
-        const char* n = (p == 0) ? name : dyn_basename(name);
-        while (*n && pos < sizeof(path) - 1u) path[pos++] = dyn_to_upper(*n++);
-        path[pos] = '\0';
-
-        if (vfs_find_file(path, &entry) == 0 && entry.size >= sizeof(elf32_ehdr_t) &&
-            entry.size <= USER_APP_FILE_MAX) {
-            unsigned char* buf = (unsigned char*)malloc(entry.size);
-            if (!buf) return -1;
-            if (vfs_read_at(&entry, 0, buf, entry.size) == (int)entry.size) {
-                *out_buf = buf;
-                *out_size = entry.size;
-                return 0;
-            }
-            free(buf);
-            return -1;
-        }
-    }
-    return -1;
-}
-
-static int resolve_elf_relocations(unsigned int load_bias,
-                                   unsigned int min_vaddr, unsigned int max_vaddr,
-                                   unsigned int rel_vaddr, unsigned int rel_size,
-                                   unsigned int rel_entry_size,
-                                   unsigned int sym_vaddr, unsigned int sym_count,
-                                   unsigned int str_vaddr, unsigned int str_size,
-                                   const dyn_module_t* modules, unsigned int module_count,
-                                   unsigned int module_id,
-                                   int* has_kernel_import) {
-    if (rel_size == 0) return 0;
-    if (rel_entry_size != sizeof(elf32_rel_t) || rel_size % rel_entry_size != 0 ||
-        !image_range(rel_vaddr, rel_size, min_vaddr, max_vaddr)) return -1;
-
-    elf32_rel_t* rels = (elf32_rel_t*)(load_bias + rel_vaddr);
-    elf32_sym_t* symbols = (elf32_sym_t*)(load_bias + sym_vaddr);
-    const char* strings = (const char*)(load_bias + str_vaddr);
-    unsigned int count = rel_size / rel_entry_size;
-    for (unsigned int i = 0; i < count; i++) {
-        unsigned int type = rels[i].info & 0xFF;
-        unsigned int symbol_index = rels[i].info >> 8;
-        if (type == ELF_R_386_NONE) continue;
-        if (!image_range(rels[i].offset, sizeof(unsigned int), min_vaddr, max_vaddr)) return -1;
-        unsigned int* place = (unsigned int*)(load_bias + rels[i].offset);
-        if (type == ELF_R_386_RELATIVE) {
-            *place += load_bias;
-            continue;
-        }
-        if (type == ELF_R_386_TLS_DTPMOD32 || type == ELF_R_386_TLS_DTPOFF32) {
-            if (!modules || !module_id || symbol_index >= sym_count) return -1;
-            unsigned int target_module_id = module_id;
-            unsigned int target_offset = 0;
-            if (symbol_index != 0) {
-                elf32_sym_t* symbol = &symbols[symbol_index];
-                const dyn_module_t* owner = (void*)0;
-                const elf32_sym_t* owner_symbol = symbol;
-                if (symbol->shndx == ELF_SHN_UNDEF) {
-                    if (symbol->name >= str_size) return -1;
-                    const char* name = strings + symbol->name;
-                    if (dyn_lookup_global_tls(modules, module_count, name,
-                                              &owner, &owner_symbol) != 0) return -1;
-                } else {
-                    for (unsigned int m = 0; m < module_count; m++) {
-                        if (modules[m].tls_module_id == module_id) {
-                            owner = &modules[m];
-                            break;
-                        }
-                    }
-                }
-                if (!owner || !owner->tls_module_id ||
-                    (owner_symbol->info & 0xFu) != ELF_STT_TLS ||
-                    owner_symbol->value >= owner->tls_memory_size) return -1;
-                target_module_id = owner->tls_module_id;
-                target_offset = owner_symbol->value;
-            }
-            if (type == ELF_R_386_TLS_DTPMOD32) *place = target_module_id;
-            else *place += target_offset;
-            continue;
-        }
-        if (type != ELF_R_386_32 && type != ELF_R_386_PC32 &&
-            type != ELF_R_386_GLOB_DAT && type != ELF_R_386_JMP_SLOT) return -1;
-        if (symbol_index >= sym_count) return -1;
-
-        elf32_sym_t* symbol = &symbols[symbol_index];
-        unsigned int symbol_address = 0;
-        if (symbol->shndx == ELF_SHN_UNDEF) {
-            if (symbol->name >= str_size) return -1;
-            unsigned int remain = str_size - symbol->name;
-            unsigned int n = 0;
-            while (n < remain && strings[symbol->name + n]) n++;
-            if (n == remain) return -1;
-            const char* sym_name = strings + symbol->name;
-            if (dyn_lookup_global(modules, module_count, sym_name, &symbol_address) == 0) {
-                /* Resolved from a loaded shared library. */
-            } else if (kernel_export_resolve(sym_name, &symbol_address) == 0) {
-                if (has_kernel_import) *has_kernel_import = 1;
-            } else if ((symbol->info >> 4) == ELF_STB_WEAK) {
-                symbol_address = 0;
-            } else {
-                return -1;
-            }
-        } else if (symbol->shndx == ELF_SHN_ABS) {
-            symbol_address = symbol->value;
-        } else {
-            if (symbol->value < min_vaddr || symbol->value >= max_vaddr) return -1;
-            symbol_address = load_bias + symbol->value;
-        }
-
-        if (type == ELF_R_386_32) *place += symbol_address;
-        else if (type == ELF_R_386_PC32) *place += symbol_address - (unsigned int)place;
-        else *place = symbol_address;
-    }
-    return 0;
-}
-
-static int load_elf_et_dyn_internal(const char* mod_name,
-                                    const unsigned char* file, unsigned int file_size,
-                                    unsigned char* load_area, unsigned int capacity,
-                                    unsigned int min_vaddr_limit, unsigned int* entry_out,
-                                    dyn_module_t* modules, unsigned int* module_count,
-                                    unsigned int* next_addr, int allow_needed,
-                                    int* has_kernel_import, int* out_slot) {
-    const elf32_ehdr_t* eh = (const elf32_ehdr_t*)file;
-    if (file_size < sizeof(*eh) || eh->ident[0] != 0x7F || eh->ident[1] != 'E' ||
-        eh->ident[2] != 'L' || eh->ident[3] != 'F' || eh->ident[4] != 1 ||
-        eh->ident[5] != 1 || eh->type != ELF_ET_DYN || eh->machine != ELF_EM_386 ||
-        eh->phentsize != sizeof(elf32_phdr_t) || eh->phnum == 0 || eh->phnum > 32 ||
-        eh->phoff > file_size || eh->phnum > (file_size - eh->phoff) / eh->phentsize) return -1;
-
-    const elf32_phdr_t* ph = (const elf32_phdr_t*)(file + eh->phoff);
-    unsigned int min_vaddr = 0xFFFFFFFFu;
-    unsigned int max_vaddr = 0;
-    unsigned int dynamic_vaddr = 0;
-    unsigned int dynamic_size = 0;
-    elf32_phdr_t tls = {0};
-    int saw_tls = 0;
-    int has_tls = 0;
-    int executable_segment = 0;
-    for (unsigned int i = 0; i < eh->phnum; i++) {
-        if (ph[i].type == ELF_PT_TLS) {
-            if (saw_tls || ph[i].filesz > ph[i].memsz ||
-                ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz) return -1;
-            saw_tls = 1;
-            tls = ph[i];
-            has_tls = ph[i].memsz != 0;
-        }
-        if (ph[i].type == ELF_PT_DYNAMIC) {
-            dynamic_vaddr = ph[i].vaddr;
-            dynamic_size = ph[i].memsz;
-        }
-        if (ph[i].type != ELF_PT_LOAD) continue;
-        if (ph[i].filesz > ph[i].memsz || ph[i].offset > file_size ||
-            ph[i].filesz > file_size - ph[i].offset ||
-            ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz) return -1;
-        if (ph[i].vaddr < min_vaddr) min_vaddr = ph[i].vaddr;
-        if (ph[i].vaddr + ph[i].memsz > max_vaddr) max_vaddr = ph[i].vaddr + ph[i].memsz;
-        if (ph[i].flags & ELF_PF_X) executable_segment = 1;
-    }
-    if (has_tls) {
-        unsigned int alignment = tls.align > 1u ? tls.align : 1u;
-        int tls_loaded = 0;
-        if ((alignment & (alignment - 1u)) != 0) return -1;
-        for (unsigned int i = 0; i < eh->phnum; i++) {
-            if (ph[i].type == ELF_PT_LOAD && tls.vaddr >= ph[i].vaddr &&
-                tls.vaddr <= ph[i].vaddr + ph[i].memsz &&
-                tls.memsz <= ph[i].vaddr + ph[i].memsz - tls.vaddr) {
-                unsigned int relative = tls.vaddr - ph[i].vaddr;
-                if (relative <= ph[i].filesz &&
-                    tls.filesz <= ph[i].filesz - relative &&
-                    tls.offset == ph[i].offset + relative) {
-                    tls_loaded = 1;
-                    break;
-                }
-            }
-        }
-        if (!tls_loaded) return -1;
-    }
-    if (min_vaddr == 0xFFFFFFFFu || max_vaddr <= min_vaddr ||
-        min_vaddr > min_vaddr_limit || max_vaddr - min_vaddr > capacity ||
-        !executable_segment || !dynamic_vaddr || !dynamic_size ||
-        !image_range(dynamic_vaddr, dynamic_size, min_vaddr, max_vaddr)) return -1;
-
-    unsigned int load_base = (unsigned int)load_area;
-    if (load_base < min_vaddr) return -1;
-    unsigned int load_bias = load_base - min_vaddr;
-    if (load_bias > 0xFFFFFFFFu - max_vaddr ||
-        capacity > 0xFFFFFFFFu - load_base ||
-        load_bias + max_vaddr > load_base + capacity) return -1;
-    unsigned int dyn_limit = load_base + capacity;
-
-    if (zero_elf_bss(ph, eh->phnum, load_bias) != 0 ||
-        copy_elf_load_segments(file, ph, eh->phnum, load_bias) != 0) return -1;
-
-    unsigned int hash_vaddr = 0, sym_vaddr = 0, str_vaddr = 0;
-    unsigned int str_size = 0, sym_entry_size = 0;
-    unsigned int rel_vaddr = 0, rel_size = 0, rel_entry_size = sizeof(elf32_rel_t);
-    unsigned int plt_rel_vaddr = 0, plt_rel_size = 0, plt_rel_type = 0;
-    unsigned int needed_offsets[USER_MAX_DT_NEEDED];
-    unsigned int needed_count = 0;
-
-    elf32_dyn_t* dyn = (elf32_dyn_t*)(load_bias + dynamic_vaddr);
-    unsigned int dynamic_entries = dynamic_size / sizeof(elf32_dyn_t);
-    int saw_null = 0;
-    for (unsigned int i = 0; i < dynamic_entries; i++) {
-        switch (dyn[i].tag) {
-            case ELF_DT_NULL: saw_null = 1; i = dynamic_entries; break;
-            case ELF_DT_NEEDED:
-                if (!allow_needed || needed_count >= USER_MAX_DT_NEEDED) return -1;
-                needed_offsets[needed_count++] = dyn[i].value;
-                break;
-            case ELF_DT_HASH: hash_vaddr = dyn[i].value; break;
-            case ELF_DT_SYMTAB: sym_vaddr = dyn[i].value; break;
-            case ELF_DT_STRTAB: str_vaddr = dyn[i].value; break;
-            case ELF_DT_STRSZ: str_size = dyn[i].value; break;
-            case ELF_DT_SYMENT: sym_entry_size = dyn[i].value; break;
-            case ELF_DT_REL: rel_vaddr = dyn[i].value; break;
-            case ELF_DT_RELSZ: rel_size = dyn[i].value; break;
-            case ELF_DT_RELENT: rel_entry_size = dyn[i].value; break;
-            case ELF_DT_JMPREL: plt_rel_vaddr = dyn[i].value; break;
-            case ELF_DT_PLTRELSZ: plt_rel_size = dyn[i].value; break;
-            case ELF_DT_PLTREL: plt_rel_type = dyn[i].value; break;
-            default: break;
-        }
-    }
-    if (!saw_null || !hash_vaddr || !sym_vaddr || !str_vaddr || !str_size ||
-        sym_entry_size != sizeof(elf32_sym_t) ||
-        !image_range(hash_vaddr, 8, min_vaddr, max_vaddr) ||
-        !image_range(sym_vaddr, sizeof(elf32_sym_t), min_vaddr, max_vaddr) ||
-        !image_range(str_vaddr, str_size, min_vaddr, max_vaddr)) return -1;
-
-    unsigned int* hash = (unsigned int*)(load_bias + hash_vaddr);
-    unsigned int symbol_count = hash[1];
-    if (symbol_count == 0 || sym_vaddr > max_vaddr ||
-        symbol_count > (max_vaddr - sym_vaddr) / sizeof(elf32_sym_t) ||
-        !image_range(sym_vaddr, symbol_count * sizeof(elf32_sym_t), min_vaddr, max_vaddr)) return -1;
-    if (plt_rel_size && (plt_rel_type != ELF_DT_REL || !plt_rel_vaddr)) return -1;
-
-    if (next_addr) {
-        unsigned int span = max_vaddr - min_vaddr;
-        *next_addr = (load_base + span + 4095u) & ~4095u;
-    }
-
-    int slot = -1;
-    if (modules && module_count && *module_count < USER_MAX_DYN_MODULES) {
-        slot = (int)(*module_count)++;
-        dyn_module_t* mod = &modules[slot];
-        memset(mod, 0, sizeof(*mod));
-        mod->used = 1;
-        mod->refcount = 1;
-        const char* base_name = dyn_basename(mod_name);
-        unsigned int ni = 0;
-        while (base_name[ni] && ni < sizeof(mod->name) - 1u) {
-            mod->name[ni] = base_name[ni];
-            ni++;
-        }
-        mod->name[ni] = '\0';
-        mod->load_bias = load_bias;
-        mod->min_vaddr = min_vaddr;
-        mod->max_vaddr = max_vaddr;
-        mod->symtab = (const elf32_sym_t*)(load_bias + sym_vaddr);
-        mod->sym_count = symbol_count;
-        mod->strtab = (const char*)(load_bias + str_vaddr);
-        mod->str_size = str_size;
-        mod->hash = hash;
-        if (has_tls) {
-            mod->tls_image = load_bias + tls.vaddr;
-            mod->tls_file_size = tls.filesz;
-            mod->tls_memory_size = tls.memsz;
-            mod->tls_alignment = tls.align > 1u ? tls.align : 1u;
-            mod->tls_module_id = CYKOS_TLS_DSO_MODULE_BASE + (unsigned int)slot;
-        }
-    }
-    if (out_slot) *out_slot = slot;
-
-    const char* strtab = (const char*)(load_bias + str_vaddr);
-    for (unsigned int i = 0; i < needed_count; i++) {
-        if (needed_offsets[i] >= str_size) return -1;
-        const char* dep_name = strtab + needed_offsets[i];
-        if (modules && module_count && dyn_find_loaded(modules, *module_count, dep_name) >= 0) {
-            continue;
-        }
-        if (!next_addr || *next_addr >= dyn_limit) {
-            return -1;
-        }
-        unsigned char* dep_file = (unsigned char*)0;
-        unsigned int dep_size = 0;
-        if (dyn_open_library_file(dep_name, &dep_file, &dep_size) != 0) {
-            return -1;
-        }
-        unsigned int dep_base = *next_addr;
-        unsigned int dep_cap = dyn_limit - dep_base;
-        int dep_res = load_elf_et_dyn_internal(dep_name, dep_file, dep_size,
-                                               (unsigned char*)dep_base, dep_cap,
-                                               USER_APP_BASE, (void*)0,
-                                               modules, module_count, next_addr,
-                                               allow_needed, has_kernel_import, (void*)0);
-        free(dep_file);
-        if (dep_res != 0) return -1;
-    }
-
-    unsigned int mod_cnt = module_count ? *module_count : 0;
-    if (resolve_elf_relocations(load_bias, min_vaddr, max_vaddr, rel_vaddr, rel_size,
-                                rel_entry_size, sym_vaddr, symbol_count,
-                                str_vaddr, str_size, modules, mod_cnt,
-                                slot >= 0 ? CYKOS_TLS_DSO_MODULE_BASE + (unsigned int)slot : 0,
-                                has_kernel_import) != 0 ||
-        resolve_elf_relocations(load_bias, min_vaddr, max_vaddr, plt_rel_vaddr, plt_rel_size,
-                                sizeof(elf32_rel_t), sym_vaddr, symbol_count,
-                                str_vaddr, str_size, modules, mod_cnt,
-                                slot >= 0 ? CYKOS_TLS_DSO_MODULE_BASE + (unsigned int)slot : 0,
-                                has_kernel_import) != 0) return -1;
-
-    if (entry_out) {
-        if (!image_range(eh->entry, 1, min_vaddr, max_vaddr)) return -1;
-        *entry_out = load_bias + eh->entry;
-    }
-    return 0;
-}
-
-static int load_dynamic_elf32(const unsigned char* file, unsigned int file_size,
-                              unsigned char* load_area, unsigned int capacity,
-                              unsigned int min_vaddr_limit, unsigned int* entry_out,
-                              int* has_kernel_import) {
-    if (has_kernel_import) *has_kernel_import = 0;
-    return load_elf_et_dyn_internal("module", file, file_size, load_area, capacity,
-                                    min_vaddr_limit, entry_out,
-                                    (void*)0, (void*)0, (void*)0, 0,
-                                    has_kernel_import, (void*)0);
-}
-
-int module_elf32_load(const unsigned char* file, unsigned int file_size,
-                      void* load_area, unsigned int capacity) {
-    unsigned int entry = 0;
-    int has_kernel_import = 0;
-    if (!file || !load_area || !capacity) return -1;
-    return load_dynamic_elf32(file, file_size, (unsigned char*)load_area,
-                              capacity, 0xFFFFFFFFu, &entry,
-                              &has_kernel_import);
-}
-
-/* Load a fully linked ET_EXEC image at the application's fixed address range. */
-static int load_static_elf32(const unsigned char* file, unsigned int file_size,
-                             unsigned char* load_area, unsigned int* entry_out) {
-    const elf32_ehdr_t* eh = (const elf32_ehdr_t*)file;
-    if (file_size < sizeof(*eh) || eh->ident[0] != 0x7F || eh->ident[1] != 'E' ||
-        eh->ident[2] != 'L' || eh->ident[3] != 'F' || eh->ident[4] != 1 ||
-        eh->ident[5] != 1 || eh->type != ELF_ET_EXEC || eh->machine != ELF_EM_386 ||
-        eh->version != 1 || eh->ehsize != sizeof(*eh) ||
-        eh->phentsize != sizeof(elf32_phdr_t) || eh->phnum == 0 || eh->phnum > 32 ||
-        eh->phoff > file_size || eh->phnum > (file_size - eh->phoff) / eh->phentsize) return -1;
-
-    const elf32_phdr_t* ph = (const elf32_phdr_t*)(file + eh->phoff);
-    unsigned int min_vaddr = 0xFFFFFFFFu;
-    unsigned int max_vaddr = 0;
-    int has_load = 0;
-    int has_dynamic = 0;
-    int entry_executable = 0;
-    for (unsigned int i = 0; i < eh->phnum; i++) {
-        if (ph[i].type == ELF_PT_DYNAMIC) has_dynamic = 1;
-        if (ph[i].type != ELF_PT_LOAD) continue;
-        if (ph[i].filesz > ph[i].memsz || ph[i].offset > file_size ||
-            ph[i].filesz > file_size - ph[i].offset ||
-            ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz) return -1;
-        if (!ph[i].memsz) continue;
-        has_load = 1;
-        if (ph[i].vaddr < min_vaddr) min_vaddr = ph[i].vaddr;
-        if (ph[i].vaddr + ph[i].memsz > max_vaddr) max_vaddr = ph[i].vaddr + ph[i].memsz;
-        if ((ph[i].flags & ELF_PF_X) && eh->entry >= ph[i].vaddr &&
-            eh->entry < ph[i].vaddr + ph[i].memsz) entry_executable = 1;
-    }
-    if (!has_load || has_dynamic || !entry_executable || min_vaddr > USER_APP_BASE ||
-        max_vaddr <= min_vaddr || max_vaddr - min_vaddr > USER_APP_MAX_SIZE) return -1;
-
-    unsigned int load_base = (unsigned int)load_area;
-    if (load_base < min_vaddr) return -1;
-    unsigned int load_bias = load_base - min_vaddr;
-    if (load_bias > 0xFFFFFFFFu - max_vaddr ||
-        load_bias + max_vaddr > load_base + USER_APP_MAX_SIZE) return -1;
-
-    if (zero_elf_bss(ph, eh->phnum, load_bias) != 0) return -1;
-    if (copy_elf_load_segments(file, ph, eh->phnum, load_bias) != 0) return -1;
-    *entry_out = load_bias + eh->entry;
-    return 0;
-}
-
-static int probe_high_elf32(const vfs_file_t* app_file, unsigned int* min_vaddr_out,
-                            unsigned int* max_vaddr_out, elf32_phdr_t* tls_out) {
-    if (!app_file || app_file->size < sizeof(elf32_ehdr_t)) return 0;
-    elf32_ehdr_t eh;
-    if (vfs_read_at(app_file, 0, &eh, sizeof(eh)) != (int)sizeof(eh)) return 0;
-    if (eh.ident[0] != 0x7F || eh.ident[1] != 'E' || eh.ident[2] != 'L' || eh.ident[3] != 'F' ||
-        eh.ident[4] != 1 || eh.ident[5] != 1 || eh.type != ELF_ET_EXEC ||
-        eh.machine != ELF_EM_386 || eh.version != 1 || eh.ehsize != sizeof(eh) ||
-        eh.phentsize != sizeof(elf32_phdr_t) || eh.phnum == 0 || eh.phnum > 32 ||
-        eh.phoff > app_file->size || eh.phnum > (app_file->size - eh.phoff) / eh.phentsize) {
-        return 0;
-    }
-    elf32_phdr_t ph[32];
-    unsigned int ph_bytes = eh.phnum * (unsigned int)sizeof(elf32_phdr_t);
-    if (vfs_read_at(app_file, eh.phoff, ph, ph_bytes) != (int)ph_bytes) return 0;
-
-    unsigned int min_v = 0xFFFFFFFFu;
-    unsigned int max_v = 0;
-    int has_load = 0;
-    int has_dyn = 0;
-    int entry_ok = 0;
-    int has_tls = 0;
-    elf32_phdr_t tls = {0};
-    for (unsigned int i = 0; i < eh.phnum; i++) {
-        if (ph[i].type == ELF_PT_DYNAMIC) has_dyn = 1;
-        /* An empty PT_TLS (a linker script that always declares one) is no TLS. */
-        if (ph[i].type == ELF_PT_TLS && ph[i].memsz != 0) {
-            unsigned int alignment = ph[i].align > 1u ? ph[i].align : 1u;
-            if (has_tls || ph[i].filesz > ph[i].memsz ||
-                ph[i].offset > app_file->size ||
-                ph[i].filesz > app_file->size - ph[i].offset ||
-                ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz ||
-                (alignment & (alignment - 1u)) != 0 ||
-                alignment > USER_HIGH_TLS_SIZE - USER_TLS_TCB_SIZE ||
-                ph[i].memsz > USER_HIGH_TLS_SIZE - USER_TLS_TCB_SIZE - (alignment - 1u))
-                return 0;
-            tls = ph[i];
-            has_tls = 1;
-        }
-        if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0) continue;
-        if (ph[i].filesz > ph[i].memsz || ph[i].offset > app_file->size ||
-            ph[i].filesz > app_file->size - ph[i].offset ||
-            ph[i].vaddr > 0xFFFFFFFFu - ph[i].memsz) return 0;
-        has_load = 1;
-        if (ph[i].vaddr < min_v) min_v = ph[i].vaddr;
-        if (ph[i].vaddr + ph[i].memsz > max_v) max_v = ph[i].vaddr + ph[i].memsz;
-        if ((ph[i].flags & ELF_PF_X) && eh.entry >= ph[i].vaddr &&
-            eh.entry < ph[i].vaddr + ph[i].memsz) entry_ok = 1;
-    }
-    if (!has_load || has_dyn || !entry_ok) return 0;
-    if (min_v < USER_HIGH_ELF_MIN || max_v <= min_v || max_v > USER_HIGH_ELF_LIMIT) return 0;
-    if (has_tls) {
-        int tls_is_loaded = 0;
-        for (unsigned int i = 0; i < eh.phnum; i++) {
-            if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0 ||
-                tls.vaddr < ph[i].vaddr || tls.vaddr > ph[i].vaddr + ph[i].memsz ||
-                tls.memsz > ph[i].vaddr + ph[i].memsz - tls.vaddr) continue;
-            tls_is_loaded = 1;
-            break;
-        }
-        if (!tls_is_loaded) return 0;
-    }
-    if (min_vaddr_out) *min_vaddr_out = min_v;
-    if (max_vaddr_out) *max_vaddr_out = max_v;
-    if (tls_out) *tls_out = tls;
-    return 1;
-}
-
-static int load_high_elf32_streaming(const vfs_file_t* app_file, paging_space_t* space,
-                                     unsigned int* min_vaddr_out, unsigned int* max_vaddr_out,
-                                     unsigned int* entry_out, unsigned int* tls_base_out) {
-    unsigned int min_v = 0, max_v = 0;
-    elf32_phdr_t tls;
-    memset(&tls, 0, sizeof(tls));
-    if (!probe_high_elf32(app_file, &min_v, &max_v, &tls)) return -1;
-
-    elf32_ehdr_t eh;
-    if (vfs_read_at(app_file, 0, &eh, sizeof(eh)) != (int)sizeof(eh)) return -1;
-    elf32_phdr_t ph[32];
-    unsigned int ph_bytes = eh.phnum * (unsigned int)sizeof(elf32_phdr_t);
-    if (vfs_read_at(app_file, eh.phoff, ph, ph_bytes) != (int)ph_bytes) return -1;
-
-    unsigned int alloc_start = min_v & ~4095u;
-    unsigned int alloc_end = (max_v + 4095u) & ~4095u;
-    if (paging_alloc_user_range(space, alloc_start, alloc_end - alloc_start) != 0) return -1;
-
-    paging_switch_address_space(space);
-    for (unsigned int i = 0; i < eh.phnum; i++) {
-        if (ph[i].type != ELF_PT_LOAD || ph[i].memsz == 0) continue;
-        memset((void*)ph[i].vaddr, 0, ph[i].memsz);
-        if (ph[i].filesz > 0) {
-            if (vfs_read_at(app_file, ph[i].offset, (void*)ph[i].vaddr, ph[i].filesz) != (int)ph[i].filesz) {
-                return -1;
-            }
-        }
-    }
-    unsigned int tls_base = USER_HIGH_TLS_BASE;
-    if (paging_alloc_user_range(space, USER_HIGH_TLS_BASE, USER_HIGH_TLS_SIZE) != 0)
-        return -1;
-    memset((void*)USER_HIGH_TLS_BASE, 0, USER_HIGH_TLS_SIZE);
-    if (tls.memsz) {
-        unsigned int alignment = tls.align > 1u ? tls.align : 1u;
-        unsigned int tls_data_size = (tls.memsz + alignment - 1u) & ~(alignment - 1u);
-        if (tls.filesz && vfs_read_at(app_file, tls.offset,
-                (void*)USER_HIGH_TLS_BASE, tls.filesz) != (int)tls.filesz) return -1;
-        tls_base += tls_data_size;
-    }
-    /* i386 TLS variant II: %gs:0 points at the TCB just above the TLS block.
-     * tcb[1] is libc's thread pointer (0: the main thread); tcb[3] points
-     * at the descriptor of the TLS template, which libc copies for each new
-     * thread: { image address, image size, block size, alignment }. */
-    unsigned int* tcb = (unsigned int*)tls_base;
-    tcb[0] = tls_base;
-    tcb[1] = 0;
-    tcb[2] = tls_base;
-    tcb[3] = tls_base + 16u;
-    tcb[4] = tls.memsz ? tls.vaddr : 0;
-    tcb[5] = tls.filesz;
-    tcb[6] = tls.memsz;
-    tcb[7] = tls.align > 1u ? tls.align : 1u;
-    tcb[8] = 0;
-    if (min_vaddr_out) *min_vaddr_out = alloc_start;
-    if (max_vaddr_out) *max_vaddr_out = alloc_end;
-    if (entry_out) *entry_out = eh.entry;
-    if (tls_base_out) *tls_base_out = tls_base;
-    return 0;
-}
 
 typedef enum {
     USER_PROCESS_EMPTY = 0,
@@ -861,8 +53,7 @@ typedef struct {
     unsigned int heap_break;
     unsigned int heap_mapped;
     paging_space_t* vm_space;
-    dyn_module_t dyn_modules[USER_MAX_DYN_MODULES];
-    unsigned int dyn_module_count;
+    dyn_table_t dyn;
     unsigned int dyn_next_addr;
     int dyn_arena_mapped;
     unsigned int mmap_next;
@@ -877,13 +68,25 @@ typedef struct {
     int used;
     user_process_t* process;
 } usercmd_task_context_t;
-static usercmd_task_context_t g_usercmd_task_contexts[SCHED_MAX_TASKS];
+/* One context per task slot, from page frames on first use. */
+static usercmd_task_context_t* g_usercmd_task_contexts;
+static unsigned int g_usercmd_task_context_count;
+
+static int usercmd_task_contexts_ready(void) {
+    if (g_usercmd_task_contexts) return 1;
+    unsigned int count = sched_task_capacity();
+    unsigned int pages = (count * sizeof(usercmd_task_context_t) + 4095u) / 4096u;
+    g_usercmd_task_contexts = (usercmd_task_context_t*)paging_alloc_kernel_pages(pages);
+    if (!g_usercmd_task_contexts) return 0;
+    g_usercmd_task_context_count = count;
+    return 1;
+}
 
 static user_process_t* usercmd_active_process(void) {
     unsigned int pid = sched_current_pid();
     if (pid <= 1u) return &g_user_process;
 
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 0; i < g_usercmd_task_context_count; i++) {
         usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
         if (context->used && context->pid == pid && context->process)
             return context->process;
@@ -966,8 +169,7 @@ static void usercmd_cleanup_vm_space(void) {
     if (g_user_process.vm_space) sched_end_group_threads(g_user_process.pid);
     sched_set_current_tls_base(0);
     gdt_reset_user_tls();
-    memset(g_user_process.dyn_modules, 0, sizeof(g_user_process.dyn_modules));
-    g_user_process.dyn_module_count = 0;
+    dyn_table_free(&g_user_process.dyn);
     g_user_process.dyn_next_addr = USER_DYNAMIC_APP_BASE;
     g_user_process.dyn_arena_mapped = 0;
     g_user_process.mmap_next = USER_MMAP_BASE;
@@ -981,12 +183,161 @@ static void usercmd_cleanup_vm_space(void) {
     }
 }
 
+/* Region for one library of a high-address program, from its mmap window. */
+static unsigned int usercmd_dyn_place_high(unsigned int span) {
+    unsigned int address = usercmd_mmap(0, span, 7, 0);
+    return address == (unsigned int)-1 ? 0 : address;
+}
+
+/* Links a high-address program that was linked against shared libraries
+ * (its segments are loaded, in the current address space). The program is
+ * the first module, so its definitions come first in symbol lookup: the
+ * libraries use its libc and libstdc++, and its copies of their data
+ * (R_386_COPY). Its libraries (DT_NEEDED) and theirs are loaded into the
+ * mmap window, then the program is relocated. libc runs the libraries'
+ * constructors before main (SYS_DL_INIT_NEXT); the program's own are crt0's. */
+int usercmd_link_high_program(const elf32_phdr_t* dynamic, unsigned int min_v,
+                              unsigned int max_v, const elf32_phdr_t* tls,
+                              dyn_table_t* table) {
+    const elf32_dyn_t* dyn = (const elf32_dyn_t*)dynamic->vaddr;
+    unsigned int entries = dynamic->memsz / sizeof(elf32_dyn_t);
+    unsigned int hash_vaddr = 0, sym_vaddr = 0, str_vaddr = 0, str_size = 0, sym_entry_size = 0;
+    unsigned int rel_vaddr = 0, rel_size = 0, rel_entry_size = sizeof(elf32_rel_t);
+    unsigned int plt_rel_vaddr = 0, plt_rel_size = 0, plt_rel_type = ELF_DT_REL;
+    unsigned int count = 0;
+    for (; count < entries && dyn[count].tag != ELF_DT_NULL; count++) {
+        unsigned int value = dyn[count].value;
+        switch (dyn[count].tag) {
+            case ELF_DT_HASH: hash_vaddr = value; break;
+            case ELF_DT_SYMTAB: sym_vaddr = value; break;
+            case ELF_DT_STRTAB: str_vaddr = value; break;
+            case ELF_DT_STRSZ: str_size = value; break;
+            case ELF_DT_SYMENT: sym_entry_size = value; break;
+            case ELF_DT_REL: rel_vaddr = value; break;
+            case ELF_DT_RELSZ: rel_size = value; break;
+            case ELF_DT_RELENT: rel_entry_size = value; break;
+            case ELF_DT_JMPREL: plt_rel_vaddr = value; break;
+            case ELF_DT_PLTRELSZ: plt_rel_size = value; break;
+            case ELF_DT_PLTREL: plt_rel_type = value; break;
+            default: break;
+        }
+    }
+    if (count == entries || !hash_vaddr || !sym_vaddr || !str_vaddr || !str_size ||
+        sym_entry_size != sizeof(elf32_sym_t) || plt_rel_type != ELF_DT_REL ||
+        !image_range(hash_vaddr, 8, min_v, max_v) ||
+        !image_range(str_vaddr, str_size, min_v, max_v) ||
+        table->count != 0) return -1;
+    const unsigned int* hash = (const unsigned int*)hash_vaddr;
+    unsigned int symbol_count = hash[1];
+    if (!symbol_count || !image_range(hash_vaddr, 8 + 4 * (hash[0] + symbol_count), min_v, max_v) ||
+        symbol_count > (max_v - sym_vaddr) / sizeof(elf32_sym_t) ||
+        !image_range(sym_vaddr, symbol_count * sizeof(elf32_sym_t), min_v, max_v)) return -1;
+    const char* strtab = (const char*)str_vaddr;
+
+    if (dyn_table_add(table) < 0) return -1;
+    dyn_module_t* program = &table->modules[0];
+    program->used = 1;
+    program->refcount = 1;
+    program->min_vaddr = min_v;
+    program->max_vaddr = max_v;
+    program->symtab = (const elf32_sym_t*)sym_vaddr;
+    program->sym_count = symbol_count;
+    program->strtab = strtab;
+    program->str_size = str_size;
+    program->hash = hash;
+    if (tls->memsz) {
+        program->tls_image = tls->vaddr;
+        program->tls_file_size = tls->filesz;
+        program->tls_memory_size = tls->memsz;
+        program->tls_alignment = tls->align > 1u ? tls->align : 1u;
+        program->tls_module_id = CYKOS_TLS_MAIN_MODULE;
+    }
+
+    /* The mmap window of a high-address program, also while execve still
+     * runs as the program being replaced. */
+    int saved_high = g_user_process.is_high_process;
+    unsigned int saved_next = g_user_process.mmap_next;
+    g_user_process.is_high_process = 1;
+    g_user_process.mmap_next = USER_HIGH_MMAP_BASE;
+    g_dyn_place = usercmd_dyn_place_high;
+    int result = 0, has_kernel_import = 0;
+    for (unsigned int i = 0; i < count && result == 0; i++) {
+        if (dyn[i].tag != ELF_DT_NEEDED) continue;
+        if (dyn[i].value >= str_size) { result = -1; break; }
+        const char* name = strtab + dyn[i].value;
+        if (dyn_find_loaded(table->modules, table->count, name) >= 0) continue;
+        unsigned char* file = (unsigned char*)0;
+        unsigned int file_size = 0, next = 0;
+        if (dyn_open_library_file(name, &file, &file_size) != 0) {
+            print_color_string("CykShell: cannot load library ", VGA_RED);
+            print_string(name);
+            print_string("\n");
+            result = -1;
+            break;
+        }
+        result = load_elf_et_dyn_internal(name, file, file_size, (unsigned char*)0, 0, USER_APP_BASE,
+                                          (void*)0, table, &next, 1,
+                                          &has_kernel_import, (void*)0);
+        dyn_file_free(file, file_size);
+        if (result != 0) {
+            print_color_string("CykShell: cannot link library ", VGA_RED);
+            print_string(name);
+            print_string("\n");
+        }
+    }
+    g_dyn_place = 0;
+    g_user_process.is_high_process = saved_high;
+    g_user_process.mmap_next = saved_next;
+    if (result != 0 || has_kernel_import) return -1;
+
+    if (resolve_elf_relocations(0, min_v, max_v, rel_vaddr, rel_size, rel_entry_size, sym_vaddr,
+                                symbol_count, str_vaddr, str_size, table->modules, table->count,
+                                CYKOS_TLS_MAIN_MODULE, &has_kernel_import) != 0 ||
+        resolve_elf_relocations(0, min_v, max_v, plt_rel_vaddr, plt_rel_size, sizeof(elf32_rel_t),
+                                sym_vaddr, symbol_count, str_vaddr, str_size, table->modules, table->count,
+                                CYKOS_TLS_MAIN_MODULE, &has_kernel_import) != 0 || has_kernel_import) {
+        print_color_string("CykShell: unresolved symbols in program\n", VGA_RED);
+        return -1;
+    }
+    return 0;
+}
+
+#define USER_RTLD_NOLOAD 4
+
 unsigned int usercmd_dlopen(const char* path, int flags) {
-    (void)flags;
     if (!path || !path[0] || !g_user_process.vm_space) return 0;
-    unsigned int dyn_size = g_user_process.is_high_process
-        ? USER_HIGH_DYNAMIC_APP_MAX_SIZE : USER_DYNAMIC_APP_MAX_SIZE;
+    unsigned int dyn_size = USER_DYNAMIC_APP_MAX_SIZE;
     unsigned int dyn_limit = USER_DYNAMIC_APP_BASE + dyn_size;
+
+    int existing = dyn_find_loaded(g_user_process.dyn.modules, g_user_process.dyn.count, path);
+    if (existing >= 0) {
+        g_user_process.dyn.modules[existing].refcount++;
+        return (unsigned int)(existing + 1);
+    }
+    if ((unsigned int)flags & USER_RTLD_NOLOAD) return 0;
+
+    /* High-address programs keep the low 32 MiB for the kernel (its heap is
+     * at 4-8 MiB there), so their libraries go into the mmap window. */
+    if (g_user_process.is_high_process) {
+        unsigned char* file = (unsigned char*)0;
+        unsigned int file_size = 0;
+        int slot = -1, has_kernel_import = 0;
+        unsigned int next = 0;
+        g_dyn_place = usercmd_dyn_place_high;
+        if (dyn_open_library_file(path, &file, &file_size) != 0) {
+            g_dyn_place = 0;
+            return 0;
+        }
+        int res = load_elf_et_dyn_internal(path, file, file_size, (unsigned char*)0, 0,
+                                           USER_APP_BASE, (void*)0,
+                                           &g_user_process.dyn, &next,
+                                           1, &has_kernel_import, &slot);
+        dyn_file_free(file, file_size);
+        g_dyn_place = 0;
+        /* Kernel imports would need ring 0, which high programs never have. */
+        if (res != 0 || slot < 0 || has_kernel_import) return 0;
+        return (unsigned int)(slot + 1);
+    }
 
     if (!g_user_process.dyn_arena_mapped) {
         if (paging_alloc_user_range(g_user_process.vm_space, USER_DYNAMIC_APP_BASE,
@@ -997,14 +348,7 @@ unsigned int usercmd_dlopen(const char* path, int flags) {
         g_user_process.dyn_next_addr = USER_DYNAMIC_APP_BASE;
     }
 
-    int existing = dyn_find_loaded(g_user_process.dyn_modules, g_user_process.dyn_module_count, path);
-    if (existing >= 0) {
-        g_user_process.dyn_modules[existing].refcount++;
-        return (unsigned int)(existing + 1);
-    }
-
-    if (g_user_process.dyn_module_count >= USER_MAX_DYN_MODULES ||
-        g_user_process.dyn_next_addr >= dyn_limit) {
+    if (g_user_process.dyn_next_addr >= dyn_limit) {
         return 0;
     }
 
@@ -1020,8 +364,7 @@ unsigned int usercmd_dlopen(const char* path, int flags) {
     int has_kernel_import = 0;
     int res = load_elf_et_dyn_internal(path, file, file_size, (unsigned char*)base, cap,
                                        USER_APP_BASE, (void*)0,
-                                       g_user_process.dyn_modules,
-                                       &g_user_process.dyn_module_count,
+                                       &g_user_process.dyn,
                                        &g_user_process.dyn_next_addr,
                                        1, &has_kernel_import, &slot);
     free(file);
@@ -1035,22 +378,41 @@ unsigned int usercmd_dlsym(int handle, const char* symbol) {
     if (!symbol || !symbol[0]) return 0;
     unsigned int addr = 0;
     if (handle == 0) {
-        if (dyn_lookup_global(g_user_process.dyn_modules, g_user_process.dyn_module_count,
+        if (dyn_lookup_global(g_user_process.dyn.modules, g_user_process.dyn.count,
                               symbol, &addr) == 0) {
             return addr;
         }
         return 0;
     }
-    if (handle < 1 || (unsigned int)handle > g_user_process.dyn_module_count) return 0;
-    const dyn_module_t* mod = &g_user_process.dyn_modules[handle - 1];
+    if (handle < 1 || (unsigned int)handle > g_user_process.dyn.count) return 0;
+    const dyn_module_t* mod = &g_user_process.dyn.modules[handle - 1];
     if (!mod->used) return 0;
     if (dyn_lookup_in_module(mod, symbol, &addr) == 0) return addr;
     return 0;
 }
 
+/* The next library constructor that has not run, or 0. Libraries loaded
+ * later (dependencies come after the library that needs them) run first. */
+unsigned int usercmd_dl_init_next(void) {
+    for (unsigned int i = g_user_process.dyn.count; i-- > 0;) {
+        dyn_module_t* mod = &g_user_process.dyn.modules[i];
+        if (!mod->used) continue;
+        if (mod->init_func) {
+            unsigned int f = mod->init_func;
+            mod->init_func = 0;
+            return f;
+        }
+        while (mod->init_next < mod->init_count) {
+            unsigned int f = ((const unsigned int*)mod->init_array)[mod->init_next++];
+            if (f && f != 0xFFFFFFFFu) return f;
+        }
+    }
+    return 0;
+}
+
 int usercmd_dlclose(int handle) {
-    if (handle < 1 || (unsigned int)handle > g_user_process.dyn_module_count) return -1;
-    dyn_module_t* mod = &g_user_process.dyn_modules[handle - 1];
+    if (handle < 1 || (unsigned int)handle > g_user_process.dyn.count) return -1;
+    dyn_module_t* mod = &g_user_process.dyn.modules[handle - 1];
     if (!mod->used) return -1;
     if (mod->refcount > 0) mod->refcount--;
     return 0;
@@ -1059,8 +421,8 @@ int usercmd_dlclose(int handle) {
 int usercmd_tls_module_info(unsigned int module_id, cykos_tls_module_info_t* info) {
     if (!info || module_id < CYKOS_TLS_DSO_MODULE_BASE) return -1;
     unsigned int index = module_id - CYKOS_TLS_DSO_MODULE_BASE;
-    if (index >= g_user_process.dyn_module_count) return -1;
-    const dyn_module_t* mod = &g_user_process.dyn_modules[index];
+    if (index >= g_user_process.dyn.count) return -1;
+    const dyn_module_t* mod = &g_user_process.dyn.modules[index];
     if (!mod->used || mod->tls_module_id != module_id || !mod->tls_memory_size) return -1;
     info->image = mod->tls_image;
     info->file_size = mod->tls_file_size;
@@ -1569,7 +931,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
     }
 
     unsigned int high_min = 0, high_max = 0;
-    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max, (elf32_phdr_t*)0);
+    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max, (elf32_phdr_t*)0, (elf32_phdr_t*)0);
     unsigned int user_tls_base = 0;
     paging_space_t* app_space = (paging_space_t*)0;
     unsigned int active_stack_base = USER_APP_STACK_BASE;
@@ -1587,8 +949,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
         }
         g_user_process.vm_space = app_space;
         g_user_process.heap_mapped = 0;
-        memset(g_user_process.dyn_modules, 0, sizeof(g_user_process.dyn_modules));
-        g_user_process.dyn_module_count = 0;
+        dyn_table_free(&g_user_process.dyn);
         g_user_process.dyn_next_addr = USER_DYNAMIC_APP_BASE;
         g_user_process.dyn_arena_mapped = 0;
         g_user_process.is_high_process = 1;
@@ -1597,7 +958,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
 
         unsigned int loaded_min = 0, loaded_max = 0;
         if (load_high_elf32_streaming(&app_entry, app_space, &loaded_min, &loaded_max,
-                                      &entry_address, &user_tls_base) != 0) {
+                                      &entry_address, &user_tls_base, &g_user_process.dyn) != 0) {
             usercmd_cleanup_vm_space();
             g_usercmd_active = 0;
             print_color_string("CykShell: failed to load high ELF: ", VGA_RED);
@@ -1655,8 +1016,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
         }
         g_user_process.vm_space = app_space;
         g_user_process.heap_mapped = 0;
-        memset(g_user_process.dyn_modules, 0, sizeof(g_user_process.dyn_modules));
-        g_user_process.dyn_module_count = 0;
+        dyn_table_free(&g_user_process.dyn);
         g_user_process.dyn_next_addr = USER_DYNAMIC_APP_BASE;
         g_user_process.dyn_arena_mapped = (is_elf && elf_type == ELF_ET_DYN) ? 1 : 0;
         g_user_process.is_high_process = 0;
@@ -1673,8 +1033,7 @@ int exec_user_command(const char* cmd_name, const char* args) {
                 ? load_elf_et_dyn_internal(target_file, staged_image, app_entry.size,
                                            (unsigned char*)dest, USER_DYNAMIC_APP_MAX_SIZE,
                                            USER_APP_BASE, &entry_address,
-                                           g_user_process.dyn_modules,
-                                           &g_user_process.dyn_module_count,
+                                           &g_user_process.dyn,
                                            &g_user_process.dyn_next_addr,
                                            1, &has_kernel_import, (void*)0)
                 : elf_type == ELF_ET_EXEC
@@ -2076,9 +1435,9 @@ unsigned int usercmd_current_pid(void) {
 }
 
 void usercmd_clone_task_context(unsigned int child_pid, paging_space_t* child_space) {
-    if (child_pid <= 1u || !child_space) return;
+    if (child_pid <= 1u || !child_space || !usercmd_task_contexts_ready()) return;
     usercmd_task_context_t* available = (usercmd_task_context_t*)0;
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 0; i < g_usercmd_task_context_count; i++) {
         usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
         if (context->used && context->pid == child_pid) {
             available = context;
@@ -2093,6 +1452,10 @@ void usercmd_clone_task_context(unsigned int child_pid, paging_space_t* child_sp
     user_process_t* child_process = (user_process_t*)kmalloc(sizeof(user_process_t));
     if (!child_process) return;
     *child_process = g_user_process;
+    if (dyn_table_copy(&child_process->dyn, &g_user_process.dyn) != 0) {
+        free(child_process);
+        return;
+    }
     child_process->pid = child_pid;
     child_process->vm_space = child_space;
     available->pid = child_pid;
@@ -2101,9 +1464,10 @@ void usercmd_clone_task_context(unsigned int child_pid, paging_space_t* child_sp
 }
 
 void usercmd_forget_task_context(unsigned int pid) {
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 0; i < g_usercmd_task_context_count; i++) {
         usercmd_task_context_t* context = &g_usercmd_task_contexts[i];
         if (context->used && context->pid == pid) {
+            if (context->process) dyn_table_free(&context->process->dyn);
             free(context->process);
             memset(context, 0, sizeof(*context));
             return;
@@ -2186,7 +1550,7 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     }
 
     unsigned int high_min = 0, high_max = 0;
-    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max, (elf32_phdr_t*)0);
+    int is_high_elf = probe_high_elf32(&app_entry, &high_min, &high_max, (elf32_phdr_t*)0, (elf32_phdr_t*)0);
     paging_space_t* old_space = sched_get_current_vm_space();
     paging_space_t* new_space = paging_create_address_space();
     if (!new_space) {
@@ -2200,9 +1564,7 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
     unsigned int loaded_max = 0;
     unsigned int new_tls_base = 0;
     unsigned short elf_type = ELF_ET_EXEC;
-    dyn_module_t local_mods[USER_MAX_DYN_MODULES];
-    memset(local_mods, 0, sizeof(local_mods));
-    unsigned int local_mod_cnt = 0;
+    dyn_table_t local_dyn = { (dyn_module_t*)0, 0, 0 };
     unsigned int local_next_addr = USER_DYNAMIC_APP_BASE;
 
     if (is_high_elf) {
@@ -2214,7 +1576,8 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
         sched_set_current_vm_space(new_space);
         unsigned int loaded_min = 0;
         if (load_high_elf32_streaming(&app_entry, new_space, &loaded_min, &loaded_max,
-                                      &entry_address, &new_tls_base) != 0) {
+                                      &entry_address, &new_tls_base, &local_dyn) != 0) {
+            dyn_table_free(&local_dyn);
             sched_set_current_vm_space(old_space);
             paging_switch_address_space(old_space);
             paging_destroy_address_space(new_space);
@@ -2260,11 +1623,12 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
             ? load_elf_et_dyn_internal(st->kpath, staged, app_entry.size,
                                        (unsigned char*)target_base, target_cap,
                                        USER_APP_BASE, &entry_address,
-                                       local_mods, &local_mod_cnt, &local_next_addr,
+                                       &local_dyn, &local_next_addr,
                                        1, &has_kernel_import, (void*)0)
             : load_static_elf32(staged, app_entry.size, (unsigned char*)target_base, &entry_address);
         free(staged);
         if (load_res != 0 || has_kernel_import) {
+            dyn_table_free(&local_dyn);
             sched_set_current_vm_space(old_space);
             paging_switch_address_space(old_space);
             paging_destroy_address_space(new_space);
@@ -2316,8 +1680,8 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
 
     if (old_space && old_space == g_user_process.vm_space) {
         g_user_process.vm_space = new_space;
-        memcpy(g_user_process.dyn_modules, local_mods, sizeof(local_mods));
-        g_user_process.dyn_module_count = local_mod_cnt;
+        dyn_table_free(&g_user_process.dyn);
+        g_user_process.dyn = local_dyn;
         g_user_process.dyn_next_addr = local_next_addr;
         g_user_process.dyn_arena_mapped = (elf_type == ELF_ET_DYN) ? 1 : 0;
         g_user_process.is_high_process = is_high_elf;
@@ -2329,6 +1693,8 @@ int usercmd_execve(const char* path, char* const argv[], char* const envp[], reg
             g_user_process.heap_mapped = 0;
             g_user_process.mmap_next = USER_HIGH_MMAP_BASE;
         }
+    } else {
+        dyn_table_free(&local_dyn);
     }
     if (old_space && old_space != new_space) {
         paging_destroy_address_space(old_space);
@@ -2444,8 +1810,8 @@ unsigned int usercmd_map_device(unsigned int physical, unsigned int length) {
 /* Maps `length` bytes of shared memory object `id` from `offset`. Ordinary
  * apps get a window of their own above the framebuffer window; high-address
  * programs use their mmap window. Returns the address or -errno. */
-int usercmd_mmap_shared(unsigned int addr, unsigned int length, int flags, int id,
-                        unsigned int offset, int writable) {
+int usercmd_place_shared(unsigned int addr, unsigned int length, int flags,
+                         unsigned int* target_out, paging_space_t** space_out) {
     paging_space_t* space = sched_get_current_vm_space();
     if (!space) space = paging_get_active_address_space();
     if (!space) return -ENODEV;   /* ring-0 compatibility apps have no address space */
@@ -2463,7 +1829,18 @@ int usercmd_mmap_shared(unsigned int addr, unsigned int length, int flags, int i
         target = usercmd_find_mmap_hole(space, base, limit, base, aligned_len);
         if (!target) return -ENOMEM;
     }
-    int r = shm_map(space, id, target, offset, aligned_len, writable);
+    *target_out = target;
+    *space_out = space;
+    return 0;
+}
+
+int usercmd_mmap_shared(unsigned int addr, unsigned int length, int flags, int id,
+                        unsigned int offset, int writable) {
+    unsigned int target;
+    paging_space_t* space;
+    int r = usercmd_place_shared(addr, length, flags, &target, &space);
+    if (r < 0) return r;
+    r = shm_map(space, id, target, offset, (length + 4095u) & ~4095u, writable);
     return r < 0 ? r : (int)target;
 }
 
@@ -2488,6 +1865,9 @@ int usercmd_mprotect(unsigned int addr, unsigned int length, unsigned int prot) 
     paging_space_t* space = sched_get_current_vm_space();
     if (!space) space = paging_get_active_address_space();
     if (!space) return -ENOMEM;
+    /* Pages shared from the file cache are never written. */
+    if ((prot & 2u) && length <= 0xFFFFFFFFu - addr && shm_range_sealed(space, addr, addr + length)) return -EACCES;
+    if ((prot & 2u) && length <= 0xFFFFFFFFu - addr) shm_range_made_writable(space, addr, addr + length);
     return paging_protect_user_range(space, addr, length, (prot & 1u) != 0, (prot & 2u) != 0,
                                      (prot & 4u) != 0) == 0 ? 0 : -ENOMEM;
 }

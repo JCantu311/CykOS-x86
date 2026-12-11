@@ -1,0 +1,38 @@
+CykOS: uname() for DefineSelf on every POSIX system, and a lock file
+created with O_EXCL where the file system has no hard links.
+
+--- a/os/access.c
++++ b/os/access.c
+@@ -120,8 +120,8 @@
+ #include <sys/un.h>
+ #endif
+ 
+-#if defined(SVR4) ||  (defined(SYSV) && defined(__i386__)) || defined(__GNU__)
+-#include <sys/utsname.h>
++#ifndef WIN32
++#include <sys/utsname.h> /* uname() in DefineSelf */
+ #endif
+ #if defined(SYSV) &&  defined(__i386__)
+ #include <sys/stream.h>
+--- a/os/utils.c
++++ b/os/utils.c
+@@ -327,6 +327,19 @@
+     haslock = 0;
+     while ((!haslock) && (i++ < 3)) {
+         haslock = (link(tmp, LockFile) == 0);
++        if (!haslock && (errno == ENOSYS || errno == EPERM || errno == EOPNOTSUPP)) {
++            /* A file system without hard links: create the lock file
++             * itself, which is just as exclusive. */
++            int fd = open(LockFile, O_CREAT | O_EXCL | O_WRONLY, 0644);
++            if (fd >= 0) {
++                haslock = (write(fd, pid_str, 11) == 11);
++                close(fd);
++                if (!haslock)
++                    unlink(LockFile);
++                else
++                    unlink(tmp);
++            }
++        }
+         if (haslock) {
+             /*
+              * We're done.

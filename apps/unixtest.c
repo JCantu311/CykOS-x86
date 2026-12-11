@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -130,6 +131,9 @@ static void named(void) {
     unlink("/tmp/unixtest.sock");
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     check(s >= 0 && bind(s, (struct sockaddr*)&addr, len) == 0 && listen(s, 4) == 0, "bind and listen", errno);
+    struct stat st;
+    check(stat("/tmp/unixtest.sock", &st) == 0 && S_ISSOCK(st.st_mode), "stat shows a bound name as a socket",
+          errno);
     int s2 = socket(AF_UNIX, SOCK_STREAM, 0);
     check(bind(s2, (struct sockaddr*)&addr, len) < 0 && errno == EADDRINUSE, "a second bind is EADDRINUSE", errno);
     struct sockaddr_un other;
@@ -170,6 +174,7 @@ static void named(void) {
     int waiting = socket(AF_UNIX, SOCK_STREAM, 0);
     check(connect(waiting, (struct sockaddr*)&addr, len) == 0, "connect completes before accept", errno);
     check(unlink("/tmp/unixtest.sock") == 0, "unlink releases the name", errno);
+    check(stat("/tmp/unixtest.sock", &st) < 0 && errno == ENOENT, "after unlink stat finds nothing", errno);
     int late = socket(AF_UNIX, SOCK_STREAM, 0);
     check(connect(late, (struct sockaddr*)&addr, len) < 0 && errno == ECONNREFUSED, "after unlink: ECONNREFUSED",
           errno);

@@ -35,7 +35,7 @@ size_t mbrtowc(wchar_t* pwc, const char* s, size_t n, mbstate_t* ps) {
     }
     if (n == 0) return (size_t)-2;
 
-    if (!__cykos_ctype_utf8) {
+    if (!__cykos_ctype_is_utf8()) {
         unsigned char c = (unsigned char)s[0];
         if (pwc) *pwc = (wchar_t)c;
         return c ? 1 : 0;
@@ -81,7 +81,7 @@ size_t wcrtomb(char* s, wchar_t wc, mbstate_t* ps) {
     if (!s) { s = buf; wc = 0; }
     ps->count = 0;
     unsigned long c = (unsigned long)wc;
-    if (!__cykos_ctype_utf8) {
+    if (!__cykos_ctype_is_utf8()) {
         if (c > 0xFF) { errno = EILSEQ; return (size_t)-1; }
         s[0] = (char)c;
         return 1;
@@ -139,13 +139,13 @@ int wctomb(char* s, wchar_t wc) {
 
 wint_t btowc(int c) {
     if (c == EOF) return WEOF;
-    if (__cykos_ctype_utf8 && (unsigned char)c >= 0x80) return WEOF;
+    if (__cykos_ctype_is_utf8() && (unsigned char)c >= 0x80) return WEOF;
     return (wint_t)(unsigned char)c;
 }
 
 int wctob(wint_t wc) {
     if (wc < 0) return EOF;
-    if (__cykos_ctype_utf8) return wc < 0x80 ? wc : EOF;
+    if (__cykos_ctype_is_utf8()) return wc < 0x80 ? wc : EOF;
     return wc <= 0xFF ? wc : EOF;
 }
 

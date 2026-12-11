@@ -11,8 +11,9 @@
  *
  * Shift+PageUp/PageDown or the wheel scroll back through 1000 lines.
  * Dragging selects text and copies it; the middle button, Shift+Insert or
- * Ctrl+Shift+V pastes. Resizing the window resizes the terminal. The window
- * closes when the program exits.
+ * Ctrl+Shift+V pastes; Ctrl+Shift+C copies the selection again. The desktop
+ * bar's File and Edit menus have New Terminal, Copy and Paste. Resizing the
+ * window resizes the terminal. The window closes when the program exits.
  *
  * The console shell (CykShell) drives the text screen itself and cannot run
  * on a pseudo-terminal, so the default is sh; programs that write through
@@ -30,6 +31,8 @@
 #include <unistd.h>
 
 #include <cykwin.h>
+
+CYKWIN_APP("Terminal", "Accessories", ""); /* for the Home menu (cykwin.h) */
 
 #define PAD 4
 #define HISTORY_MAX 1000
@@ -63,10 +66,13 @@ static const gfx_color_t PALETTE[16] = {
     GFX_RGB(0x5c, 0x61, 0x70), GFX_RGB(0xf0, 0x60, 0x66), GFX_RGB(0x8a, 0xd8, 0x7a), GFX_RGB(0xf2, 0xcc, 0x60),
     GFX_RGB(0x6f, 0xa6, 0xf5), GFX_RGB(0xcf, 0x8a, 0xe8), GFX_RGB(0x62, 0xd4, 0xdc), GFX_RGB(0xf6, 0xf7, 0xfa),
 };
-#define DEFAULT_FG GFX_RGB(0xdc, 0xde, 0xe6)
-#define DEFAULT_BG GFX_RGB(0x16, 0x18, 0x20)
-#define CURSOR_COLOR GFX_RGB(0x9a, 0xc0, 0xff)
-#define SELECT_BG GFX_RGB(0x3a, 0x5a, 0x96)
+/* The theme's ink on white; the cursor and the selection in the accent
+ * colour. Programs may still ask for the colours above. */
+#define DEFAULT_FG GFX_THEME_INK
+#define DEFAULT_BG GFX_WHITE
+#define CURSOR_COLOR GFX_THEME_ACCENT
+#define SELECT_FG GFX_WHITE
+#define SELECT_BG GFX_THEME_ACCENT
 
 static cykwin_conn_t* conn;
 static cykwin_window_t* win;
@@ -101,7 +107,6 @@ static int view;                  /* lines scrolled back */
 /* Selection, in "lines": 0..history_count-1 are history, then the screen. */
 static int sel_active, sel_dragging;
 static int sel_x0, sel_l0, sel_x1, sel_l1;
-static char* clipboard;
 
 /* Parser. */
 enum { S_GROUND, S_ESC, S_CSI, S_OSC, S_OSC_ESC, S_CHARSET };
@@ -788,7 +793,10 @@ static void draw_row(gfx_surface_t* s, int r) {
         }
         if (c.attr & A_DIM) fg = gfx_color_mix(fg, bg, 100);
         int is_cursor = view == 0 && r == cy && x == cx && cursor_visible;
-        if (selected(x, l)) bg = SELECT_BG;
+        if (selected(x, l)) {
+            fg = SELECT_FG;
+            bg = SELECT_BG;
+        }
         if (is_cursor && focused) {
             fg = DEFAULT_BG;
             bg = CURSOR_COLOR;
@@ -873,17 +881,52 @@ static void copy_selection(void) {
         if (l != bl) text[len++] = '\n';
     }
     text[len] = 0;
-    free(clipboard);
-    clipboard = text;
+    cykwin_clipboard_set(conn, text, len);
+    free(text);
 }
 
 static void paste(void) {
-    if (!clipboard) return;
+    size_t n;
+    char* clip = cykwin_clipboard_get(conn, &n);
+    if (!clip) return;
     /* Lines end with CR, as typed. */
-    for (const char* p = clipboard; *p; p++) {
-        char c = *p == '\n' ? '\r' : *p;
-        write_all(&c, 1);
+    for (size_t i = 0; i < n; i++)
+        if (clip[i] == '\n') clip[i] = '\r';
+    write_all(clip, n);
+    free(clip);
+}
+
+/* ---- The bar's menus -------------------------------------------------------- */
+
+enum { MENU_NEW = 1, MENU_COPY, MENU_PASTE };
+
+static const cykwin_menu_item_t MENU[] = {
+    { "File", MENU_NEW, "New Terminal", 0, 0 },
+    { "Edit", MENU_COPY, "Copy", "Ctrl+Shift+C", 0 },
+    { "Edit", MENU_PASTE, "Paste", "Ctrl+Shift+V", 0 },
+};
+
+/* Starts another terminal, in a process of its own so that this one's
+ * waitpid for its program is not disturbed. */
+static void new_terminal(void) {
+    pid_t p = fork();
+    if (p == 0) {
+        if (fork() == 0) {
+            setsid();
+            close(master);
+            char* argv[] = { "/usr/bin/cykterm.bin", 0 };
+            execv(argv[0], argv);
+            _exit(127);
+        }
+        _exit(0);
     }
+    if (p > 0) waitpid(p, 0, 0);
+}
+
+static void menu_command(unsigned int id) {
+    if (id == MENU_NEW) new_terminal();
+    else if (id == MENU_COPY) copy_selection();
+    else if (id == MENU_PASTE) paste();
 }
 
 /* ---- Input ------------------------------------------------------------------ */
@@ -1080,6 +1123,7 @@ int main(int argc, char** argv) {
     }
     cykwin_window_set_size_limits(win, MIN_COLS * cw + 2 * PAD, MIN_ROWS * ch + 2 * PAD, 0, 0);
     cykwin_window_set_cursor(win, CYKWIN_CURSOR_TEXT);
+    cykwin_window_set_menu(win, MENU, (int)(sizeof MENU / sizeof MENU[0]));
     redraw();
 
     int running = 1;
@@ -1104,6 +1148,7 @@ int main(int argc, char** argv) {
                 all_dirty = 1;
                 break;
             }
+            case CYKWIN_EVENT_MENU: menu_command((unsigned int)ev.value); break;
             case CYKWIN_EVENT_CLOSE: running = 0; break;
             }
         }

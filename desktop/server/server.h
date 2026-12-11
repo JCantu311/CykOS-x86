@@ -55,7 +55,9 @@ const cursor_t* cursor_get(int shape);
 /* The image at `path` scaled to fill width x height (cropped to keep its
  * shape), or a plain gradient if it cannot be loaded. Never NULL unless out
  * of memory. */
+/* path: an image file or a colour "#RRGGBB"; NULL or unreadable: teal. */
 gfx_surface_t* wallpaper_create(const char* path, int width, int height);
+int wallpaper_is_colour(const char* path);
 
 /* ---- Keyboard layout (keymap.c) ------------------------------------------ */
 
@@ -69,11 +71,10 @@ uint32_t keymap_codepoint(unsigned int code, unsigned int modifiers);
 #define WINDOW_BUFFERS 4
 
 /* Decorations around normal windows (decor.c). */
-#define DECOR_TITLE 28   /* title bar height, above the content */
-#define DECOR_BORDER 1
-#define DECOR_SHADOW 12  /* how far the shadow reaches */
+#define DECOR_TITLE 32   /* frame, title bar and dividing line above the content */
+#define DECOR_BORDER 1   /* frame on the other sides */
+#define DECOR_SHADOW 14  /* the soft shadow around the frame (gfx_draw_shadow) */
 #define DECOR_GRIP 5     /* resize handles reach this far outside the frame */
-#define DECOR_RADIUS 8   /* rounded top corners */
 #define MIN_WINDOW_SIZE 40
 
 /* Where the pointer is on a window. */
@@ -127,6 +128,9 @@ typedef struct window {
     wbuffer_t buffers[WINDOW_BUFFERS];
     int current;          /* index of the buffer shown, -1 if none */
     char title[CYKWIN_TITLE_MAX];
+    char* menu;           /* SET_MENU text (malloc'd), or NULL */
+    size_t menu_length;
+    uint32_t menu_version;/* bumped by each SET_MENU; 0 while there is none */
 } window_t;
 
 struct client {
@@ -160,6 +164,7 @@ typedef struct {
 
     int pointer_x, pointer_y;
     unsigned int modifiers;    /* CYK_MOD_* of the last input event */
+    int meta_alone;            /* the Super key is down and no other key went down since */
     const cursor_t* cursor;    /* shown now (NULL: hidden) */
     gfx_rect_t cursor_rect;    /* where the pointer image is drawn */
 
@@ -185,6 +190,9 @@ typedef struct {
     unsigned int last_title_click;
     window_t* last_title_window;
 
+    char* clipboard;           /* CLIPBOARD text, shared by all programs */
+    size_t clipboard_length;
+
     region_t damage;           /* areas to repaint */
     server_stats_t stats;
 } server_t;
@@ -208,7 +216,7 @@ int window_visible(const window_t* w);
 int window_decorated(const window_t* w);
 gfx_rect_t window_rect(const window_t* w);   /* the content */
 gfx_rect_t window_frame(const window_t* w);  /* content and decorations */
-gfx_rect_t window_bounds(const window_t* w); /* everything drawn, shadow included */
+gfx_rect_t window_bounds(const window_t* w); /* everything drawn for it */
 /* The topmost visible window at x, y and which part of it is there. */
 window_t* window_at(server_t* s, int x, int y, int* part, int* edges);
 window_t* window_create(server_t* s, client_t* c, uint32_t id, const cykwin_req_create_t* req);
@@ -231,6 +239,7 @@ void window_committed(server_t* s, window_t* w, gfx_rect_t old);
 void window_close_popups(server_t* s, window_t* keep);
 /* The geometry asked for if a CONFIGURE is pending, else the current one. */
 gfx_rect_t window_configuring_rect(const window_t* w);
+void window_fit_new(server_t* s, window_t* w, int width, int height);
 void window_set_maximised(server_t* s, window_t* w, int on);
 void window_set_minimised(server_t* s, window_t* w, int on);
 void window_activate(server_t* s, window_t* w);
@@ -244,8 +253,9 @@ uint32_t window_state(const server_t* s, const window_t* w);
 /* decor.c */
 /* Draws the shadow and frame of a decorated window, clipped to `area`. */
 void decor_paint(server_t* s, const window_t* w, gfx_rect_t area);
-/* Which part of the frame x, y is on (PART_NONE if outside it and its grips). */
-int decor_hit(const window_t* w, int x, int y, int* edges);
+/* Which part of the frame x, y is on (PART_NONE if outside it and its
+ * grips); only the focused window has boxes. */
+int decor_hit(const server_t* s, const window_t* w, int x, int y, int* edges);
 
 /* client.c */
 int client_listen(server_t* s);

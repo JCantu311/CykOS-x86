@@ -316,6 +316,52 @@ static void test_wtf_signal_suspend_resume(void) {
           "WTF-style SIGUSR1 suspends and resumes a worker thread");
 }
 
+/* ---- pause: returns after a handler, not for an ignored signal ---- */
+static volatile int g_pause_state;   /* 1: about to pause, 2: returned */
+static volatile int g_pause_result, g_pause_errno, g_pause_seen;
+
+static void pause_handler(int signal) {
+    g_pause_seen = signal;
+}
+
+static void* pause_worker(void* arg) {
+    (void)arg;
+    g_pause_state = 1;
+    errno = 0;
+    g_pause_result = pause();
+    g_pause_errno = errno;
+    g_pause_state = 2;
+    return NULL;
+}
+
+static void test_pause(void) {
+    struct sigaction action, old_action;
+    memset(&action, 0, sizeof(action));
+    action.sa_handler = pause_handler;
+    sigemptyset(&action.sa_mask);
+    g_pause_state = 0;
+    g_pause_seen = 0;
+    pthread_t thread;
+    int ok = sigaction(SIGUSR1, &action, &old_action) == 0;
+    if (!ok || pthread_create(&thread, NULL, pause_worker, NULL) != 0) {
+        if (ok) sigaction(SIGUSR1, &old_action, NULL);
+        check(0, "pause returns after a handler, not for SIGCHLD");
+        return;
+    }
+    while (!g_pause_state) sched_yield();
+    usleep(20000);
+    /* SIGCHLD's default action ignores it: pause must keep waiting. */
+    ok = pthread_kill(thread, SIGCHLD) == 0;
+    usleep(50000);
+    int still_paused = g_pause_state == 1;
+    ok = ok && pthread_kill(thread, SIGUSR1) == 0;
+    pthread_join(thread, NULL);
+    sigaction(SIGUSR1, &old_action, NULL);
+    check(ok && still_paused && g_pause_state == 2 && g_pause_result == -1 &&
+          g_pause_errno == EINTR && g_pause_seen == SIGUSR1,
+          "pause returns after a handler, not for SIGCHLD");
+}
+
 /* ---- many threads in turn: descriptors and stacks are reclaimed ---- */
 static void* nop(void* arg) { return arg; }
 
@@ -327,6 +373,29 @@ static void test_many(void) {
         ok = pthread_create(&t, NULL, nop, (void*)i) == 0 && pthread_join(t, &r) == 0 && (long)r == i;
     }
     check(ok, "200 threads created and joined in turn");
+}
+
+/* ---- many threads alive at once (browsers start well over 64) ---- */
+#define ALIVE_THREADS 150
+static sem_t g_alive_gate;
+static void* alive_worker(void* arg) {
+    sem_wait(&g_alive_gate);
+    return arg;
+}
+
+static void test_many_alive(void) {
+    static pthread_t threads[ALIVE_THREADS];
+    sem_init(&g_alive_gate, 0, 0);
+    int made = 0, joined = 0;
+    while (made < ALIVE_THREADS &&
+           pthread_create(&threads[made], NULL, alive_worker, (void*)(long)made) == 0) made++;
+    for (int i = 0; i < made; i++) sem_post(&g_alive_gate);
+    for (int i = 0; i < made; i++) {
+        void* r;
+        if (pthread_join(threads[i], &r) == 0 && (long)r == i) joined++;
+    }
+    sem_destroy(&g_alive_gate);
+    check(made == ALIVE_THREADS && joined == made, "150 threads alive at once");
 }
 
 /* ---- rwlock, barrier, spin, semaphores ---- */
@@ -465,7 +534,9 @@ int main(void) {
     test_keys();
     test_thread_signal();
     test_wtf_signal_suspend_resume();
+    test_pause();
     test_many();
+    test_many_alive();
     test_rw_barrier();
     test_alloc();
     test_c11();

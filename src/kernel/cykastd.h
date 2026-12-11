@@ -34,6 +34,7 @@ int memcmp(const void* s1, const void* s2, size_t n);
 int bcmp(const void* s1, const void* s2, size_t n);
 void rust_eh_personality(void);
 void print_color_string(const char* str, unsigned char color);
+void print_colored_text(const char* str, const char* colours);
 void update_hardware_cursor(void);
 void enable_hardware_cursor(void);
 void get_cursor_pos(int* x, int* y);

@@ -6,6 +6,9 @@ extern "C" {
 #endif
 
 #include <stddef.h>
+/* As in other C libraries, <string.h> also declares the <strings.h>
+ * functions (bzero, strcasecmp, ...). */
+#include <strings.h>
 
 size_t strlen(const char* s);
 char*  strcpy(char* dest, const char* src);

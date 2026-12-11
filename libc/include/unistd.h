@@ -134,6 +134,17 @@ gid_t getgid(void);
 gid_t getegid(void);
 int setuid(uid_t uid);
 int setgid(gid_t gid);
+/* CykOS keeps one user and group identity, with no separate effective,
+ * real or saved IDs: these set that identity, as setuid/setgid do (an
+ * argument of -1 leaves it). */
+int seteuid(uid_t uid);
+int setegid(gid_t gid);
+int setreuid(uid_t ruid, uid_t euid);
+int setregid(gid_t rgid, gid_t egid);
+int setresuid(uid_t ruid, uid_t euid, uid_t suid);
+int setresgid(gid_t rgid, gid_t egid, gid_t sgid);
+int getresuid(uid_t* ruid, uid_t* euid, uid_t* suid);
+int getresgid(gid_t* rgid, gid_t* egid, gid_t* sgid);
 
 /* Process groups and sessions (each process leads its own; see
  * libc/src/process_groups.c). */
@@ -156,6 +167,11 @@ ssize_t readlinkat(int dirfd, const char* path, char* buf, size_t bufsiz);
 int   fchdir(int fd);
 int   pause(void);
 int   nice(int inc);
+
+/* Command-line options (POSIX puts these here; <getopt.h> adds getopt_long). */
+extern char* optarg;
+extern int optind, opterr, optopt;
+int   getopt(int argc, char* const argv[], const char* optstring);
 
 #ifdef __cplusplus
 }

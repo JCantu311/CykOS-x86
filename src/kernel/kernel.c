@@ -12,6 +12,7 @@
 #include "permissions.h"
 #include "accounts.h"
 #include "paging.h"
+#include "filecache.h"
 #include "gdt.h"
 #include "exports.h"
 #include "ext2.h"
@@ -22,6 +23,8 @@
 extern void shell_main(void);
 
 #include "e820.h"
+#include "logo_text.h"
+#include "acpi.h"
 
 static void print_unsigned(unsigned int value) {
     char digits[11];
@@ -86,6 +89,9 @@ void kernel_main(void) {
     sched_init();
     rtc_init();      /* wall clock from the CMOS RTC (needs the PIT tick) */
     random_init();   /* getrandom() generator */
+    /* The tables shutting down needs (the Multiboot2 information is still intact). */
+    if (acpi_init() == 0 && acpi_can_power_off()) print_string("[ACPI] Power off and restart through ACPI.\n");
+    else print_string("[ACPI] No ACPI power off; using the emulator ports.\n");
 
     char msg_init[] = "CykOS Kernel Init (GDT + Paging + IDT + Syscalls [OK])\n";
     char msg_pass[] = "PASS\n";
@@ -95,8 +101,12 @@ void kernel_main(void) {
 
     print_string(msg_init);
 
-    char cykaos_version[] = "CykOS v0.1.0\n";
-    print_string(cykaos_version);
+    print_string("\n");
+    for (unsigned int i = 0; i < sizeof logo_banner / sizeof logo_banner[0]; i++) {
+        print_colored_text(logo_banner[i].text, logo_banner[i].colour);
+        print_string("\n");
+    }
+    print_string("\nCykOS v0.1.0\n");
 
     char welcome_message[] = "Welcome to CykOS...\n";
     char disk_test_msg[] = "Running non-destructive Disk Check...\n";
@@ -117,6 +127,7 @@ void kernel_main(void) {
     volatile unsigned int* live_boot_info = (volatile unsigned int*)0x04F0;
     if (live_boot_info[0] == 0x534F4B43u)
         print_string("[LIVE] Preparing a temporary root filesystem from the CD...\n");
+    vfs_set_change_hook(filecache_forget);
     if (vfs_mount_root() == 0) {
         permissions_init();
         accounts_init();

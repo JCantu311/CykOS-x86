@@ -251,6 +251,78 @@ static void test_blits(void) {
     gfx_surface_destroy(small);
 }
 
+/* The one-bit look: patterns, inverting, dimming and rounded boxes. Every
+ * pixel these draw is exactly black or white. */
+static void test_mono(void) {
+    const gfx_color_t K = GFX_BLACK, W = GFX_WHITE;
+    gfx_surface_t* s = gfx_surface_create(24, 20);
+    if (!s) return;
+    gfx_fill_pattern(s, gfx_rect(0, 0, 24, 20), GFX_PATTERN_GRAY, K, W);
+    int ok = 1;
+    for (int y = 0; y < 20; y++)
+        for (int x = 0; x < 24; x++) ok &= gfx_get_pixel(s, x, y) == (((x + y) & 1) ? W : K);
+    check(ok, "the gray pattern is a checkerboard anchored at (0, 0)", 0);
+
+    gfx_pattern_t p, q;
+    check(gfx_pattern_parse("gray", &p) && !memcmp(&p, &GFX_PATTERN_GRAY, sizeof(p)) &&
+              gfx_pattern_parse("8040201008040201", &q) && q.rows[0] == 0x80 && q.rows[7] == 0x01 &&
+              !gfx_pattern_parse("80402010080402", &q) && !gfx_pattern_parse("80402010080402zz", &q) &&
+              !gfx_pattern_parse("grey", &q),
+          "patterns are parsed by name or as 16 hex digits", 0);
+
+    gfx_clear(s, W);
+    gfx_fill_rect(s, gfx_rect(0, 0, 12, 20), K);
+    gfx_set_pixel(s, 20, 5, GFX_RGB(255, 0, 0));
+    gfx_invert_rect(s, gfx_rect(0, 0, 24, 20));
+    check(gfx_get_pixel(s, 3, 3) == W && gfx_get_pixel(s, 15, 3) == K && gfx_get_pixel(s, 20, 5) == GFX_RGB(0, 255, 255),
+          "inverting swaps black and white", (int)gfx_get_pixel(s, 20, 5));
+    gfx_invert_rect(s, gfx_rect(0, 0, 24, 20));
+    check(gfx_get_pixel(s, 3, 3) == K && gfx_get_pixel(s, 20, 5) == GFX_RGB(255, 0, 0), "inverting twice undoes it", 0);
+
+    gfx_clear(s, K);
+    gfx_dim_rect(s, gfx_rect(2, 3, 10, 6), W);
+    int white = 0;
+    ok = gfx_get_pixel(s, 1, 3) == K && gfx_get_pixel(s, 12, 3) == K;
+    for (int y = 3; y < 9; y++)
+        for (int x = 2; x < 12; x++) {
+            int w = gfx_get_pixel(s, x, y) == W;
+            white += w;
+            if (x > 2) ok &= w != (gfx_get_pixel(s, x - 1, y) == W);
+        }
+    check(ok && white == 30, "dimming clears every other pixel, and only inside", white);
+
+    /* A box of radius 4 and a two-pixel outline: the corners outside the
+     * curve are untouched, the edges are black and the middle is filled. */
+    gfx_clear(s, GFX_RGB(9, 9, 9));
+    gfx_rect_t r = gfx_rect(2, 2, 20, 16);
+    gfx_draw_round_box(s, r, 4, 2, K, W);
+    ok = gfx_get_pixel(s, 2, 2) == GFX_RGB(9, 9, 9) && gfx_get_pixel(s, 21, 17) == GFX_RGB(9, 9, 9) &&
+         gfx_get_pixel(s, 12, 2) == K && gfx_get_pixel(s, 12, 3) == K && gfx_get_pixel(s, 12, 4) == W &&
+         gfx_get_pixel(s, 2, 10) == K && gfx_get_pixel(s, 21, 10) == K && gfx_get_pixel(s, 12, 10) == W;
+    for (int y = 0; y < 20; y++)
+        for (int x = 0; x < 24; x++) {
+            gfx_color_t c = gfx_get_pixel(s, x, y);
+            ok &= c == gfx_get_pixel(s, 23 - x, y) && c == gfx_get_pixel(s, x, 19 - y);
+            ok &= c == K || c == W || c == GFX_RGB(9, 9, 9);
+        }
+    check(ok, "rounded box: one bit, symmetric, filled inside a thick outline", 0);
+    /* A one-pixel outline has no gaps round a corner: the leftmost black
+     * pixel of each row touches the row below. */
+    gfx_clear(s, W);
+    gfx_draw_round_box(s, r, 6, 1, K, GFX_TRANSPARENT);
+    int left[20];
+    for (int y = 0; y < 20; y++) {
+        left[y] = -1;
+        for (int x = 0; x < 24 && left[y] < 0; x++)
+            if (gfx_get_pixel(s, x, y) == K) left[y] = x;
+    }
+    ok = left[2] > 4 && left[8] == 2 && gfx_get_pixel(s, 12, 10) == W;
+    for (int y = 2; y < 8; y++)
+        ok &= left[y + 1] >= left[y] - 1 || gfx_get_pixel(s, left[y] - 1, y + 1) == K;
+    check(ok, "rounded box: an unbroken outline", left[2]);
+    gfx_surface_destroy(s);
+}
+
 static void test_shapes(void) {
     gfx_surface_t* s = gfx_surface_create(40, 30);
     gfx_draw_line(s, 3, 5, 20, 5, GFX_RGB(255, 0, 0));
@@ -727,6 +799,7 @@ int main(int argc, char** argv) {
     test_surfaces();
     test_blits();
     test_shapes();
+    test_mono();
     test_fonts();
     test_images();
     benchmarks();

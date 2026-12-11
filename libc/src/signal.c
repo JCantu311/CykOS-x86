@@ -1,13 +1,25 @@
 #include <signal.h>
 #include <errno.h>
 #include <string.h>
+#include <unistd.h>
 #include "syscall.h"
 
 #define SIGNAL_STRINGIFY_INNER(value) #value
 #define SIGNAL_STRINGIFY(value) SIGNAL_STRINGIFY_INNER(value)
 
+/* Counts the handlers that have returned through __cykos_sigreturn, which
+ * libc installs as the restorer of every handler; pause() uses it. */
+static volatile unsigned int g_signal_handlers_run;
+
+static void __attribute__((used, noinline)) cykos_signal_handled(void) {
+    g_signal_handlers_run++;
+}
+
+/* A handler returns here. The call returns with %esp where it was, at the
+ * signal frame that SYS_SIGRETURN restores. */
 static void __attribute__((naked, noreturn, used)) __cykos_sigreturn(void) {
-    __asm__ volatile("movl $" SIGNAL_STRINGIFY(SYS_SIGRETURN) ", %eax\n\tint $0x80\n\tud2");
+    __asm__ volatile("call cykos_signal_handled\n\t"
+                     "movl $" SIGNAL_STRINGIFY(SYS_SIGRETURN) ", %eax\n\tint $0x80\n\tud2");
 }
 
 static int signal_syscall_result(int result) {
@@ -38,9 +50,15 @@ int sigaction(int signum, const struct sigaction* action,
     struct sigaction local_action;
     if (action) {
         local_action = *action;
+        /* sa_restorer is not a POSIX field, so programs leave it
+         * uninitialized: as on Linux, it is used only with SA_RESTORER. */
+        if (!(local_action.sa_flags & SA_RESTORER))
+            local_action.sa_restorer = (void (*)(void))0;
         if (local_action.sa_handler != SIG_DFL &&
-            local_action.sa_handler != SIG_IGN && !local_action.sa_restorer)
+            local_action.sa_handler != SIG_IGN && !local_action.sa_restorer) {
             local_action.sa_restorer = __cykos_sigreturn;
+            local_action.sa_flags |= SA_RESTORER;
+        }
         action = &local_action;
     }
 
@@ -138,4 +156,15 @@ int sigsuspend(const sigset_t* mask) {
 int pthread_sigmask(int how, const sigset_t* set, sigset_t* oldset) {
     int result = sigprocmask(how, set, oldset);
     return result == 0 ? 0 : errno;
+}
+
+/* Waits until a signal handler has run. Signals whose default action is to
+ * ignore them (SIGCHLD and others) wake sigsuspend but not pause. */
+int pause(void) {
+    sigset_t mask;
+    unsigned int seen = g_signal_handlers_run;
+    if (sigprocmask(SIG_BLOCK, NULL, &mask) != 0) return -1;
+    while (g_signal_handlers_run == seen) sigsuspend(&mask);
+    errno = EINTR;
+    return -1;
 }

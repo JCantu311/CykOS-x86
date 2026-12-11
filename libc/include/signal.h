@@ -50,6 +50,7 @@ typedef unsigned int sigset_t;
 #define SA_NOCLDSTOP  1
 #define SA_NOCLDWAIT  2
 #define SA_SIGINFO    4
+#define SA_RESTORER   0x04000000 /* sa_restorer is set (as on Linux) */
 #define SA_RESTART    0x10000000
 #define SA_NODEFER    0x40000000
 #define SA_RESETHAND  0x80000000u

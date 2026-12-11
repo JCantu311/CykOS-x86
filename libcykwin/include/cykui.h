@@ -16,8 +16,9 @@
  *     ui_window_set_layout(w, layout, 0);
  *     ui_run(conn);
  *
- * Widgets: label, button, checkbox, single-line text field, list (with its
- * own scrollbar), scrollbar, and canvas (drawn and driven by the program).
+ * Widgets: label, group box, button, checkbox, single-line text field, list
+ * (with its own scrollbar), scrollbar, and canvas (drawn and driven by the
+ * program). They have the CykDE theme's look (desktop/README.md, "Design").
  * Tab moves the keyboard between widgets that take it. Strings are UTF-8
  * and copied. One program can have several windows; ui_run serves them all. */
 #ifndef CYKUI_H
@@ -32,14 +33,16 @@ extern "C" {
 typedef struct ui_window ui_window_t;
 typedef struct ui_widget ui_widget_t;
 
-/* Colours of the standard look. */
-#define UI_BACKGROUND GFX_RGB(238, 239, 243)
-#define UI_SURFACE    GFX_RGB(255, 255, 255)
-#define UI_TEXT       GFX_RGB(28, 30, 36)
-#define UI_TEXT_DIM   GFX_RGB(120, 124, 134)
-#define UI_BORDER     GFX_RGB(186, 190, 200)
-#define UI_ACCENT     GFX_RGB(58, 110, 204)
-#define UI_SELECTION  GFX_RGB(210, 224, 250)
+/* Colours of the standard look, the CykDE theme (cykgfx.h, and
+ * desktop/README.md, "Design"). */
+#define UI_BACKGROUND     GFX_THEME_WINDOW
+#define UI_SURFACE        GFX_THEME_SURFACE
+#define UI_TEXT           GFX_THEME_INK
+#define UI_TEXT_DIM       GFX_THEME_TEXT_DIM
+#define UI_BORDER         GFX_THEME_BORDER
+#define UI_ACCENT         GFX_THEME_ACCENT
+#define UI_SELECTION      GFX_THEME_ACCENT /* behind selected text */
+#define UI_SELECTION_TEXT GFX_WHITE        /* selected text */
 
 typedef void (*ui_callback_t)(ui_widget_t* widget, void* data);
 
@@ -65,6 +68,11 @@ void ui_window_set_close(ui_window_t* w, void (*on_close)(ui_window_t* w, void* 
 /* Called for keys no widget took (shortcuts); return 1 if handled. */
 void ui_window_set_keys(ui_window_t* w, int (*on_key)(ui_window_t* w, const cykwin_event_t* ev, void* data),
                         void* data);
+/* Publishes the window's Edit, File and Settings menus, which the desktop
+ * bar shows (cykwin_window_set_menu); on_menu is called with the id of the
+ * item the user chooses. Set it again to change an item. */
+int ui_window_set_menu(ui_window_t* w, const cykwin_menu_item_t* items, int count,
+                       void (*on_menu)(ui_window_t* w, unsigned int id, void* data), void* data);
 /* Asks for the window to be drawn again (done before ui_run waits). */
 void ui_window_redraw(ui_window_t* w);
 /* The widget that has the keyboard. */
@@ -74,6 +82,9 @@ ui_widget_t* ui_focused(ui_window_t* w);
 /* ---- Widgets -------------------------------------------------------------- */
 
 ui_widget_t* ui_label(ui_window_t* w, const char* text);
+/* A titled, etched frame around other widgets. Make it before them: widgets
+ * are drawn in the order they were made. */
+ui_widget_t* ui_group(ui_window_t* w, const char* text);
 ui_widget_t* ui_button(ui_window_t* w, const char* text, ui_callback_t on_click, void* data);
 ui_widget_t* ui_checkbox(ui_window_t* w, const char* text, int checked, ui_callback_t on_change, void* data);
 /* on_enter: Enter pressed; on_change: the text changed. */
@@ -99,7 +110,7 @@ void ui_set_enabled(ui_widget_t* widget, int enabled);
 ui_window_t* ui_widget_window(const ui_widget_t* widget);
 void ui_redraw(ui_widget_t* widget);
 
-/* Label, button, checkbox and text field text. */
+/* Label, group, button, checkbox and text field text. */
 void ui_set_text(ui_widget_t* widget, const char* text);
 const char* ui_text(const ui_widget_t* widget);
 /* Labels: GFX_RGB colour and alignment (0 left, 1 centre, 2 right). */

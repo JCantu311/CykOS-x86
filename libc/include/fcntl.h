@@ -19,6 +19,11 @@ extern "C" {
 #define O_APPEND    0x0400
 #define O_NONBLOCK  0x0800
 #define O_CLOEXEC   0x80000
+/* Synchronous I/O (Linux values). Accepted, but the kernel does not yet
+ * write through for them: call fsync() to make data durable. */
+#define O_DSYNC     0x1000
+#define O_SYNC      0x101000
+#define O_RSYNC     O_SYNC
 
 #define F_DUPFD     0
 #define F_GETFD     1
@@ -29,6 +34,13 @@ extern "C" {
 #define F_SETLK     6
 #define F_SETLKW    7
 #define F_DUPFD_CLOEXEC 1030
+/* File seals, for memfd_create(MFD_ALLOW_SEALING) descriptors (Linux values). */
+#define F_ADD_SEALS 1033
+#define F_GET_SEALS 1034
+#define F_SEAL_SEAL   0x0001  /* no more seals */
+#define F_SEAL_SHRINK 0x0002  /* the size may not shrink */
+#define F_SEAL_GROW   0x0004  /* the size may not grow */
+#define F_SEAL_WRITE  0x0008  /* no writes; fails with EBUSY while a writable mapping exists */
 #define FD_CLOEXEC  1
 
 #define F_RDLCK     0

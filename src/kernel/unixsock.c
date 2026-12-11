@@ -301,6 +301,8 @@ int unix_bind(int id, const unix_addr_t* addr) {
     return 0;
 }
 
+int unix_name_bound(const unix_addr_t* addr) { return unix_lookup(addr) >= 0; }
+
 int unix_unlink_name(const unix_addr_t* addr) {
     int id = unix_lookup(addr);
     if (id < 0) return -ENOENT;

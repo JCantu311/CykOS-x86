@@ -13,6 +13,10 @@ int* __errno_location(void);
 
 #include <cykos/errno.h>
 
+#ifdef _GNU_SOURCE
+extern char* program_invocation_name;
+extern char* program_invocation_short_name;
+#endif
 
 #ifdef __cplusplus
 }

@@ -31,10 +31,13 @@ typedef struct {
     sched_signal_action_t signal_actions[32];
 } task_t;
 
-static task_t g_tasks[SCHED_MAX_TASKS];
+/* g_task_capacity slots from page frames (sched_init); loops look only at
+ * the slots below g_task_high, one past the highest slot ever used. */
+static task_t* g_tasks;
+static unsigned int g_task_capacity;
+static unsigned int g_task_high;
 /* x87/SSE register state of each task slot (FXSAVE layout, 16-byte aligned).
- * User programs use SSE2, so the registers are swapped on every task switch.
- * Allocated at init: 32 KiB would not fit in the kernel image's BSS budget. */
+ * User programs use SSE2, so the registers are swapped on every task switch. */
 static unsigned char (*g_fpu_state)[512];
 static unsigned char g_fpu_initial[512] __attribute__((aligned(16)));
 static task_t* g_current_task;
@@ -136,21 +139,43 @@ static void sched_thread_trampoline(void (*entry)(void*), void* arg) {
     sched_exit(0);
 }
 
+/* A free task slot (raising g_task_high to cover it), or -1. */
+static int sched_free_slot_locked(void) {
+    for (unsigned int i = 1; i < g_task_capacity; i++) {
+        if (g_tasks[i].state != TASK_UNUSED) continue;
+        if (i >= g_task_high) g_task_high = i + 1u;
+        return (int)i;
+    }
+    return -1;
+}
+
+static void* sched_stack_alloc(void) {
+    return paging_alloc_kernel_pages(SCHED_STACK_SIZE / 4096u);
+}
+
+static void sched_stack_free(void* stack) {
+    paging_free_kernel_pages(stack, SCHED_STACK_SIZE / 4096u);
+}
+
+unsigned int sched_task_capacity(void) {
+    return g_task_capacity;
+}
+
 static void sched_reap_zombies_locked(void) {
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         task_t* t = &g_tasks[i];
         if (t->state == TASK_ZOMBIE && t != g_current_task && t->kernel_stack && t->parent_pid == 0) {
             void* stack = t->kernel_stack;
             memset(t, 0, sizeof(*t));
-            free(stack);
+            sched_stack_free(stack);
         }
     }
 }
 
 static task_t* sched_pick_next_locked(void) {
     unsigned int current_idx = (unsigned int)(g_current_task - g_tasks);
-    for (unsigned int offset = 1; offset <= SCHED_MAX_TASKS; offset++) {
-        unsigned int idx = (current_idx + offset) % SCHED_MAX_TASKS;
+    for (unsigned int offset = 1; offset <= g_task_high; offset++) {
+        unsigned int idx = (current_idx + offset) % g_task_high;
         task_t* candidate = &g_tasks[idx];
         if (candidate->state == TASK_READY && !candidate->is_idle) {
             return candidate;
@@ -193,25 +218,32 @@ static void sched_schedule_locked(void) {
 
 void sched_init(void) {
     unsigned int flags = irq_save();
-    memset(g_tasks, 0, sizeof(g_tasks));
     g_preempt_depth = 0;
+
+    if (!g_tasks) {
+        unsigned int total = 0, free_pages = 0;
+        paging_memory_pages(&total, &free_pages);
+        unsigned int capacity = total / SCHED_RAM_PER_TASK_PAGES;
+        if (capacity < SCHED_TASKS_MIN) capacity = SCHED_TASKS_MIN;
+        if (capacity > SCHED_TASKS_MAX) capacity = SCHED_TASKS_MAX;
+        unsigned int task_pages = (capacity * sizeof(task_t) + 4095u) / 4096u;
+        unsigned int fpu_pages = (capacity * 512u + 4095u) / 4096u;
+        g_tasks = (task_t*)paging_alloc_kernel_pages(task_pages);
+        g_fpu_state = (unsigned char (*)[512])paging_alloc_kernel_pages(fpu_pages);
+        if (!g_tasks || !g_fpu_state) {
+            print_string("[SCHED] Out of memory for the task table\n");
+            for (;;) __asm__ volatile("cli; hlt");
+        }
+        g_task_capacity = capacity;
+    }
+    memset(g_tasks, 0, g_task_capacity * sizeof(task_t));
+    g_task_high = 1;
 
     /* Default x87/SSE state for new kernel threads; task 0 keeps running
      * with it too (nothing has used floating point this early). */
     unsigned int mxcsr = 0x1F80u; /* all exceptions masked, round to nearest */
     __asm__ volatile("fninit; ldmxcsr %0" : : "m"(mxcsr));
     fpu_save(g_fpu_initial);
-    if (!g_fpu_state) {
-        unsigned int owner = heap_get_allocation_owner();
-        heap_set_allocation_owner(0);   /* lives as long as the kernel */
-        unsigned char* raw = (unsigned char*)malloc(SCHED_MAX_TASKS * 512u + 16u);
-        heap_set_allocation_owner(owner);
-        if (!raw) {
-            print_string("[SCHED] Out of memory for FPU state\n");
-            for (;;) __asm__ volatile("cli; hlt");
-        }
-        g_fpu_state = (unsigned char (*)[512])(((unsigned int)raw + 15u) & ~15u);
-    }
     fpu_save(g_fpu_state[0]);
 
     g_tasks[0].pid = 1;
@@ -227,7 +259,7 @@ void sched_init(void) {
 
     int idle_pid = sched_spawn_kernel("idle", sched_idle_loop, (void*)0);
     if (idle_pid > 0) {
-        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 0; i < g_task_high; i++) {
             if (g_tasks[i].pid == (unsigned int)idle_pid) {
                 g_tasks[i].is_idle = 1;
                 g_idle_task = &g_tasks[i];
@@ -244,19 +276,13 @@ int sched_spawn_kernel(const char* name, void (*entry)(void*), void* arg) {
     unsigned int flags = irq_save();
     sched_reap_zombies_locked();
 
-    int slot = -1;
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
-        if (g_tasks[i].state == TASK_UNUSED) {
-            slot = (int)i;
-            break;
-        }
-    }
+    int slot = sched_free_slot_locked();
     if (slot < 0) {
         irq_restore(flags);
         return -1;
     }
 
-    void* stack = kmalloc(SCHED_STACK_SIZE);   /* outlives the parent */
+    void* stack = sched_stack_alloc();   /* outlives the parent */
     if (!stack) {
         irq_restore(flags);
         return -1;
@@ -292,7 +318,7 @@ int sched_spawn_kernel(const char* name, void (*entry)(void*), void* arg) {
 /* Children outlive their parent without a waiter: hand them to nobody
  * (parent 0) so the reaper frees them once they finish. */
 static void sched_orphan_children_locked(unsigned int parent_pid) {
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         if (g_tasks[i].state != TASK_UNUSED && g_tasks[i].parent_pid == parent_pid)
             g_tasks[i].parent_pid = 0;
     }
@@ -310,7 +336,7 @@ int sched_pid_alive(unsigned int pid) {
     if (!g_sched_initialized || pid == 0) return 0;
     unsigned int flags = irq_save();
     int alive = 0;
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 0; i < g_task_high; i++) {
         if (g_tasks[i].state != TASK_UNUSED && (g_tasks[i].pid == pid || g_tasks[i].tgid == pid)) {
             alive = 1;
             break;
@@ -320,24 +346,41 @@ int sched_pid_alive(unsigned int pid) {
     return alive;
 }
 
-void sched_kill_user_tasks(void) {
+void sched_kill_user_tasks(void) { sched_kill_user_tasks_except(0); }
+
+void sched_kill_user_tasks_except(unsigned int pid) {
     if (!g_sched_initialized) return;
     unsigned int flags = irq_save();
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         task_t* t = &g_tasks[i];
         if (t->state == TASK_UNUSED || t->state == TASK_ZOMBIE || !t->vm_space || t->pid <= 1u)
             continue;
+        if (pid && (t->pid == pid || t->tgid == pid)) continue;
         t->kill_requested = 128 + 9;
         if (t->state == TASK_BLOCKED) t->state = TASK_READY;   /* cut a sleep short */
     }
     irq_restore(flags);
 }
 
+int sched_user_tasks_alive(unsigned int pid) {
+    if (!g_sched_initialized) return 0;
+    int n = 0;
+    unsigned int flags = irq_save();
+    for (unsigned int i = 1; i < g_task_high; i++) {
+        task_t* t = &g_tasks[i];
+        if (t->state == TASK_UNUSED || t->state == TASK_ZOMBIE || !t->vm_space || t->pid <= 1u) continue;
+        if (pid && (t->pid == pid || t->tgid == pid)) continue;
+        n++;
+    }
+    irq_restore(flags);
+    return n;
+}
+
 int sched_kill_task(unsigned int pid, int exit_status) {
     if (!g_sched_initialized || pid <= 1u || exit_status <= 0) return -1;
     unsigned int flags = irq_save();
     int found = -1;
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         task_t* t = &g_tasks[i];
         if ((t->pid != pid && t->tgid != pid) || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE ||
             !t->vm_space) continue;
@@ -402,7 +445,7 @@ void sched_tick_from_irq(void) {
     if (!g_sched_initialized || !g_current_task) return;
 
     unsigned int now = idt_get_millis();
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 0; i < g_task_high; i++) {
         if (g_tasks[i].state == TASK_BLOCKED &&
             (int)(now - g_tasks[i].sleep_until_ms) >= 0) {
             g_tasks[i].state = TASK_READY;
@@ -463,19 +506,13 @@ int sched_spawn_user_fork(const char* name, paging_space_t* vm_space,
     unsigned int flags = irq_save();
     sched_reap_zombies_locked();
 
-    int slot = -1;
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
-        if (g_tasks[i].state == TASK_UNUSED) {
-            slot = (int)i;
-            break;
-        }
-    }
+    int slot = sched_free_slot_locked();
     if (slot < 0) {
         irq_restore(flags);
         return -1;
     }
 
-    void* stack = kmalloc(SCHED_STACK_SIZE);   /* outlives the parent */
+    void* stack = sched_stack_alloc();   /* outlives the parent */
     if (!stack) {
         irq_restore(flags);
         return -1;
@@ -531,14 +568,8 @@ int sched_spawn_user_thread(const registers_t* regs, unsigned int tgid, unsigned
 
     unsigned int flags = irq_save();
     sched_reap_zombies_locked();
-    int slot = -1;
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
-        if (g_tasks[i].state == TASK_UNUSED) {
-            slot = (int)i;
-            break;
-        }
-    }
-    void* stack = slot >= 0 ? kmalloc(SCHED_STACK_SIZE) : (void*)0;
+    int slot = sched_free_slot_locked();
+    void* stack = slot >= 0 ? sched_stack_alloc() : (void*)0;
     if (!stack) {
         irq_restore(flags);
         return -1;
@@ -569,7 +600,7 @@ int sched_spawn_user_thread(const registers_t* regs, unsigned int tgid, unsigned
     t->vm_space = g_current_task->vm_space;
     task_t* leader = g_current_task;
     if (leader->tgid) {
-        for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 1; i < g_task_high; i++) {
             if (g_tasks[i].pid == leader->tgid && g_tasks[i].state != TASK_UNUSED) {
                 leader = &g_tasks[i];
                 break;
@@ -586,7 +617,7 @@ int sched_spawn_user_thread(const registers_t* regs, unsigned int tgid, unsigned
 /* Live threads of process `tgid` other than the current task. */
 static int sched_group_count_locked(unsigned int tgid) {
     int count = 0;
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         task_t* t = &g_tasks[i];
         if (t != g_current_task && t->tgid == tgid && t->state != TASK_UNUSED && t->state != TASK_ZOMBIE)
             count++;
@@ -601,7 +632,7 @@ static int sched_group_count_locked(unsigned int tgid) {
 void sched_end_group_threads(unsigned int tgid) {
     if (!g_sched_initialized || tgid <= 1u) return;
     unsigned int flags = irq_save();
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         task_t* t = &g_tasks[i];
         if (t == g_current_task || t->tgid != tgid || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE) continue;
         if (!t->kill_requested) t->kill_requested = 128 + 9;
@@ -616,7 +647,7 @@ void sched_end_group_threads(unsigned int tgid) {
         sched_sleep_ms(1u);
     }
     flags = irq_save();
-    for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 1; i < g_task_high; i++) {
         task_t* t = &g_tasks[i];
         if (t == g_current_task || t->tgid != tgid || t->state == TASK_UNUSED || t->state == TASK_ZOMBIE) continue;
         t->state = TASK_ZOMBIE;
@@ -660,7 +691,7 @@ int sched_futex_wake(volatile unsigned int* addr, int count) {
     unsigned int flags = irq_save();
     paging_space_t* space = g_current_task->vm_space;
     int woken = 0;
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS && woken < count; i++) {
+    for (unsigned int i = 0; i < g_task_high && woken < count; i++) {
         task_t* t = &g_tasks[i];
         if (t->state != TASK_BLOCKED || t->futex_addr != (unsigned int)addr || t->vm_space != space) continue;
         t->futex_addr = 0;
@@ -679,7 +710,7 @@ int sched_waitpid(unsigned int parent_pid, int target_pid, int* status_out, int 
         unsigned int flags = irq_save();
         int has_matching_child = 0;
 
-        for (unsigned int i = 1; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 1; i < g_task_high; i++) {
             task_t* t = &g_tasks[i];
             if (t->state == TASK_UNUSED || t->parent_pid != parent_pid) continue;
             if (target_pid > 0 && (int)t->pid != target_pid) continue;
@@ -691,7 +722,7 @@ int sched_waitpid(unsigned int parent_pid, int target_pid, int* status_out, int 
                 void* stack = t->kernel_stack;
                 memset(t, 0, sizeof(*t));
                 irq_restore(flags);
-                if (stack) free(stack);
+                sched_stack_free(stack);
                 if (status_out) *status_out = (exit_code & 0xFF) << 8;
                 return child_pid;
             }
@@ -728,7 +759,7 @@ int sched_list_tasks(sched_task_info_t* out, int max_tasks) {
     unsigned int flags = irq_save();
     sched_reap_zombies_locked();
     int count = 0;
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS && count < max_tasks; i++) {
+    for (unsigned int i = 0; i < g_task_high && count < max_tasks; i++) {
         if (g_tasks[i].state == TASK_UNUSED) continue;
         out[count].pid = g_tasks[i].pid;
         out[count].state = (unsigned int)g_tasks[i].state;
@@ -742,12 +773,12 @@ int sched_list_tasks(sched_task_info_t* out, int max_tasks) {
 
 static task_t* sched_signal_leader_locked(task_t* task) {
     unsigned int pid = task->tgid ? task->tgid : task->pid;
-    for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+    for (unsigned int i = 0; i < g_task_high; i++) {
         if (g_tasks[i].pid == pid && g_tasks[i].state != TASK_UNUSED)
             return &g_tasks[i];
     }
     if (task->tgid) {
-        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 0; i < g_task_high; i++) {
             if (g_tasks[i].tgid == task->tgid && g_tasks[i].state != TASK_UNUSED)
                 return &g_tasks[i];
         }
@@ -763,7 +794,7 @@ int sched_signal_action(int signal, const sched_signal_action_t* action,
     task_t* leader = sched_signal_leader_locked(g_current_task);
     if (old_action) *old_action = leader->signal_actions[signal];
     if (action) {
-        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 0; i < g_task_high; i++) {
             task_t* task = &g_tasks[i];
             if (task->state == TASK_UNUSED) continue;
             if (task == leader || task->tgid == leader->pid ||
@@ -829,7 +860,7 @@ int sched_signal_send(unsigned int target, int signal, int thread_directed) {
     unsigned int flags = irq_save();
     task_t* selected = (task_t*)0;
     if (thread_directed) {
-        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 0; i < g_task_high; i++) {
             task_t* task = &g_tasks[i];
             if (task->pid == target && task->state != TASK_UNUSED &&
                 task->state != TASK_ZOMBIE && task->vm_space) {
@@ -839,7 +870,7 @@ int sched_signal_send(unsigned int target, int signal, int thread_directed) {
         }
     } else {
         task_t* fallback = (task_t*)0;
-        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 0; i < g_task_high; i++) {
             task_t* task = &g_tasks[i];
             if ((task->pid != target && task->tgid != target) ||
                 task->state == TASK_UNUSED || task->state == TASK_ZOMBIE || !task->vm_space)
@@ -892,7 +923,7 @@ int sched_signal_take(int* signal, sched_signal_action_t* action,
     task->signal_mask |= action->mask & ~((1u << 9) | (1u << 19));
     if (action->flags & 0x80000000u) {
         sched_signal_action_t reset = {0, 0, 0, 0};
-        for (unsigned int i = 0; i < SCHED_MAX_TASKS; i++) {
+        for (unsigned int i = 0; i < g_task_high; i++) {
             task_t* member = &g_tasks[i];
             if (member->state == TASK_UNUSED) continue;
             if (member == leader ||

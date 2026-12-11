@@ -138,6 +138,147 @@ void gfx_draw_rounded_rect(gfx_surface_t* s, gfx_rect_t r, int radius, int thick
 void gfx_fill_circle(gfx_surface_t* s, int cx, int cy, int radius, gfx_color_t c);
 void gfx_draw_circle(gfx_surface_t* s, int cx, int cy, int radius, int thickness, gfx_color_t c);
 
+/* ---- The classic 3D look ---------------------------------------------- */
+
+/* Colours of the gray, beveled look shared by the window server's frames,
+ * the cykui widgets and the taskbar. Light comes from the top left. */
+#define GFX_FACE        GFX_RGB(192, 192, 192) /* surfaces of controls */
+#define GFX_LIGHT       GFX_RGB(223, 223, 223)
+#define GFX_HILIGHT     GFX_RGB(255, 255, 255)
+#define GFX_SHADOW      GFX_RGB(128, 128, 128)
+#define GFX_DARK_SHADOW GFX_RGB(0, 0, 0)
+#define GFX_SELECTED    GFX_RGB(0, 0, 128)     /* selected items, with white text */
+
+/* Bevel styles, drawn inside r. The two-pixel ones are 2 pixels wide on
+ * each side, the thin ones 1. */
+#define GFX_BEVEL_RAISED      0 /* buttons */
+#define GFX_BEVEL_PRESSED     1 /* a button held down */
+#define GFX_BEVEL_SUNKEN      2 /* text fields, lists, check boxes */
+#define GFX_BEVEL_WINDOW      3 /* window frames and menus */
+#define GFX_BEVEL_THIN_RAISED 4
+#define GFX_BEVEL_THIN_SUNKEN 5 /* status areas */
+/* Draws the edges only; the inside is left as it is. */
+void gfx_draw_bevel(gfx_surface_t* s, gfx_rect_t r, int style);
+/* A horizontal groove `w` pixels long (two rows), as between menu items. */
+void gfx_draw_etched_hline(gfx_surface_t* s, int x, int y, int w);
+/* A vertical groove `h` pixels tall (two columns). */
+void gfx_draw_etched_vline(gfx_surface_t* s, int x, int y, int h);
+/* A checkerboard of two colours, as in scroll bar tracks; the pattern is
+ * fixed to the surface, so neighbouring fills line up. */
+void gfx_fill_dither(gfx_surface_t* s, gfx_rect_t r, gfx_color_t a, gfx_color_t b);
+/* A dotted one-pixel outline inside r (keyboard focus). */
+void gfx_draw_focus_rect(gfx_surface_t* s, gfx_rect_t r, gfx_color_t c);
+/* Small arrows centred in r, pointing up, down, left or right. */
+#define GFX_ARROW_UP    0
+#define GFX_ARROW_DOWN  1
+#define GFX_ARROW_LEFT  2
+#define GFX_ARROW_RIGHT 3
+void gfx_draw_arrow(gfx_surface_t* s, gfx_rect_t r, int direction, gfx_color_t c);
+
+/* ---- The one-bit look of CykOS-65 ------------------------------------- */
+
+/* Black and white with 8 x 8 patterns for the grays: the look of CykOS-65,
+ * the 6502 Cykomputer's system, kept here for programs that want it (and
+ * for drawing in its style). Nothing here blends or antialiases. CykDE
+ * itself uses the colour theme below. */
+#define GFX_BLACK GFX_RGB(0, 0, 0)
+#define GFX_WHITE GFX_RGB(255, 255, 255)
+
+/* An 8 x 8 pattern: one byte a row, the high bit the leftmost pixel; a set
+ * bit takes the foreground colour. Patterns are fixed to the surface (bit
+ * x % 8 of row y % 8), so neighbouring fills line up. */
+typedef struct {
+    uint8_t rows[8];
+} gfx_pattern_t;
+#define GFX_PATTERN_WHITE ((gfx_pattern_t){ { 0, 0, 0, 0, 0, 0, 0, 0 } })
+#define GFX_PATTERN_LIGHT ((gfx_pattern_t){ { 0x88, 0x00, 0x22, 0x00, 0x88, 0x00, 0x22, 0x00 } }) /* 12.5% */
+#define GFX_PATTERN_LTGRAY ((gfx_pattern_t){ { 0x88, 0x22, 0x88, 0x22, 0x88, 0x22, 0x88, 0x22 } }) /* 25% */
+#define GFX_PATTERN_GRAY ((gfx_pattern_t){ { 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55, 0xAA, 0x55 } })  /* 50% */
+#define GFX_PATTERN_DKGRAY ((gfx_pattern_t){ { 0x77, 0xDD, 0x77, 0xDD, 0x77, 0xDD, 0x77, 0xDD } }) /* 75% */
+#define GFX_PATTERN_BLACK ((gfx_pattern_t){ { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } })
+/* Fills r with `pattern`: set bits in `fg`, clear ones in `bg`. */
+void gfx_fill_pattern(gfx_surface_t* s, gfx_rect_t r, gfx_pattern_t pattern, gfx_color_t fg, gfx_color_t bg);
+/* Parses a pattern name (white, light, ltgray, gray, dkgray, black) or 16
+ * hex digits (the eight rows); 0 if `text` is neither. */
+int gfx_pattern_parse(const char* text, gfx_pattern_t* out);
+/* Inverts the colour of every pixel in r (black <-> white), as a
+ * highlighted menu item or a pressed box. */
+void gfx_invert_rect(gfx_surface_t* s, gfx_rect_t r);
+/* Dims what is drawn in r: every other pixel (a checkerboard) is set to
+ * `bg`, as for disabled text and inactive titles. */
+void gfx_dim_rect(gfx_surface_t* s, gfx_rect_t r, gfx_color_t bg);
+/* A box with corners of `radius` pixels cut on a pixel grid (no
+ * antialiasing): filled with `fill` (unless transparent), then outlined
+ * `thickness` pixels deep in `line`. */
+void gfx_draw_round_box(gfx_surface_t* s, gfx_rect_t r, int radius, int thickness, gfx_color_t line,
+                        gfx_color_t fill);
+
+/* The CykOS logo (data/branding), one-bit: GFX_CYKOS_LOGO_W x _H pixels
+ * at scale 1, each pixel drawn as a `scale` x `scale` square. Set pixels
+ * are drawn in `c`; clear ones are left alone, so fill the box first. */
+#define GFX_CYKOS_LOGO_W 197
+#define GFX_CYKOS_LOGO_H 96
+void gfx_draw_cykos_logo(gfx_surface_t* s, int x, int y, int scale, gfx_color_t c);
+/* The CykOS mark, the logo's C and arrow in GFX_CYKOS_MARK_SIZE pixels
+ * square (for menus and icons), drawn the same way. */
+#define GFX_CYKOS_MARK_SIZE 14
+void gfx_draw_cykos_mark(gfx_surface_t* s, int x, int y, int scale, gfx_color_t c);
+/* The same in colour: black, with the band across the C in the logo's
+ * yellow, red and blue (CykOS-65 shows it as a gray pattern). */
+void gfx_draw_cykos_logo_colour(gfx_surface_t* s, int x, int y, int scale, gfx_color_t ink);
+void gfx_draw_cykos_mark_colour(gfx_surface_t* s, int x, int y, int scale, gfx_color_t ink);
+
+/* ---- The CykDE theme ---------------------------------------------------- */
+
+/* CykOS-x86's desktop colours (see desktop/README.md, "Design"). The logo's
+ * three band colours tie it to CykOS-65; the rest is a calm blue-gray. */
+#define GFX_CYK_YELLOW GFX_RGB(249, 220, 60)
+#define GFX_CYK_RED GFX_RGB(224, 27, 36)
+#define GFX_CYK_BLUE GFX_RGB(53, 132, 228)
+#define GFX_THEME_INK GFX_RGB(28, 34, 48)            /* text and icons */
+#define GFX_THEME_TEXT_DIM GFX_RGB(128, 136, 152)    /* disabled and secondary text */
+#define GFX_THEME_NAVY GFX_RGB(27, 38, 64)           /* the Home tab and menu header */
+#define GFX_THEME_NAVY_LIGHT GFX_RGB(46, 63, 101)
+#define GFX_THEME_ACCENT GFX_CYK_BLUE                /* selection, focus, default buttons */
+#define GFX_THEME_ACCENT_DARK GFX_RGB(33, 103, 196)
+#define GFX_THEME_ACCENT_SOFT GFX_RGB(222, 234, 251) /* hover, unfocused selection */
+#define GFX_THEME_WINDOW GFX_RGB(245, 246, 249)      /* window and dialog background */
+#define GFX_THEME_SURFACE GFX_WHITE                  /* fields, lists, menus */
+#define GFX_THEME_BORDER GFX_RGB(196, 202, 212)
+#define GFX_THEME_BORDER_STRONG GFX_RGB(142, 151, 166)
+#define GFX_THEME_BAR GFX_RGB(222, 227, 235)         /* the desktop's bar */
+#define GFX_THEME_TAB GFX_RGB(238, 241, 245)
+#define GFX_THEME_HOVER GFX_RGB(226, 231, 239)
+#define GFX_THEME_PRESSED GFX_RGB(206, 213, 224)
+#define GFX_THEME_TITLE GFX_RGB(250, 251, 252)       /* a focused title bar */
+#define GFX_THEME_TITLE_INACTIVE GFX_RGB(233, 236, 241)
+#define GFX_THEME_CLOSE GFX_RGB(220, 45, 52)         /* a close button under the pointer */
+#define GFX_THEME_RADIUS 8                           /* windows, menus and dialogs */
+
+/* A soft shadow under r (a rounded rectangle of `radius`), `size` pixels
+ * deep and a little lower than r; draw it before r. */
+void gfx_draw_shadow(gfx_surface_t* s, gfx_rect_t r, int radius, int size);
+/* The band: yellow, red and blue thirds of r, stacked from the top as on
+ * the logo (`across` 0) or side by side from the left (`across` 1). */
+void gfx_draw_cykos_band(gfx_surface_t* s, gfx_rect_t r, int across);
+
+/* Line icons, antialiased and centred in r (they suit 10 to 24 pixels). */
+enum {
+    GFX_ICON_CLOSE,    /* a cross */
+    GFX_ICON_MINIMISE, /* a bar at the bottom */
+    GFX_ICON_MAXIMISE, /* a square */
+    GFX_ICON_RESTORE,  /* two overlapping squares */
+    GFX_ICON_POWER,    /* a ring open at the top, with a stroke */
+    GFX_ICON_RESTART,  /* a ring with an arrowhead */
+    GFX_ICON_LOGOUT,   /* a door and an arrow leaving it */
+    GFX_ICON_CHECK,    /* a tick */
+    GFX_ICON_CHEVRON,  /* pointing down */
+};
+void gfx_draw_icon(gfx_surface_t* s, gfx_rect_t r, int icon, gfx_color_t c);
+/* An antialiased line `width` pixels wide with round ends (x, y at pixel
+ * centres). */
+void gfx_stroke_line(gfx_surface_t* s, float x0, float y0, float x1, float y1, float width, gfx_color_t c);
+
 /* ---- Copying between surfaces ------------------------------------------ */
 
 /* Copies src_area of src (NULL: all of it) to dx, dy of dst, replacing the

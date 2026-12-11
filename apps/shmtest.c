@@ -145,6 +145,50 @@ static void anonymous(void) {
     close(fd);
 }
 
+/* memfd seals (F_ADD_SEALS), as Linux. */
+static void seals(void) {
+    int plain = memfd_create("unsealable", 0);
+    check(plain >= 0 && fcntl(plain, F_GET_SEALS) == F_SEAL_SEAL, "a memfd without MFD_ALLOW_SEALING is sealed",
+          plain >= 0 ? fcntl(plain, F_GET_SEALS) : errno);
+    check(plain >= 0 && fcntl(plain, F_ADD_SEALS, F_SEAL_GROW) == -1 && errno == EPERM,
+          "and takes no more seals", errno);
+    if (plain >= 0) close(plain);
+
+    int fd = memfd_create("sealed", MFD_ALLOW_SEALING);
+    check(fd >= 0 && fcntl(fd, F_GET_SEALS) == 0, "MFD_ALLOW_SEALING starts with no seals", fd < 0 ? errno : 0);
+    if (fd < 0) return;
+    check(ftruncate(fd, 8192) == 0 && fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) == 0,
+          "F_SEAL_SHRINK | F_SEAL_GROW", errno);
+    check(ftruncate(fd, 4096) == -1 && errno == EPERM, "a shrink-sealed memfd does not shrink", errno);
+    check(ftruncate(fd, 16384) == -1 && errno == EPERM, "a grow-sealed memfd does not grow", errno);
+    /* write() fails, but with EIO: libc cannot tell the kernel's -EPERM
+     * from the generic -1 some write paths still return. */
+    check(lseek(fd, 8190, SEEK_SET) == 8190 && write(fd, "abcd", 4) == -1,
+          "a write past the end of a grow-sealed memfd fails", 0);
+
+    char* w = mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(w != MAP_FAILED, "a writable mapping", w == MAP_FAILED ? errno : 0);
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == -1 && errno == EBUSY,
+          "F_SEAL_WRITE waits for writable mappings to go", errno);
+    if (w != MAP_FAILED) {
+        w[0] = 'x';
+        munmap(w, 8192);
+    }
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE | F_SEAL_SEAL) == 0, "F_SEAL_WRITE once they are gone", errno);
+    check(lseek(fd, 0, SEEK_SET) == 0 && write(fd, "y", 1) == -1,
+          "a write-sealed memfd refuses write()", 0);
+    check(mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EPERM,
+          "and writable mappings", errno);
+    char* r = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    check(r != MAP_FAILED && r[0] == 'x', "but maps read-only, with the data written before",
+          r == MAP_FAILED ? errno : r[0]);
+    check(r != MAP_FAILED && mprotect(r, 4096, PROT_READ | PROT_WRITE) == -1,
+          "and mprotect cannot make it writable", errno);
+    if (r != MAP_FAILED) munmap(r, 4096);
+    check(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == -1 && errno == EPERM, "F_SEAL_SEAL ends sealing", errno);
+    close(fd);
+}
+
 static void dev_zero(void) {
     int fd = open("/dev/zero", O_RDWR);
     unsigned int* z = fd >= 0 ? mmap(0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0) : MAP_FAILED;
@@ -167,8 +211,12 @@ static void regular_file(void) {
     check(m != MAP_FAILED && memcmp(m, "file contents", 13) == 0 && m[13] == 0,
           "MAP_PRIVATE of a regular file reads it", m == MAP_FAILED ? errno : 0);
     if (m != MAP_FAILED) munmap(m, 100);
-    void* s = mmap(0, 100, PROT_READ, MAP_SHARED, fd, 0);
-    check(s == MAP_FAILED && errno == ENODEV, "MAP_SHARED of a regular file is ENODEV", errno);
+    char* s = mmap(0, 100, PROT_READ, MAP_SHARED, fd, 0);
+    check(s != MAP_FAILED && memcmp(s, "file contents", 13) == 0,
+          "read-only MAP_SHARED of a regular file reads it", s == MAP_FAILED ? errno : 0);
+    if (s != MAP_FAILED) munmap(s, 100);
+    s = mmap(0, 100, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check(s == MAP_FAILED && errno == ENODEV, "writable MAP_SHARED of a regular file is ENODEV", errno);
     close(fd);
     unlink(path);
 }
@@ -198,6 +246,7 @@ static void churn(void) {
 int main(void) {
     named_objects();
     anonymous();
+    seals();
     dev_zero();
     regular_file();
     churn();

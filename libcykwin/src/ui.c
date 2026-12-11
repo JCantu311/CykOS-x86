@@ -9,12 +9,11 @@
 #include <cykos/syscall.h>
 #include <cykui.h>
 
-#define MAX_WIDGETS 96
-#define ROW_H 22
-#define BAR_W 12
+#define ROW_H 18
+#define BAR_W 16 /* scroll bar width, and the size of its arrow buttons */
 #define DOUBLE_CLICK_MS 400
 
-enum { W_LABEL, W_BUTTON, W_CHECK, W_FIELD, W_LIST, W_SCROLL, W_CANVAS };
+enum { W_LABEL, W_BUTTON, W_CHECK, W_FIELD, W_LIST, W_SCROLL, W_CANVAS, W_GROUP };
 
 typedef struct {
     char* text;
@@ -39,9 +38,10 @@ struct ui_widget {
     /* List. */
     item_t* items;
     int count, items_cap, selected, top;
-    /* Scrollbar (also a list's own). */
+    /* Scrollbar (also a list's own). arrow: the arrow button held down
+     * (-1 up, 1 down, 0 none). */
     int total, page, value;
-    int dragging, drag_offset;
+    int dragging, drag_offset, arrow;
     /* Canvas. */
     ui_draw_t draw;
     ui_event_t event;
@@ -54,8 +54,8 @@ struct ui_window {
     cykwin_conn_t* conn;
     cykwin_window_t* cw;
     ui_window_t* next;
-    ui_widget_t* widgets[MAX_WIDGETS];
-    int count;
+    ui_widget_t** widgets;
+    int count, cap;
     ui_widget_t *focus, *hover, *pressed;
     int dirty;
     int width, height;
@@ -65,6 +65,8 @@ struct ui_window {
     void* close_data;
     int (*on_key)(ui_window_t*, const cykwin_event_t*, void*);
     void* key_data;
+    void (*on_menu)(ui_window_t*, unsigned int, void*);
+    void* menu_data;
     int focused;
 };
 
@@ -74,7 +76,6 @@ static int timer_ms;
 static unsigned int timer_due;
 static void (*timer_fn)(void*);
 static void* timer_data;
-static char* clipboard;
 
 static unsigned int now_ms(void) {
     int r;
@@ -154,6 +155,7 @@ void ui_window_destroy(ui_window_t* w) {
             break;
         }
     for (int i = 0; i < w->count; i++) free_widget(w->widgets[i]);
+    free(w->widgets);
     cykwin_window_destroy(w->cw);
     free(w);
 }
@@ -180,6 +182,13 @@ void ui_window_set_keys(ui_window_t* w, int (*on_key)(ui_window_t*, const cykwin
     w->key_data = data;
 }
 
+int ui_window_set_menu(ui_window_t* w, const cykwin_menu_item_t* items, int count,
+                       void (*on_menu)(ui_window_t*, unsigned int, void*), void* data) {
+    w->on_menu = on_menu;
+    w->menu_data = data;
+    return cykwin_window_set_menu(w->cw, items, count);
+}
+
 void ui_window_redraw(ui_window_t* w) { w->dirty = 1; }
 
 static void list_show(ui_widget_t* g, int index);
@@ -188,7 +197,13 @@ static void list_clamp_top(ui_widget_t* g);
 /* ---- Widgets: common ------------------------------------------------------------ */
 
 static ui_widget_t* add(ui_window_t* w, int type) {
-    if (w->count == MAX_WIDGETS) return 0;
+    if (w->count == w->cap) {
+        int cap = w->cap ? w->cap * 2 : 16;
+        ui_widget_t** widgets = (ui_widget_t**)realloc(w->widgets, (size_t)cap * sizeof(*widgets));
+        if (!widgets) return 0;
+        w->widgets = widgets;
+        w->cap = cap;
+    }
     ui_widget_t* g = (ui_widget_t*)calloc(1, sizeof(*g));
     if (!g) return 0;
     g->win = w;
@@ -203,7 +218,8 @@ static ui_widget_t* add(ui_window_t* w, int type) {
 }
 
 static int focusable(const ui_widget_t* g) {
-    return g->visible && g->enabled && g->type != W_LABEL && g->type != W_SCROLL && (g->type != W_CANVAS || g->event);
+    return g->visible && g->enabled && g->type != W_LABEL && g->type != W_GROUP && g->type != W_SCROLL &&
+           (g->type != W_CANVAS || g->event);
 }
 
 void ui_set_rect(ui_widget_t* g, gfx_rect_t r) {
@@ -257,6 +273,12 @@ void ui_label_style(ui_widget_t* g, gfx_color_t color, int align) {
     g->color = color;
     g->align = align;
     g->win->dirty = 1;
+}
+
+ui_widget_t* ui_group(ui_window_t* w, const char* text) {
+    ui_widget_t* g = add(w, W_GROUP);
+    if (g) ui_set_text(g, text);
+    return g;
 }
 
 ui_widget_t* ui_button(ui_window_t* w, const char* text, ui_callback_t on_click, void* data) {
@@ -329,6 +351,7 @@ ui_widget_t* ui_canvas(ui_window_t* w, ui_draw_t draw, ui_event_t event, void* d
 /* ---- Lists ------------------------------------------------------------------------ */
 
 static int list_rows(const ui_widget_t* g) { return (g->rect.h - 4) / ROW_H > 0 ? (g->rect.h - 4) / ROW_H : 1; }
+
 static int list_has_bar(const ui_widget_t* g) { return g->count > list_rows(g); }
 
 static void list_clamp_top(ui_widget_t* g) { g->top = clampi(g->top, 0, g->count > list_rows(g) ? g->count - list_rows(g) : 0); }
@@ -394,11 +417,26 @@ void ui_scrollbar_set(ui_widget_t* g, int total, int page, int value) {
 
 int ui_scrollbar_value(const ui_widget_t* g) { return g->value; }
 
-/* The thumb of a bar in `track`, for total/page/value. */
+/* A scroll bar has an arrow button at each end and a track between them. */
+static int arrow_size(gfx_rect_t bar) { return bar.h >= 2 * BAR_W ? BAR_W : bar.h / 2; }
+
+static gfx_rect_t bar_track(gfx_rect_t bar) {
+    int a = arrow_size(bar);
+    return gfx_rect(bar.x, bar.y + a, bar.w, bar.h - 2 * a);
+}
+
+/* -1 on the up arrow, 1 on the down arrow, 0 elsewhere. */
+static int bar_arrow_at(gfx_rect_t bar, int y) {
+    int a = arrow_size(bar);
+    return y < bar.y + a ? -1 : y >= bar.y + bar.h - a ? 1 : 0;
+}
+
+/* The thumb of a bar's track, for total/page/value; empty when everything
+ * fits. */
 static gfx_rect_t thumb_rect(gfx_rect_t track, int total, int page, int value) {
-    if (total <= page || total <= 0) return track;
+    if (total <= page || total <= 0) return gfx_rect(track.x, track.y, track.w, 0);
     int h = track.h * page / total;
-    if (h < 20) h = 20;
+    if (h < 8) h = 8;
     if (h > track.h) h = track.h;
     int y = track.y + (int)((long)(track.h - h) * value / (total - page));
     return gfx_rect(track.x, y, track.w, h);
@@ -411,15 +449,28 @@ static int value_at(gfx_rect_t track, int total, int page, int y) {
     return clampi((int)((long)(y - track.y) * (total - page) / span), 0, total - page);
 }
 
-static void draw_bar(gfx_surface_t* s, gfx_rect_t track, int total, int page, int value, int active) {
-    gfx_fill_rect(s, track, GFX_RGB(232, 234, 238));
+/* Scroll bars: a light track with a rounded thumb, and small arrows at the
+ * ends. A bar that cannot scroll shows only the track. */
+static void draw_bar(gfx_surface_t* s, gfx_rect_t bar, int total, int page, int value, int arrow) {
+    int a = arrow_size(bar);
+    gfx_rect_t up = gfx_rect(bar.x, bar.y, bar.w, a), down = gfx_rect(bar.x, bar.y + bar.h - a, bar.w, a);
+    gfx_rect_t track = bar_track(bar);
+    int usable = total > page;
+    gfx_fill_rect(s, bar, GFX_RGB(240, 242, 246));
+    gfx_fill_rect(s, gfx_rect(bar.x, bar.y, 1, bar.h), UI_BORDER);
+    for (int i = 0; i < 2 && usable; i++) {
+        gfx_rect_t r = i ? down : up;
+        if (arrow == (i ? 1 : -1)) gfx_fill_rect(s, gfx_rect(r.x + 1, r.y, r.w - 1, r.h), GFX_THEME_PRESSED);
+        gfx_draw_arrow(s, gfx_rect(r.x + 1, r.y, r.w - 1, r.h), i ? GFX_ARROW_DOWN : GFX_ARROW_UP, GFX_THEME_TEXT_DIM);
+    }
     gfx_rect_t t = thumb_rect(track, total, page, value);
-    gfx_fill_rounded_rect(s, gfx_rect(t.x + 2, t.y + 2, t.w - 4, t.h - 4), 4,
-                          active ? GFX_RGB(130, 136, 150) : GFX_RGB(176, 180, 190));
+    if (usable && t.h > 0)
+        gfx_fill_rounded_rect(s, gfx_rect(t.x + 3, t.y + 1, t.w - 5, t.h - 2), (t.w - 5) / 2, GFX_THEME_BORDER_STRONG);
 }
 
-static gfx_rect_t list_track(const ui_widget_t* g) {
-    return gfx_rect(g->rect.x + g->rect.w - BAR_W - 1, g->rect.y + 1, BAR_W, g->rect.h - 2);
+/* The bar shares its outline with the list's right edge. */
+static gfx_rect_t list_bar(const ui_widget_t* g) {
+    return gfx_rect(g->rect.x + g->rect.w - BAR_W, g->rect.y, BAR_W, g->rect.h);
 }
 
 /* ---- Text fields -------------------------------------------------------------------- */
@@ -482,15 +533,11 @@ static void field_scroll(ui_widget_t* g) {
     if (g->scroll_x < 0) g->scroll_x = 0;
 }
 
-static void field_selection_text(const ui_widget_t* g) {
+/* Puts the selection on the session's clipboard. */
+static void field_copy_selection(const ui_widget_t* g) {
     int a = g->anchor < g->cursor ? g->anchor : g->cursor, b = g->anchor < g->cursor ? g->cursor : g->anchor;
     if (a == b) return;
-    char* t = (char*)malloc((size_t)(b - a) + 1);
-    if (!t) return;
-    memcpy(t, g->text + a, (size_t)(b - a));
-    t[b - a] = 0;
-    free(clipboard);
-    clipboard = t;
+    cykwin_clipboard_set(g->win->conn, g->text + a, (size_t)(b - a));
 }
 
 static int field_key(ui_widget_t* g, const cykwin_event_t* ev) {
@@ -523,18 +570,19 @@ static int field_key(ui_widget_t* g, const cykwin_event_t* ev) {
     } else if (ctrl && ev->key == CYK_KEY_A) {
         ui_text_field_select_all(g);
     } else if (ctrl && (ev->key == CYK_KEY_C || ev->key == CYK_KEY_X)) {
-        field_selection_text(g);
+        field_copy_selection(g);
         if (ev->key == CYK_KEY_X) {
             field_delete_selection(g);
             changed = 1;
         }
     } else if (ctrl && ev->key == CYK_KEY_V) {
-        if (clipboard) {
+        char* clip = cykwin_clipboard_get(g->win->conn, 0);
+        if (clip && *clip) {
             /* One line only. */
-            size_t n = strcspn(clipboard, "\r\n");
-            field_insert(g, clipboard, n);
+            field_insert(g, clip, strcspn(clip, "\r\n"));
             changed = 1;
         }
+        free(clip);
     } else if (ev->codepoint >= 32 && !ctrl && ev->codepoint != 127) {
         char buf[4];
         uint32_t cp = ev->codepoint;
@@ -555,6 +603,21 @@ static int field_key(ui_widget_t* g, const cykwin_event_t* ev) {
 
 /* ---- Drawing -------------------------------------------------------------------- */
 
+/* Text that is disabled is drawn in UI_TEXT_DIM. */
+static void draw_text_state(gfx_surface_t* s, int x, int y, const char* text, int max_w, gfx_color_t color,
+                            int enabled) {
+    ui_draw_text_fit(s, x, y, text, max_w, enabled ? color : UI_TEXT_DIM);
+}
+
+/* A small list icon: a rounded swatch of the item's colour. */
+static void draw_list_icon(gfx_surface_t* s, gfx_rect_t r, gfx_color_t c) {
+    gfx_fill_rounded_rect(s, r, 3, c | 0xFF000000u);
+    gfx_draw_rounded_rect(s, r, 3, 1, GFX_RGBA(0, 0, 0, 60));
+}
+
+#define BUTTON_RADIUS 6
+#define FIELD_RADIUS 5
+
 static void draw_widget(ui_window_t* w, gfx_surface_t* s, ui_widget_t* g) {
     const gfx_font_t* f = ui_font();
     int fh = gfx_font_height(f), cw = gfx_font_width(f);
@@ -562,85 +625,119 @@ static void draw_widget(ui_window_t* w, gfx_surface_t* s, ui_widget_t* g) {
     int focused = w->focus == g && w->focused;
     int hover = w->hover == g, pressed = w->pressed == g && hover;
     int text_y = r.y + (r.h - fh) / 2;
-    gfx_color_t text = g->enabled ? UI_TEXT : UI_TEXT_DIM;
     switch (g->type) {
     case W_LABEL: {
         int tw = gfx_utf8_length(g->text, -1) * cw;
         int x = g->align == 1 ? r.x + (r.w - tw) / 2 : g->align == 2 ? r.x + r.w - tw : r.x;
         if (x < r.x) x = r.x;
-        ui_draw_text_fit(s, x, text_y, g->text, r.w, g->enabled ? g->color : UI_TEXT_DIM);
+        draw_text_state(s, x, text_y, g->text, r.w, g->color, g->enabled);
+        break;
+    }
+    case W_GROUP: {
+        /* A rounded frame with the title set into its top edge. */
+        int top = r.y + fh / 2;
+        gfx_draw_rounded_rect(s, gfx_rect(r.x, top, r.w, r.h - (top - r.y)), FIELD_RADIUS, 1, UI_BORDER);
+        if (g->text[0]) {
+            int tw = gfx_utf8_length(g->text, -1) * cw;
+            if (tw > r.w - 20) tw = r.w - 20;
+            gfx_fill_rect(s, gfx_rect(r.x + 8, r.y, tw + 4, fh), UI_BACKGROUND);
+            draw_text_state(s, r.x + 10, r.y, g->text, tw, UI_TEXT, g->enabled);
+        }
         break;
     }
     case W_BUTTON: {
-        gfx_color_t top = pressed ? GFX_RGB(214, 218, 226) : hover && g->enabled ? GFX_RGB(255, 255, 255) : GFX_RGB(250, 250, 252);
-        gfx_color_t bottom = pressed ? GFX_RGB(226, 229, 236) : GFX_RGB(232, 234, 240);
-        gfx_fill_rounded_rect(s, r, 5, focused ? UI_ACCENT : UI_BORDER);
-        gfx_rect_t in = gfx_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
-        gfx_fill_rounded_rect(s, in, 4, top);
-        gfx_fill_gradient(s, gfx_rect(in.x + 2, in.y + in.h / 2, in.w - 4, in.h / 2 - 2), top, bottom,
-                          GFX_GRADIENT_VERTICAL);
+        /* A rounded button; the focused (default) one is filled with the
+         * accent colour. */
+        gfx_fill_rect(s, r, UI_BACKGROUND);
+        gfx_color_t fill, line, ink = UI_TEXT;
+        if (!g->enabled) fill = UI_BACKGROUND, line = UI_BORDER;
+        else if (focused) {
+            fill = pressed ? GFX_THEME_ACCENT_DARK : hover ? GFX_RGB(74, 147, 236) : UI_ACCENT;
+            line = GFX_THEME_ACCENT_DARK;
+            ink = GFX_WHITE;
+        } else {
+            fill = pressed ? GFX_THEME_PRESSED : hover ? GFX_THEME_HOVER : UI_SURFACE;
+            line = GFX_THEME_BORDER_STRONG;
+        }
+        gfx_fill_rounded_rect(s, gfx_rect(r.x, r.y + 1, r.w, r.h - 1), BUTTON_RADIUS, GFX_RGBA(0, 0, 0, 24));
+        gfx_fill_rounded_rect(s, gfx_rect(r.x, r.y, r.w, r.h - 1), BUTTON_RADIUS, line);
+        gfx_fill_rounded_rect(s, gfx_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 3), BUTTON_RADIUS - 1, fill);
         int tw = gfx_utf8_length(g->text, -1) * cw;
         int x = r.x + (r.w - tw) / 2;
         if (x < r.x + 4) x = r.x + 4;
-        ui_draw_text_fit(s, x + pressed, text_y + pressed, g->text, r.w - 8, text);
+        draw_text_state(s, x, text_y - 1, g->text, r.w - 8, ink, g->enabled);
         break;
     }
     case W_CHECK: {
-        gfx_rect_t box = gfx_rect(r.x, r.y + (r.h - 16) / 2, 16, 16);
-        gfx_fill_rounded_rect(s, box, 3, focused ? UI_ACCENT : UI_BORDER);
-        gfx_fill_rounded_rect(s, gfx_rect(box.x + 1, box.y + 1, 14, 14), 2, g->checked ? UI_ACCENT : UI_SURFACE);
+        /* A rounded box, filled with the accent colour and ticked when
+         * checked. */
+        gfx_rect_t box = gfx_rect(r.x, r.y + (r.h - 14) / 2, 14, 14);
+        gfx_color_t on = g->enabled ? (pressed ? GFX_THEME_ACCENT_DARK : UI_ACCENT) : UI_TEXT_DIM;
         if (g->checked) {
-            gfx_draw_line_aa(s, box.x + 4, box.y + 8, box.x + 7, box.y + 11, GFX_RGB(255, 255, 255));
-            gfx_draw_line_aa(s, box.x + 7, box.y + 11, box.x + 12, box.y + 4, GFX_RGB(255, 255, 255));
-            gfx_draw_line_aa(s, box.x + 4, box.y + 9, box.x + 7, box.y + 12, GFX_RGB(255, 255, 255));
-            gfx_draw_line_aa(s, box.x + 7, box.y + 12, box.x + 12, box.y + 5, GFX_RGB(255, 255, 255));
+            gfx_fill_rounded_rect(s, box, 3, on);
+            gfx_draw_icon(s, gfx_rect(box.x + 2, box.y + 2, 10, 10), GFX_ICON_CHECK, GFX_WHITE);
+        } else {
+            gfx_fill_rounded_rect(s, box, 3, pressed ? UI_ACCENT : GFX_THEME_BORDER_STRONG);
+            gfx_fill_rounded_rect(s, gfx_rect(box.x + 1, box.y + 1, 12, 12), 2, hover ? GFX_THEME_ACCENT_SOFT : UI_SURFACE);
         }
-        ui_draw_text_fit(s, r.x + 24, text_y, g->text, r.w - 24, text);
+        int tw = gfx_utf8_length(g->text, -1) * cw;
+        if (tw > r.w - 20) tw = r.w - 20;
+        draw_text_state(s, r.x + 19, text_y, g->text, r.w - 20, UI_TEXT, g->enabled);
+        if (focused && g->text[0])
+            gfx_draw_rounded_rect(s, gfx_rect(r.x + 17, text_y - 1, tw + 4, fh + 2), 3, 1, UI_ACCENT);
         break;
     }
     case W_FIELD: {
-        gfx_fill_rounded_rect(s, r, 4, focused ? UI_ACCENT : UI_BORDER);
-        gfx_rect_t in = gfx_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2);
-        gfx_fill_rounded_rect(s, in, 3, g->enabled ? UI_SURFACE : UI_BACKGROUND);
+        gfx_fill_rect(s, r, UI_BACKGROUND);
+        gfx_fill_rounded_rect(s, r, FIELD_RADIUS, focused ? UI_ACCENT : GFX_THEME_BORDER_STRONG);
+        int ring = focused ? 2 : 1;
+        gfx_fill_rounded_rect(s, gfx_rect(r.x + ring, r.y + ring, r.w - 2 * ring, r.h - 2 * ring),
+                              FIELD_RADIUS - ring, g->enabled ? UI_SURFACE : UI_BACKGROUND);
         gfx_rect_t clip;
-        gfx_rect_intersect(gfx_rect(r.x + 4, r.y + 2, r.w - 8, r.h - 4), s->clip, &clip);
+        gfx_rect_intersect(gfx_rect(r.x + 3, r.y + 2, r.w - 6, r.h - 4), s->clip, &clip);
         gfx_surface_t view = *s;
         view.clip = clip;
         int x0 = r.x + 6 - g->scroll_x;
         int a = g->anchor < g->cursor ? g->anchor : g->cursor, b = g->anchor < g->cursor ? g->cursor : g->anchor;
+        gfx_draw_text(&view, f, x0, text_y, g->text, g->enabled ? UI_TEXT : UI_TEXT_DIM);
         if (focused && a != b) {
-            int sx = x0 + chars_before(g, a) * cw, ex = x0 + chars_before(g, b) * cw;
-            gfx_fill_rect(&view, gfx_rect(sx, text_y, ex - sx, fh), UI_SELECTION);
+            /* The selection: white text on the accent colour. */
+            int sx = x0 + chars_before(g, a) * cw;
+            gfx_fill_rect(&view, gfx_rect(sx, text_y, chars_before(g, b) * cw + x0 - sx, fh), UI_SELECTION);
+            gfx_draw_text_ex(&view, f, sx, text_y, g->text + a, b - a, UI_SELECTION_TEXT, 0);
         }
-        gfx_draw_text(&view, f, x0, text_y, g->text, text);
         if (focused) gfx_fill_rect(&view, gfx_rect(x0 + chars_before(g, g->cursor) * cw, text_y, 1, fh), UI_TEXT);
         break;
     }
     case W_LIST: {
-        gfx_fill_rect(s, r, focused ? UI_ACCENT : UI_BORDER);
-        gfx_fill_rect(s, gfx_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), UI_SURFACE);
+        gfx_fill_rect(s, r, UI_BACKGROUND);
+        gfx_fill_rounded_rect(s, r, FIELD_RADIUS, focused ? UI_ACCENT : GFX_THEME_BORDER_STRONG);
+        gfx_fill_rounded_rect(s, gfx_rect(r.x + 1, r.y + 1, r.w - 2, r.h - 2), FIELD_RADIUS - 1, UI_SURFACE);
         int bar = list_has_bar(g);
-        int row_w = r.w - 2 - (bar ? BAR_W : 0);
+        int row_w = r.w - 4 - (bar ? BAR_W - 1 : 0);
         gfx_surface_t view = *s;
-        gfx_rect_intersect(gfx_rect(r.x + 1, r.y + 1, row_w, r.h - 2), s->clip, &view.clip);
+        gfx_rect_intersect(gfx_rect(r.x + 2, r.y + 2, row_w, r.h - 4), s->clip, &view.clip);
         for (int i = g->top; i < g->count && i < g->top + list_rows(g) + 1; i++) {
             int y = r.y + 2 + (i - g->top) * ROW_H;
-            gfx_color_t fg = UI_TEXT;
+            int tx = r.x + 6;
+            gfx_color_t ink = g->enabled ? UI_TEXT : UI_TEXT_DIM;
             if (i == g->selected) {
-                gfx_fill_rect(&view, gfx_rect(r.x + 1, y, row_w, ROW_H), focused ? UI_ACCENT : UI_SELECTION);
-                if (focused) fg = GFX_RGB(255, 255, 255);
+                /* The row: the accent colour while the list has the focus,
+                 * a soft tint otherwise. */
+                gfx_fill_rounded_rect(&view, gfx_rect(r.x + 2, y, row_w, ROW_H), 4,
+                                      focused ? UI_SELECTION : GFX_THEME_ACCENT_SOFT);
+                if (focused) ink = UI_SELECTION_TEXT;
             }
-            int tx = r.x + 8;
             if (g->items[i].icon) {
-                gfx_fill_rounded_rect(&view, gfx_rect(tx, y + (ROW_H - 12) / 2, 12, 12), 3, g->items[i].icon);
-                tx += 20;
+                draw_list_icon(&view, gfx_rect(tx, y + (ROW_H - 12) / 2, 12, 12), g->items[i].icon);
+                tx += 18;
             }
-            ui_draw_text_fit(&view, tx, y + (ROW_H - fh) / 2, g->items[i].text, r.x + row_w - tx - 4, fg);
+            ui_draw_text_fit(&view, tx, y + (ROW_H - fh) / 2, g->items[i].text, r.x + 2 + row_w - tx - 2, ink);
         }
-        if (bar) draw_bar(s, list_track(g), g->count, list_rows(g), g->top, g->dragging);
+        if (bar) draw_bar(s, list_bar(g), g->count, list_rows(g), g->top, g->arrow);
         break;
     }
-    case W_SCROLL: draw_bar(s, r, g->total, g->page, g->value, g->dragging); break;
+    case W_SCROLL: draw_bar(s, r, g->total, g->page, g->value, g->arrow); break;
     case W_CANVAS: {
         gfx_rect_t clip;
         if (!g->draw || !gfx_rect_intersect(r, s->clip, &clip)) break;
@@ -672,7 +769,8 @@ static void draw_window(ui_window_t* w) {
 static ui_widget_t* widget_at(ui_window_t* w, int x, int y) {
     for (int i = w->count - 1; i >= 0; i--) {
         ui_widget_t* g = w->widgets[i];
-        if (g->visible && g->enabled && g->type != W_LABEL && gfx_rect_contains(g->rect, x, y)) return g;
+        if (g->visible && g->enabled && g->type != W_LABEL && g->type != W_GROUP && gfx_rect_contains(g->rect, x, y))
+            return g;
     }
     return 0;
 }
@@ -694,6 +792,27 @@ static int canvas_event(ui_widget_t* g, const cykwin_event_t* ev) {
     return 1;
 }
 
+/* One step of a scroll bar's arrows (and of the wheel). */
+static int scroll_line(const ui_widget_t* g) { return g->page / 8 > 1 ? g->page / 8 : 1; }
+
+/* A press on a scroll bar: an arrow moves one `line`, the track one page,
+ * and the thumb starts a drag. Returns the new value (not yet clamped). */
+static int bar_press(ui_widget_t* g, gfx_rect_t bar, int total, int page, int value, int line, int y) {
+    int arrow = bar_arrow_at(bar, y);
+    if (arrow) {
+        g->arrow = arrow;
+        return value + arrow * line;
+    }
+    gfx_rect_t t = thumb_rect(bar_track(bar), total, page, value);
+    if (t.h <= 0) return value;
+    if (y >= t.y && y < t.y + t.h) {
+        g->dragging = 1;
+        g->drag_offset = y - t.y;
+        return value;
+    }
+    return value + (y < t.y ? -page : page);
+}
+
 static void press(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
     if (focusable(g) && w->focus != g) {
         w->focus = g;
@@ -711,15 +830,9 @@ static void press(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
         }
         break;
     case W_LIST: {
-        if (list_has_bar(g) && ev->x >= list_track(g).x) {
-            gfx_rect_t track = list_track(g), t = thumb_rect(track, g->count, list_rows(g), g->top);
-            if (ev->y >= t.y && ev->y < t.y + t.h) {
-                g->dragging = 1;
-                g->drag_offset = ev->y - t.y;
-            } else {
-                g->top += ev->y < t.y ? -list_rows(g) : list_rows(g);
-                list_clamp_top(g);
-            }
+        if (list_has_bar(g) && ev->x >= list_bar(g).x) {
+            g->top = bar_press(g, list_bar(g), g->count, list_rows(g), g->top, 1, ev->y);
+            list_clamp_top(g);
             break;
         }
         int i = g->top + (ev->y - g->rect.y - 2) / ROW_H;
@@ -733,14 +846,9 @@ static void press(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
         break;
     }
     case W_SCROLL: {
-        gfx_rect_t t = thumb_rect(g->rect, g->total, g->page, g->value);
-        if (ev->y >= t.y && ev->y < t.y + t.h) {
-            g->dragging = 1;
-            g->drag_offset = ev->y - t.y;
-        } else {
-            ui_scrollbar_set(g, g->total, g->page, g->value + (ev->y < t.y ? -g->page : g->page));
-            if (g->cb1) g->cb1(g, g->data);
-        }
+        int before = g->value;
+        ui_scrollbar_set(g, g->total, g->page, bar_press(g, g->rect, g->total, g->page, g->value, scroll_line(g), ev->y));
+        if (g->value != before && g->cb1) g->cb1(g, g->data);
         break;
     }
     case W_CANVAS: canvas_event(g, ev); break;
@@ -756,13 +864,13 @@ static void drag(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
         break;
     case W_LIST:
         if (g->dragging) {
-            g->top = value_at(list_track(g), g->count, list_rows(g), ev->y - g->drag_offset);
+            g->top = value_at(bar_track(list_bar(g)), g->count, list_rows(g), ev->y - g->drag_offset);
             w->dirty = 1;
         }
         break;
     case W_SCROLL:
         if (g->dragging) {
-            int v = value_at(g->rect, g->total, g->page, ev->y - g->drag_offset);
+            int v = value_at(bar_track(g->rect), g->total, g->page, ev->y - g->drag_offset);
             if (v != g->value) {
                 g->value = v;
                 if (g->cb1) g->cb1(g, g->data);
@@ -777,6 +885,7 @@ static void drag(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
 static void release(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
     int inside = gfx_rect_contains(g->rect, ev->x, ev->y);
     g->dragging = 0;
+    g->arrow = 0;
     w->pressed = 0;
     w->dirty = 1;
     if (g->type == W_BUTTON && inside && g->cb1) g->cb1(g, g->data);
@@ -795,7 +904,7 @@ static void wheel(ui_window_t* w, ui_widget_t* g, const cykwin_event_t* ev) {
         w->dirty = 1;
     } else if (g->type == W_SCROLL) {
         int before = g->value;
-        ui_scrollbar_set(g, g->total, g->page, g->value + ev->value * (g->page / 8 > 1 ? g->page / 8 : 1));
+        ui_scrollbar_set(g, g->total, g->page, g->value + ev->value * scroll_line(g));
         if (g->value != before && g->cb1) g->cb1(g, g->data);
     } else if (g->type == W_CANVAS) {
         canvas_event(g, ev);
@@ -875,6 +984,10 @@ static void dispatch(ui_window_t* w, const cykwin_event_t* ev) {
         w->dirty = 1;
         break;
     case CYKWIN_EVENT_CLOSE: window_close(w); break;
+    case CYKWIN_EVENT_MENU:
+        if (w->on_menu) w->on_menu(w, ev->value, w->menu_data);
+        w->dirty = 1;
+        break;
     case CYKWIN_EVENT_FOCUS:
         w->focused = ev->focused;
         w->dirty = 1;

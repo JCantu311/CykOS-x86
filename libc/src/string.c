@@ -336,6 +336,28 @@ void bzero(void* s, size_t n) {
     memset(s, 0, n);
 }
 
+void bcopy(const void* src, void* dest, size_t n) { memmove(dest, src, n); }
+char* index(const char* s, int c) { return strchr(s, c); }
+char* rindex(const char* s, int c) { return strrchr(s, c); }
+
+int ffs(int i) { return __builtin_ffs(i); }
+int ffsl(long i) { return __builtin_ffsl(i); }
+int ffsll(long long i) {
+    /* Two 32-bit halves: __builtin_ffsll would be fine too, but keep libc
+     * free of anything that might need libgcc. */
+    unsigned int lo = (unsigned int)i, hi = (unsigned int)((unsigned long long)i >> 32);
+    return lo ? __builtin_ffs((int)lo) : hi ? 32 + __builtin_ffs((int)hi) : 0;
+}
+
+int strcasecmp_l(const char* a, const char* b, struct __cykos_locale* loc) {
+    (void)loc;
+    return strcasecmp(a, b);
+}
+int strncasecmp_l(const char* a, const char* b, size_t n, struct __cykos_locale* loc) {
+    (void)loc;
+    return strncasecmp(a, b, n);
+}
+
 void* memchr(const void* s, int c, size_t n) {
     const unsigned char* p = (const unsigned char*)s;
     unsigned char ch = (unsigned char)c;

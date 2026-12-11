@@ -11,7 +11,7 @@ image.
 - **Dynamic Linking**: Applications may use position-independent ELF32 shared objects. The kernel maps their load segments and resolves supported imports against its public export table at launch. Existing flat binaries remain supported.
 - **Packaging**: The image builder places the shell in `/bin`, applications in `/usr/bin`, drivers and their manifest in `/boot`, aliases in `/etc`, and documentation in `/usr/share/doc`.
 
-CYKIS is the bundled falling-block game, maintained at `apps/cykis.rs` and run from CykShell with `cykis`.
+CYKIS is the bundled falling-block game, maintained at `apps/cykis.rs` and run from CykShell with `cykis`; `cykiswin` is its desktop version (see `apps/games/README.md`).
 
 ## Command Line Arguments (`argc`, `argv`)
 

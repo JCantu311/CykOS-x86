@@ -31,7 +31,8 @@ export PATH="${CROSS}/bin:${PORTS_CACHE}/meson-venv/bin:${PORTS_CACHE}/host-tool
 mkdir -p "${DL_DIR}" "${BUILD_ROOT}" "${PREFIX}/include" "${PREFIX}/lib/pkgconfig"
 
 # pkg-config sees only the ports prefix, never the build machine's libraries.
-export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig:${PREFIX}/share/pkgconfig"
+# GStreamer installs its plugins' .pc files (static gst-full builds need them) apart.
+export PKG_CONFIG_LIBDIR="${PREFIX}/lib/pkgconfig:${PREFIX}/share/pkgconfig:${PREFIX}/lib/gstreamer-1.0/pkgconfig"
 export PKG_CONFIG_PATH=""
 export PKG_CONFIG_SYSROOT_DIR="${PORTS_ROOT}"
 

@@ -1,0 +1,96 @@
+--- a/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
++++ b/Source/WebKit/NetworkProcess/soup/NetworkProcessMainSoup.cpp
+@@ -36,6 +36,10 @@
+ #include <pal/crypto/gcrypt/Initialization.h>
+ #endif
+ 
++#if OS(CYKOS)
++#include "CykOSTLSBackend.h"
++#endif
++
+ namespace WebKit {
+ 
+ class NetworkProcessMainSoup final: public AuxiliaryProcessMainBaseNoSingleton<NetworkProcess> {
+@@ -45,6 +49,9 @@
+ #if USE(GCRYPT)
+         PAL::GCrypt::initialize();
+ #endif
++#if OS(CYKOS)
++        ensureTLSBackendRegistered();
++#endif
+         return true;
+     }
+ 
+--- a/Source/WebKit/WebProcess/wpe/WebProcessMainWPE.cpp
++++ b/Source/WebKit/WebProcess/wpe/WebProcessMainWPE.cpp
+@@ -30,6 +30,10 @@
+ #include "AuxiliaryProcessMain.h"
+ #include "WebProcess.h"
+ #include <glib.h>
++
++#if OS(CYKOS)
++#include "CykOSTLSBackend.h"
++#endif
+ #include <skia/core/SkGraphics.h>
+ 
+ #if USE(GCRYPT)
+@@ -64,6 +68,9 @@
+ #if USE(GCRYPT)
+         PAL::GCrypt::initialize();
+ #endif
++#if OS(CYKOS)
++        ensureTLSBackendRegistered();
++#endif
+ 
+         SkGraphics::Init();
+ #if USE(SKIA_OPENTYPE_SVG)
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebContext.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebContext.cpp
+@@ -47,6 +47,10 @@
+ #include "WebKitUserMessagePrivate.h"
+ #include "WebKitWebContextInternal.h"
+ #include "WebKitWebContextPrivate.h"
++
++#if OS(CYKOS)
++#include "CykOSTLSBackend.h"
++#endif
+ #include "WebKitWebViewPrivate.h"
+ #include "WebKitWebsiteDataManagerPrivate.h"
+ #include "WebKitWebsitePoliciesPrivate.h"
+@@ -430,6 +434,9 @@
+ static void webkitWebContextConstructed(GObject* object)
+ {
+     G_OBJECT_CLASS(webkit_web_context_parent_class)->constructed(object);
++#if OS(CYKOS)
++    ensureTLSBackendRegistered();
++#endif
+ 
+     GUniquePtr<char> bundleFilename(g_build_filename(injectedBundleDirectory(), INJECTED_BUNDLE_FILENAME, nullptr));
+ 
+--- /dev/null
++++ b/Source/WebKit/Shared/glib/CykOSTLSBackend.h
+@@ -0,0 +1,24 @@
++/*
++ * CykOS: glib-networking's OpenSSL TLS backend is linked into WebKit, since
++ * GIO cannot load its modules with dlopen into a static program. Every
++ * process registers it: the network process for connections, the UI and
++ * web processes for the certificates (GTlsCertificate) passed between
++ * processes and shown to the application.
++ */
++#pragma once
++
++#if OS(CYKOS)
++#include <gio/gio.h>
++
++extern "C" void g_io_openssl_load(GIOModule*);
++
++namespace WebKit {
++
++inline void ensureTLSBackendRegistered()
++{
++    if (!g_type_from_name("GTlsBackendOpenssl"))
++        g_io_openssl_load(nullptr);
++}
++
++} // namespace WebKit
++#endif

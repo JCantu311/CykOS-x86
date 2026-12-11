@@ -19,6 +19,8 @@
 
 #include <cykwin.h>
 
+CYKWIN_APP("Links", "Internet", "args=-g"); /* for the Home menu (cykwin.h) */
+
 #define NUMBER_OF_DEVICES 10
 
 extern struct graphics_driver cykwin_driver;

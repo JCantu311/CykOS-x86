@@ -132,6 +132,44 @@ int setgid(gid_t gid) {
     return 0;
 }
 
+/* One identity: the first ID given that is not -1 is the one set, and
+ * every ID given must be that one or -1. */
+static int set_one_id(int (*set)(unsigned int), unsigned int a, unsigned int b, unsigned int c) {
+    unsigned int pick = a != (unsigned int)-1 ? a : b != (unsigned int)-1 ? b : c;
+    if (pick == (unsigned int)-1) return 0;
+    if ((a != (unsigned int)-1 && a != pick) || (b != (unsigned int)-1 && b != pick) ||
+        (c != (unsigned int)-1 && c != pick)) {
+        errno = EPERM;
+        return -1;
+    }
+    return set(pick);
+}
+static int set_uid_word(unsigned int id) { return setuid((uid_t)id); }
+static int set_gid_word(unsigned int id) { return setgid((gid_t)id); }
+
+int seteuid(uid_t uid) { return set_one_id(set_uid_word, uid, (uid_t)-1, (uid_t)-1); }
+int setegid(gid_t gid) { return set_one_id(set_gid_word, gid, (gid_t)-1, (gid_t)-1); }
+int setreuid(uid_t r, uid_t e) { return set_one_id(set_uid_word, r, e, (uid_t)-1); }
+int setregid(gid_t r, gid_t e) { return set_one_id(set_gid_word, r, e, (gid_t)-1); }
+int setresuid(uid_t r, uid_t e, uid_t s) { return set_one_id(set_uid_word, r, e, s); }
+int setresgid(gid_t r, gid_t e, gid_t s) { return set_one_id(set_gid_word, r, e, s); }
+
+int getresuid(uid_t* r, uid_t* e, uid_t* s) {
+    uid_t u = getuid();
+    if (r) *r = u;
+    if (e) *e = u;
+    if (s) *s = u;
+    return 0;
+}
+
+int getresgid(gid_t* r, gid_t* e, gid_t* s) {
+    gid_t g = getgid();
+    if (r) *r = g;
+    if (e) *e = g;
+    if (s) *s = g;
+    return 0;
+}
+
 int chmod(const char* path, mode_t mode) {
     int ret = __syscall2(SYS_CHMOD, (int)path, (int)mode);
     if (ret < 0) return __syscall_fail(ret, EPERM);
@@ -487,10 +525,7 @@ int fchdir(int fd) {
     return -1;
 }
 
-/* With no signals to wait for, pause() would never return. */
-int pause(void) {
-    for (;;) __syscall1(SYS_MSLEEP, 0x7FFFFFFF);
-}
+/* pause() is in signal.c. */
 
 int nice(int inc) {
     (void)inc;

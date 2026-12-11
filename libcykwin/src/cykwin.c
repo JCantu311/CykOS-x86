@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -51,6 +52,12 @@ struct cykwin_conn {
     int welcomed;
     uint32_t capture_serial;
     int capture_done, capture_status;
+    uint32_t clipboard_serial;
+    int clipboard_done, clipboard_status;
+    uint32_t clipboard_length;
+    uint32_t menu_serial;
+    int menu_done, menu_status;
+    uint32_t menu_length;
 };
 
 static unsigned int now_ms(void) {
@@ -134,6 +141,24 @@ static int handle_internal(cykwin_conn_t* c, const uint8_t* data) {
         }
         return 1;
     }
+    case CYKWIN_EV_CLIPBOARD: {
+        const cykwin_ev_clipboard_t* m = (const cykwin_ev_clipboard_t*)data;
+        if (m->serial == c->clipboard_serial) {
+            c->clipboard_done = 1;
+            c->clipboard_status = m->status;
+            c->clipboard_length = m->length;
+        }
+        return 1;
+    }
+    case CYKWIN_EV_MENU: {
+        const cykwin_ev_menu_t* m = (const cykwin_ev_menu_t*)data;
+        if (m->serial == c->menu_serial) {
+            c->menu_done = 1;
+            c->menu_status = m->status;
+            c->menu_length = m->length;
+        }
+        return 1;
+    }
     }
     return 0;
 }
@@ -150,6 +175,10 @@ static size_t expected_size(uint16_t type) {
     case CYKWIN_EV_KEY: return sizeof(cykwin_ev_key_t);
     case CYKWIN_EV_CAPTURE_DONE: return sizeof(cykwin_ev_capture_done_t);
     case CYKWIN_EV_WINDOW_INFO: return sizeof(cykwin_ev_window_info_t);
+    case CYKWIN_EV_CLIPBOARD: return sizeof(cykwin_ev_clipboard_t);
+    case CYKWIN_EV_CLIPBOARD_CHANGED: return sizeof(cykwin_header_t);
+    case CYKWIN_EV_MENU: return sizeof(cykwin_ev_menu_t);
+    case CYKWIN_EV_MENU_COMMAND: return sizeof(cykwin_ev_menu_command_t);
     }
     return 0;
 }
@@ -518,6 +547,220 @@ int cykwin_window_height(const cykwin_window_t* w) { return w->height; }
 void cykwin_window_set_user_data(cykwin_window_t* w, void* data) { w->user = data; }
 void* cykwin_window_user_data(const cykwin_window_t* w) { return w->user; }
 
+int cykwin_clipboard_set(cykwin_conn_t* c, const char* text, size_t length) {
+    if (!text) length = 0;
+    if (length > CYKWIN_CLIPBOARD_MAX) {
+        errno = E2BIG;
+        return -1;
+    }
+    int fd = memfd_create("cykwin-clipboard", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    int r = -1;
+    if (ftruncate(fd, (off_t)length) == 0) {
+        void* map = length ? mmap(0, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : 0;
+        if (map != MAP_FAILED) {
+            if (length) {
+                memcpy(map, text, length);
+                munmap(map, length);
+            }
+            cykwin_req_set_clipboard_t m;
+            m.length = (uint32_t)length;
+            r = send_message(c, &m, CYKWIN_REQ_SET_CLIPBOARD, sizeof(m), 0, fd);
+        }
+    }
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
+}
+
+char* cykwin_clipboard_get(cykwin_conn_t* c, size_t* length) {
+    int fd = memfd_create("cykwin-clipboard", MFD_CLOEXEC);
+    if (fd < 0) return 0;
+    char* out = 0;
+    cykwin_req_get_clipboard_t m;
+    m.serial = ++c->clipboard_serial;
+    c->clipboard_done = 0;
+    if (send_message(c, &m, CYKWIN_REQ_GET_CLIPBOARD, sizeof(m), 0, fd) == 0 &&
+        wait_for(c, &c->clipboard_done, 5000) == 0) {
+        size_t n = c->clipboard_length;
+        if (c->clipboard_status < 0) {
+            errno = -c->clipboard_status;
+        } else if ((out = (char*)malloc(n + 1))) {
+            if (n) {
+                void* map = mmap(0, n, PROT_READ, MAP_SHARED, fd, 0);
+                if (map == MAP_FAILED) {
+                    free(out);
+                    out = 0;
+                } else {
+                    memcpy(out, map, n);
+                    munmap(map, n);
+                }
+            }
+            if (out) {
+                out[n] = 0;
+                if (length) *length = n;
+            }
+        } else {
+            errno = ENOMEM;
+        }
+    }
+    int e = errno;
+    close(fd);
+    errno = e;
+    return out;
+}
+
+/* ---- Application menus -------------------------------------------------- */
+
+/* Appends `text` with tabs and newlines turned into spaces. */
+static size_t menu_put(char* out, size_t at, const char* text) {
+    for (; text && *text; text++) {
+        if (out) out[at] = (*text == '\t' || *text == '\n' || *text == '\r') ? ' ' : *text;
+        at++;
+    }
+    return at;
+}
+
+/* The wire text of a menu (cykwin_protocol.h); `out` NULL measures it. */
+static size_t menu_format(char* out, const cykwin_menu_item_t* items, int count) {
+    size_t at = 0;
+    for (int i = 0; i < count; i++) {
+        const cykwin_menu_item_t* it = &items[i];
+        char number[16], flags[4];
+        int f = 0;
+        if (it->flags & CYKWIN_MENU_DISABLED) flags[f++] = 'd';
+        if (it->flags & CYKWIN_MENU_CHECKED) flags[f++] = 'c';
+        if (it->flags & CYKWIN_MENU_SEPARATOR) flags[f++] = 's';
+        if (!f) flags[f++] = '-';
+        flags[f] = 0;
+        snprintf(number, sizeof(number), "%u", it->id);
+        at = menu_put(out, at, it->menu ? it->menu : "");
+        if (out) out[at] = '\t';
+        at = menu_put(out, at + 1, number);
+        if (out) out[at] = '\t';
+        at = menu_put(out, at + 1, flags);
+        if (out) out[at] = '\t';
+        at = menu_put(out, at + 1, it->label);
+        if (out) out[at] = '\t';
+        at = menu_put(out, at + 1, it->shortcut);
+        if (out) out[at] = '\n';
+        at++;
+    }
+    return at;
+}
+
+int cykwin_window_set_menu(cykwin_window_t* w, const cykwin_menu_item_t* items, int count) {
+    if (count < 0 || (count && !items)) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t length = menu_format(0, items, count);
+    if (length > CYKWIN_MENU_MAX) {
+        errno = E2BIG;
+        return -1;
+    }
+    int fd = memfd_create("cykwin-menu", MFD_CLOEXEC);
+    if (fd < 0) return -1;
+    int r = -1;
+    if (ftruncate(fd, (off_t)length) == 0) {
+        void* map = length ? mmap(0, length, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : 0;
+        if (map != MAP_FAILED) {
+            if (length) {
+                menu_format((char*)map, items, count);
+                munmap(map, length);
+            }
+            cykwin_req_set_menu_t m;
+            m.length = (uint32_t)length;
+            r = send_message(w->conn, &m, CYKWIN_REQ_SET_MENU, sizeof(m), w->id, fd);
+        }
+    }
+    int e = errno;
+    close(fd);
+    errno = e;
+    return r;
+}
+
+/* Splits the wire text in place into items pointing into it. */
+static int menu_parse(char* text, size_t length, cykwin_menu_item_t* items) {
+    int count = 0;
+    size_t at = 0;
+    while (at < length) {
+        char* line = text + at;
+        char* end = memchr(line, '\n', length - at);
+        if (!end) end = text + length;   /* the block has a spare byte for the NUL */
+        *end = 0;
+        at = (size_t)(end - text) + 1;
+        char* field[5] = { line, 0, 0, 0, 0 };
+        for (int f = 1; f < 5; f++) {
+            char* tab = field[f - 1] ? strchr(field[f - 1], '\t') : 0;
+            if (!tab) break;
+            *tab = 0;
+            field[f] = tab + 1;
+        }
+        if (!field[2]) continue;   /* malformed: skipped */
+        cykwin_menu_item_t* it = &items[count++];
+        it->menu = field[0];
+        it->id = (unsigned int)strtoul(field[1], 0, 10);
+        it->flags = 0;
+        if (strchr(field[2], 'd')) it->flags |= CYKWIN_MENU_DISABLED;
+        if (strchr(field[2], 'c')) it->flags |= CYKWIN_MENU_CHECKED;
+        if (strchr(field[2], 's')) it->flags |= CYKWIN_MENU_SEPARATOR;
+        it->label = field[3] ? field[3] : "";
+        it->shortcut = field[4] && field[4][0] ? field[4] : 0;
+    }
+    return count;
+}
+
+cykwin_menu_item_t* cykwin_menu_get(cykwin_conn_t* c, uint32_t serial, int* count) {
+    int fd = memfd_create("cykwin-menu", MFD_CLOEXEC);
+    if (fd < 0) return 0;
+    cykwin_menu_item_t* out = 0;
+    cykwin_req_get_menu_t m;
+    m.window_serial = serial;
+    m.serial = ++c->menu_serial;
+    c->menu_done = 0;
+    if (send_message(c, &m, CYKWIN_REQ_GET_MENU, sizeof(m), 0, fd) == 0 &&
+        wait_for(c, &c->menu_done, 5000) == 0) {
+        size_t n = c->menu_length;
+        size_t lines = 0;
+        if (c->menu_status < 0) {
+            errno = -c->menu_status;
+        } else {
+            void* map = n ? mmap(0, n, PROT_READ, MAP_SHARED, fd, 0) : 0;
+            if (map == MAP_FAILED) {
+                map = 0;
+                n = 0;
+            }
+            for (size_t i = 0; i < n; i++)
+                if (((const char*)map)[i] == '\n') lines++;
+            lines++;   /* a last line without a newline */
+            /* items first, then the text they point into */
+            out = (cykwin_menu_item_t*)malloc(lines * sizeof(cykwin_menu_item_t) + n + 1);
+            if (out) {
+                char* text = (char*)(out + lines);
+                if (n) memcpy(text, map, n);
+                text[n] = 0;
+                *count = menu_parse(text, n, out);
+            } else {
+                errno = ENOMEM;
+            }
+            if (map) munmap(map, c->menu_length);
+        }
+    }
+    int e = errno;
+    close(fd);
+    errno = e;
+    return out;
+}
+
+int cykwin_menu_activate(cykwin_conn_t* c, uint32_t serial, unsigned int id) {
+    cykwin_req_menu_activate_t m;
+    m.window_serial = serial;
+    m.item = id;
+    return send_message(c, &m, CYKWIN_REQ_MENU_ACTIVATE, sizeof(m), 0, -1);
+}
+
 gfx_surface_t* cykwin_capture(cykwin_conn_t* c, gfx_rect_t area) {
     if (!valid_size(area.w, area.h)) {
         errno = EINVAL;
@@ -565,6 +808,7 @@ static int translate(cykwin_conn_t* c, const uint8_t* data, cykwin_event_t* ev) 
      * (they may be about an id the server never knew). */
     if (h->window && !ev->window && h->type != CYKWIN_EV_ERROR) return 0;
     switch (h->type) {
+    case CYKWIN_EV_CLIPBOARD_CHANGED: ev->type = CYKWIN_EVENT_CLIPBOARD_CHANGED; return 1;
     case CYKWIN_EV_ERROR: {
         const cykwin_ev_error_t* m = (const cykwin_ev_error_t*)data;
         ev->type = CYKWIN_EVENT_ERROR;
@@ -589,12 +833,17 @@ static int translate(cykwin_conn_t* c, const uint8_t* data, cykwin_event_t* ev) 
         ev->serial = m->serial;
         ev->state = m->state;
         ev->removed = (int)m->removed;
+        ev->menu_version = m->menu_version;
         memcpy(ev->message, m->title, sizeof(m->title) < sizeof(ev->message) ? sizeof(m->title) : sizeof(ev->message));
         ev->message[sizeof(ev->message) - 1] = 0;
         return 1;
     }
     case CYKWIN_EV_CLOSE:
         ev->type = CYKWIN_EVENT_CLOSE;
+        return ev->window != 0;
+    case CYKWIN_EV_MENU_COMMAND:
+        ev->type = CYKWIN_EVENT_MENU;
+        ev->value = (int)((const cykwin_ev_menu_command_t*)data)->item;
         return ev->window != 0;
     case CYKWIN_EV_FOCUS:
         ev->type = CYKWIN_EVENT_FOCUS;
@@ -625,6 +874,8 @@ static int translate(cykwin_conn_t* c, const uint8_t* data, cykwin_event_t* ev) 
     }
     return 0;
 }
+
+int cykwin_pending(const cykwin_conn_t* c) { return c->queue_count > 0; }
 
 int cykwin_next_event(cykwin_conn_t* c, cykwin_event_t* ev, int timeout_ms) {
     unsigned int end = now_ms() + (unsigned int)(timeout_ms > 0 ? timeout_ms : 0);

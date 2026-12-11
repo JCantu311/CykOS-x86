@@ -43,6 +43,7 @@ pub const SYS_SOUND_SET_VOLUME: u32 = 192;
 pub const SYS_SOUND_PLAY_SAMPLE: u32 = 193;
 pub const SYS_SOUND_STOP: u32 = 194;
 pub const SYS_SOUND_GET_CAPS: u32 = 195;
+pub const SYS_SOUND_SPEAKER: u32 = 238;
 pub const SYS_MSLEEP: u32     = 186;
 pub const SYS_GFX_MODE: u32   = 187;
 pub const SYS_GFX_PUTPIXEL: u32 = 188;
@@ -452,6 +453,15 @@ pub fn sound_play_sample(data: *const u8, len: u32, freq_hz: u32) -> i32 {
 pub fn sound_stop() -> i32 {
     unsafe {
         syscall::syscall0(SYS_SOUND_STOP) as i32
+    }
+}
+
+/// Start a continuous PC-speaker tone at `freq` Hz (0 stops it) without
+/// waiting, so a game can play sound effects while it runs. Returns 0, or a
+/// negative errno when there is no speaker.
+pub fn sound_speaker(freq: u32) -> i32 {
+    unsafe {
+        syscall::syscall1(SYS_SOUND_SPEAKER, freq) as i32
     }
 }
 

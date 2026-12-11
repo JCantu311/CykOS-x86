@@ -1,0 +1,170 @@
+--- a/Source/cmake/OptionsWPE.cmake
++++ b/Source/cmake/OptionsWPE.cmake
+@@ -103,6 +103,7 @@
+ WEBKIT_OPTION_DEFINE(ENABLE_INTROSPECTION "Whether to enable GObject introspection." PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_JOURNALD_LOG "Whether to enable journald logging" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM "Whether to enable the WPEPlatform library" PUBLIC ON)
++WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_CYKOS "Whether to enable support for the CykOS platform (cykws windows)" PUBLIC OFF)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_DRM "Whether to enable support for DRM platform" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_HEADLESS "Whether to enable support for headless platform" PUBLIC ON)
+ WEBKIT_OPTION_DEFINE(ENABLE_WPE_PLATFORM_WAYLAND "Whether to enable support for Wayland platform" PUBLIC ON)
+@@ -204,6 +205,13 @@
+ set(JavaScriptCore_LIBRARY_TYPE OBJECT)
+ set(WebCore_LIBRARY_TYPE OBJECT)
+ 
++# CykOS programs are static executables (its kernel loads shared objects
++# into high-address programs only through dlopen), so WebKit is a static
++# library there and each process links all of it.
++if (CMAKE_SYSTEM_NAME STREQUAL "CykOS")
++    set(WebKit_LIBRARY_TYPE STATIC)
++endif ()
++
+ # These are shared variables, but we special case their definition so that we can use the
+ # CMAKE_INSTALL_* variables that are populated by the GNUInstallDirs macro.
+ set(LIB_INSTALL_DIR "${CMAKE_INSTALL_FULL_LIBDIR}" CACHE PATH "Absolute path to library installation directory")
+@@ -311,6 +319,14 @@
+         set(WPE_PLATFORM_PROCESS_MANAGER_ANDROID ON)
+     endif ()
+ 
++    if (ENABLE_WPE_PLATFORM_CYKOS)
++        if (NOT CYKWIN_LIBRARIES OR NOT CYKWIN_INCLUDE_DIRS)
++            message(FATAL_ERROR "ENABLE_WPE_PLATFORM_CYKOS needs CYKWIN_INCLUDE_DIRS and CYKWIN_LIBRARIES (libcykwin and libcykgfx)")
++        endif ()
++        SET_AND_EXPOSE_TO_BUILD(ENABLE_WPE_PLATFORM_CYKOS ON)
++        set(WPE_PLATFORM_CYKOS ON)
++    endif ()
++
+     if (ENABLE_WPE_PLATFORM_DRM)
+         find_package(LibInput 1.19.0 REQUIRED)
+         find_package(Udev REQUIRED)
+@@ -340,6 +356,7 @@
+         endif ()
+     endif ()
+ else ()
++    SET_AND_EXPOSE_TO_BUILD(ENABLE_WPE_PLATFORM_CYKOS OFF)
+     SET_AND_EXPOSE_TO_BUILD(ENABLE_WPE_PLATFORM_DRM OFF)
+     SET_AND_EXPOSE_TO_BUILD(ENABLE_WPE_PLATFORM_HEADLESS OFF)
+     SET_AND_EXPOSE_TO_BUILD(ENABLE_WPE_PLATFORM_WAYLAND OFF)
+--- a/Source/WebKit/PlatformWPE.cmake
++++ b/Source/WebKit/PlatformWPE.cmake
+@@ -539,6 +539,13 @@
+         list(APPEND WebKit_PRIVATE_LIBRARIES "$<TARGET_OBJECTS:WPEPlatform>")
+     endif ()
+ 
++    if (ENABLE_WPE_PLATFORM_CYKOS)
++        list(APPEND WebKit_PRIVATE_LIBRARIES WPEPlatformCykOS)
++        if (_old_cmake_swift_needs_explicit_objects)
++            list(APPEND WebKit_PRIVATE_LIBRARIES "$<TARGET_OBJECTS:WPEPlatformCykOS>")
++        endif ()
++    endif ()
++
+     if (ENABLE_WPE_PLATFORM_DRM)
+         list(APPEND WebKit_PRIVATE_LIBRARIES WPEPlatformDRM)
+         if (_old_cmake_swift_needs_explicit_objects)
+--- a/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp
++++ b/Source/WebKit/UIProcess/wpe/WebPreferencesWPE.cpp
+@@ -30,9 +30,19 @@
+ 
+ void WebPreferences::platformInitializeStore()
+ {
++#if OS(CYKOS)
++    // CykOS has no GPU, and Mesa's software GL is slower than Skia's CPU
++    // rasterizer: paint pages on the CPU straight into shared-memory
++    // buffers, without the compositor, which always composites with GL.
++    setHardwareAccelerationEnabled(false);
++    setAcceleratedCompositingEnabled(false);
++    setForceCompositingMode(false);
++    setThreadedScrollingEnabled(false);
++#else
+     setAcceleratedCompositingEnabled(true);
+     setForceCompositingMode(true);
+     setThreadedScrollingEnabled(true);
++#endif
+ }
+ 
+ } // namespace WebKit
+--- a/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
++++ b/Source/WebKit/WebProcess/glib/WebProcessGLib.cpp
+@@ -217,6 +217,10 @@
+     if (enableCPURendering && strcmp(enableCPURendering, "0"))
+         ProcessCapabilities::setCanUseAcceleratedBuffers(false);
+     IGNORE_CLANG_WARNINGS_END
++#if OS(CYKOS)
++    // No GPU: image buffers are always rendered on the CPU.
++    ProcessCapabilities::setCanUseAcceleratedBuffers(false);
++#endif
+ 
+ #if ENABLE(MEDIA_STREAM)
+     addSupplementWithoutRefCountedCheck<UserMediaCaptureManager>();
+--- a/Source/WebKit/WPEPlatform/CMakeLists.txt
++++ b/Source/WebKit/WPEPlatform/CMakeLists.txt
+@@ -156,6 +156,11 @@
+     )
+ endif ()
+ 
++if (ENABLE_WPE_PLATFORM_CYKOS)
++    add_subdirectory(${WEBKIT_DIR}/WPEPlatform/wpe/cykos)
++    list(APPEND WPEPlatform_LIBRARIES WPEPlatformCykOS)
++endif ()
++
+ if (ENABLE_WPE_PLATFORM_DRM)
+     add_subdirectory(${WEBKIT_DIR}/WPEPlatform/wpe/drm)
+     list(APPEND WPEPlatform_LIBRARIES WPEPlatformDRM)
+--- a/Source/WebKit/WPEPlatform/wpe/WPEExtensions.cpp
++++ b/Source/WebKit/WPEPlatform/wpe/WPEExtensions.cpp
+@@ -31,6 +31,10 @@
+ #include <mutex>
+ #include <wtf/glib/GUniquePtr.h>
+ 
++#if ENABLE(WPE_PLATFORM_CYKOS)
++#include "wpe/cykos/WPEDisplayCykOS.h"
++#endif
++
+ #if ENABLE(WPE_PLATFORM_DRM)
+ #include "wpe/drm/WPEDisplayDRM.h"
+ #endif
+@@ -70,6 +74,9 @@
+         g_io_module_scope_free(scope);
+ 
+         // Initialize types of builtin extensions.
++#if ENABLE(WPE_PLATFORM_CYKOS)
++        g_type_ensure(wpe_display_cykos_get_type());
++#endif
+ #if ENABLE(WPE_PLATFORM_DRM)
+         g_type_ensure(wpe_display_drm_get_type());
+ #endif
+--- a/Source/WTF/wtf/PlatformWPE.cmake
++++ b/Source/WTF/wtf/PlatformWPE.cmake
+@@ -20,9 +20,6 @@
+     glib/TimeZoneGLib.cpp
+     glib/URLGLib.cpp
+ 
+-    linux/CurrentProcessMemoryStatus.cpp
+-    linux/HighPriorityThreads.cpp
+-
+     posix/CPUTimePOSIX.cpp
+     posix/FileHandlePOSIX.cpp
+     posix/FileSystemPOSIX.cpp
+@@ -37,7 +34,7 @@
+     unix/UniStdExtrasUnix.cpp
+ )
+ 
+-if (ANDROID)
++if (ANDROID OR NOT CMAKE_SYSTEM_NAME MATCHES "Linux")
+     list(APPEND WTF_SOURCES
+         generic/MemoryFootprintGeneric.cpp
+         generic/MemoryPressureHandlerGeneric.cpp
+@@ -50,6 +47,13 @@
+     )
+ endif ()
+ 
++if (ANDROID OR CMAKE_SYSTEM_NAME MATCHES "Linux")
++    list(APPEND WTF_SOURCES
++        linux/CurrentProcessMemoryStatus.cpp
++        linux/HighPriorityThreads.cpp
++    )
++endif ()
++
+ list(APPEND WTF_PUBLIC_HEADERS
+     PlatformEnableGlib.h
+ 

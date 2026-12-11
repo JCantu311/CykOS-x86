@@ -28,6 +28,7 @@ extern "C" {
 #define SYS_UMASK         60 /* POSIX umask(mask) */
 #define SYS_DUP2          63 /* POSIX dup2(oldfd, newfd) */
 #define SYS_FCNTL         55 /* POSIX fcntl(fd, cmd, arg) */
+#define SYS_FLOCK         143 /* BSD flock(fd, operation) */
 #define SYS_IOCTL         54 /* Linux ioctl(fd, request, arg): terminal requests on fds 0-2 */
 #define SYS_WAITPID       114 /* POSIX waitpid(pid, status, options) */
 #define SYS_MKDIR         39 /* POSIX mkdir(path, mode) */
@@ -76,6 +77,7 @@ extern "C" {
 #define SYS_DLOPEN        208 /* Load ELF shared library into current process */
 #define SYS_DLSYM         209 /* Resolve symbol in loaded shared library */
 #define SYS_DLCLOSE       210 /* Close shared library handle */
+#define SYS_DL_INIT_NEXT  252 /* () -> address of the next library constructor to run, or 0 */
 #define SYS_MMAP          211 /* Anonymous virtual memory mapping */
 #define SYS_MUNMAP        212 /* Unmap virtual memory range */
 #define SYS_LISTDIR       213 /* List directory entries into user buffer */
@@ -127,6 +129,8 @@ extern "C" {
 #define SYS_FTRUNCATE     93 /* Linux ftruncate(fd, length) */
 #define SYS_RENAME        38 /* Linux rename(old, new): 0 or -errno */
 #define SYS_SYNC          36 /* Linux sync(): flush all filesystem writes */
+#define SYS_REBOOT        88 /* Linux reboot(magic, magic2, cmd): ends the other programs, syncs, then
+                                powers off (RB_POWER_OFF, RB_HALT_SYSTEM) or restarts (RB_AUTOBOOT) */
 #define SYS_TIME          13 /* Linux time(time_t*): seconds since 1970 (UTC) */
 #define SYS_GETTIMEOFDAY  78 /* Linux gettimeofday(timeval*, timezone*) */
 #define SYS_CLOCK_GETTIME 265 /* Linux clock_gettime(clockid, timespec*) */
@@ -146,6 +150,12 @@ extern "C" {
 #define SYS_SIGRETURN    248 /* Restores the interrupted user context */
 #define SYS_TKILL        249 /* (tid, signal): thread-directed signal */
 #define SYS_KILL         250 /* (pid, signal): process-directed signal */
+#define SYS_NET_INFO     253 /* (cyk_net_info_t*) -> 0; -ENODEV without a network card (cykos/netinfo.h) */
+#define SYS_EPOLL_CREATE 254 /* Linux epoll_create(size > 0) */
+#define SYS_EPOLL_CTL    255 /* Linux epoll_ctl(epfd, op, fd, struct epoll_event*) */
+#define SYS_EPOLL_WAIT   256 /* Linux epoll_wait(epfd, events*, maxevents, timeout_ms) */
+#define SYS_EVENTFD2     328 /* Linux eventfd2(initval, EFD_* flags) */
+#define SYS_EPOLL_CREATE1 329 /* Linux epoll_create1(EPOLL_CLOEXEC or 0) */
 #define SYS_TLS_MODULE_INFO 251 /* (module_id, cykos_tls_module_info_t*) */
 
 typedef struct {
@@ -157,7 +167,6 @@ typedef struct {
 
 #define CYKOS_TLS_MAIN_MODULE 1u
 #define CYKOS_TLS_DSO_MODULE_BASE 2u
-#define CYKOS_TLS_MAX_DSO_MODULES 8u
 
 #ifdef __cplusplus
 }

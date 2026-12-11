@@ -159,22 +159,35 @@ static int take_configure(cykwin_conn_t* c, cykwin_window_t* w, gfx_color_t colo
     return ev.x == x && ev.y == y && ev.width == width && ev.height == height;
 }
 
-static int is_bluish(gfx_color_t p) { return GFX_BLUE(p) > GFX_RED(p) + 40; }
-static int is_greyish(gfx_color_t p) {
-    int r = (int)GFX_RED(p), g = (int)GFX_GREEN(p), b = (int)GFX_BLUE(p);
-    int hi = r > g ? (r > b ? r : b) : (g > b ? g : b), lo = r < g ? (r < b ? r : b) : (g < b ? g : b);
-    return hi - lo <= 16;
+/* The title bar of the 300-wide window whose content is at (200, 200), at
+ * a point right of the title and left of the buttons. */
+static gfx_color_t title_px(cykwin_conn_t* c) { return capture_pixel(c, 360, 175); }
+
+/* Whether that title bar shows the focused look. */
+static int title_focused(cykwin_conn_t* c) { return title_px(c) == GFX_THEME_TITLE; }
+
+/* Whether (x, y) is shadow: darker than the desktop there. */
+static int shadowed(cykwin_conn_t* c, int x, int y) {
+    gfx_color_t p = capture_pixel(c, x, y), d = desk_px(x, y);
+    return (p & 0xFF) < (d & 0xFF) && ((p >> 8) & 0xFF) < ((d >> 8) & 0xFF);
 }
 
 static void wm_checks(cykwin_conn_t* c) {
     const gfx_color_t GREEN = GFX_RGB(30, 160, 90), PURPLE = GFX_RGB(140, 60, 170);
     cykwin_window_t* d = cykwin_window_create(c, "Decorated", 200, 200, 300, 200, CYKWIN_WINDOW_OPAQUE);
     fill_present(d, GREEN);
-    gfx_color_t bar = capture_pixel(c, 300, 200 - 14), edge = capture_pixel(c, 199, 300);
-    gfx_color_t shade = capture_pixel(c, 350, 200 + 200 + 5), below = desk_px(350, 405);
-    check(capture_pixel(c, 300, 300) == GREEN && is_bluish(bar) && edge == GFX_RGB(38, 66, 120) &&
-              GFX_RED(shade) + GFX_GREEN(shade) + GFX_BLUE(shade) < GFX_RED(below) + GFX_GREEN(below) + GFX_BLUE(below),
-          "a decorated window has a title bar, frame and shadow", (int)bar);
+    /* A one-pixel frame (x 199 and 500, y 168 and 400) with the title bar
+     * in its top 32 rows above a dividing line, and a soft shadow around it
+     * that is gone a little further out. */
+    gfx_color_t edge = capture_pixel(c, 199, 300);
+    check(capture_pixel(c, 300, 300) == GREEN && title_focused(c) && edge == GFX_THEME_BORDER_STRONG &&
+              capture_pixel(c, 500, 300) == GFX_THEME_BORDER_STRONG &&
+              capture_pixel(c, 350, 400) == GFX_THEME_BORDER_STRONG &&
+              capture_pixel(c, 350, 168) == GFX_THEME_BORDER_STRONG &&
+              capture_pixel(c, 350, 199) == GFX_THEME_BORDER && shadowed(c, 503, 300) &&
+              shadowed(c, 350, 404) && capture_pixel(c, 530, 300) == desk_px(530, 300) &&
+              capture_pixel(c, 350, 430) == desk_px(350, 430),
+          "a decorated window has a title bar, a frame and a shadow", (int)edge);
 
     cykwin_conn_t* m = cykwin_connect("wintest-taskbar");
     uint32_t serial = 0;
@@ -188,13 +201,14 @@ static void wm_checks(cykwin_conn_t* c) {
     int unfocused = 0; /* the FOCUS 1 from when it appeared may come first */
     while (!unfocused && wait_event(c, CYKWIN_EVENT_FOCUS, d, &ev)) unfocused = !ev.focused;
     int listed = m && wait_info(m, "Second", CYKWIN_STATE_FOCUSED, CYKWIN_STATE_FOCUSED, 0, 0);
-    bar = capture_pixel(c, 300, 200 - 14);
-    check(unfocused && listed && is_greyish(bar), "a new window takes the focus; the old title bar greys", (int)bar);
+    gfx_color_t bar = title_px(c);
+    check(unfocused && listed && bar == GFX_THEME_TITLE_INACTIVE,
+          "a new window takes the focus; the old title bar is quieter", (int)bar);
 
     int got = 0;
     cykwin_window_set_state(d, CYKWIN_STATE_MAXIMISED);
-    int ok = take_configure(c, d, GREEN, 1, 28, 1022, 739, &got);
-    check(ok && capture_pixel(c, 5, 40) == GREEN && capture_pixel(c, 1018, 760) == GREEN,
+    int ok = take_configure(c, d, GREEN, 1, 32, 1022, 735, &got);
+    check(ok && capture_pixel(c, 1, 32) == GREEN && capture_pixel(c, 1022, 766) == GREEN,
           "maximising fills the screen below the title bar", got);
     cykwin_window_set_state(d, 0);
     ok = take_configure(c, d, GREEN, 200, 200, 300, 200, &got);
@@ -207,7 +221,7 @@ static void wm_checks(cykwin_conn_t* c) {
           "a taskbar can minimise a window", hidden);
     cykwin_window_action(m, serial, CYKWIN_ACTION_ACTIVATE);
     int back = wait_info(m, "Decorated", CYKWIN_STATE_MINIMISED | CYKWIN_STATE_FOCUSED, CYKWIN_STATE_FOCUSED, 0, 0);
-    check(back && capture_pixel(c, 300, 300) == GREEN && is_bluish(capture_pixel(c, 300, 186)),
+    check(back && capture_pixel(c, 300, 300) == GREEN && title_focused(c),
           "activating restores, raises and focuses it", back);
     cykwin_window_action(m, serial, CYKWIN_ACTION_CLOSE);
     check(wait_event(c, CYKWIN_EVENT_CLOSE, d, &ev), "a taskbar can ask a window to close", 0);
@@ -217,13 +231,13 @@ static void wm_checks(cykwin_conn_t* c) {
                                                  CYKWIN_WINDOW_OPAQUE | CYKWIN_WINDOW_DOCK);
     fill_present(dock, GFX_RGB(20, 20, 30));
     cykwin_window_set_state(e, CYKWIN_STATE_MAXIMISED);
-    ok = take_configure(c, e, PURPLE, 1, 28, 1022, 768 - 32 - 29, &got);
+    ok = take_configure(c, e, PURPLE, 1, 32, 1022, 768 - 32 - 33, &got);
     check(ok && capture_pixel(c, 500, 750) == GFX_RGB(20, 20, 30), "maximised windows leave docks uncovered", got);
     cykwin_window_set_state(e, 0);
     take_configure(c, e, PURPLE, 600, 300, 200, 150, &got);
     cykwin_window_set_size_limits(e, 0, 0, 500, 400);
     cykwin_window_set_state(e, CYKWIN_STATE_MAXIMISED);
-    ok = take_configure(c, e, PURPLE, 1, 28, 500, 400, &got);
+    ok = take_configure(c, e, PURPLE, 1, 32, 500, 400, &got);
     check(ok, "size limits hold when maximising", got);
 
     cykwin_window_destroy(d);
@@ -244,6 +258,44 @@ static void protocol_checks(void) {
     gfx_color_t wallpaper = desk_px(100, 100);
     check(desk && (wallpaper >> 24) == 255 && capture_pixel(c, 100, 100) == wallpaper,
           "capture of the bare desktop", (int)wallpaper);
+
+    /* The clipboard is shared between connections and holds long text. */
+    {
+        char* empty = cykwin_clipboard_get(c, 0);
+        check(empty && !*empty, "the clipboard starts empty", empty ? (int)strlen(empty) : -1);
+        free(empty);
+        cykwin_conn_t* other = cykwin_connect("wintest-clipboard");
+        size_t big = 200000;
+        char* text = (char*)malloc(big);
+        for (size_t i = 0; text && i < big; i++) text[i] = (char)('a' + i % 26);
+        check(other && text && cykwin_clipboard_set(other, text, big) == 0, "SET_CLIPBOARD", errno);
+        if (other) {
+            /* Requests on different connections are not ordered: a round
+             * trip makes sure the server has the text. */
+            free(cykwin_clipboard_get(other, 0));
+            cykwin_disconnect(other);   /* the text outlives the program that copied it */
+        }
+        size_t got_len = 0;
+        char* got = cykwin_clipboard_get(c, &got_len);
+        check(got && text && got_len == big && memcmp(got, text, big) == 0 && got[big] == 0,
+              "another program reads the clipboard", (int)got_len);
+        free(got);
+        free(text);
+        /* The others hear about a change; the setter does not. */
+        cykwin_conn_t* watcher = cykwin_connect("wintest-watcher");
+        cykwin_event_t ev;
+        int earlier = 0;   /* the copy made by `other` */
+        while (cykwin_next_event(c, &ev, 0) == 1) earlier += ev.type == CYKWIN_EVENT_CLIPBOARD_CHANGED;
+        cykwin_clipboard_set(c, "x", 1);
+        got = cykwin_clipboard_get(c, &got_len);
+        check(got && got_len == 1 && !strcmp(got, "x"), "a shorter text replaces it", (int)got_len);
+        free(got);
+        int heard = watcher && cykwin_next_event(watcher, &ev, 2000) == 1 && ev.type == CYKWIN_EVENT_CLIPBOARD_CHANGED &&
+                    !ev.window;
+        int self = cykwin_next_event(c, &ev, 200);
+        check(earlier == 1 && heard && self == 0, "other programs get CLIPBOARD_CHANGED", earlier * 10 + self);
+        if (watcher) cykwin_disconnect(watcher);
+    }
 
     /* A misbehaving client is cut off; the others carry on. */
     int raw = socket(AF_UNIX, SOCK_SEQPACKET, 0);

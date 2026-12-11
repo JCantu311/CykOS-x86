@@ -63,5 +63,7 @@ int unix_peer_cred(int id, unix_cred_t* out);
 int unix_poll(int id);
 /* unlink(2) of a path a socket is bound to: the name is released. */
 int unix_unlink_name(const unix_addr_t* addr);
+/* Whether a socket is bound to the name (stat() shows it as a socket). */
+int unix_name_bound(const unix_addr_t* addr);
 
 #endif

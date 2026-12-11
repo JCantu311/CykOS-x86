@@ -184,13 +184,14 @@ static void framebuffer_draw_char(char character, unsigned char color) {
     unsigned int top = framebuffer_text_y() + (unsigned int)cursor_y * 16u;
     const unsigned char* glyph = framebuffer_glyph((unsigned char)character);
     unsigned int rgb = console_rgb(color);
+    unsigned int background = console_rgb((unsigned char)((color >> 4) & 0x07u));
     for (unsigned int row = 0; row < 16u; ++row) {
         volatile unsigned int* pixels = (volatile unsigned int*)((unsigned char*)g_uefi_framebuffer +
             (top + row) * g_uefi_framebuffer_pitch) + left;
         unsigned int bits = glyph[row];
         for (unsigned int column = 0; column < 8u; ++column) {
             unsigned int on = bits & (0x80u >> column);
-            pixels[column] = on ? rgb : 0;
+            pixels[column] = on ? rgb : background;
         }
     }
 }
@@ -481,6 +482,15 @@ void print_color_string(const char* str, unsigned char txt_color) {
     update_hardware_cursor();
 }
 
+/* Prints `str` with a colour per character from `colours` (one VGA attribute
+ * byte each, at least as long as `str`). */
+void print_colored_text(const char* str, const char* colours) {
+    if (!str || !colours) return;
+    bootlog_append_string(str);
+    for (const char* p = str; *p != '\0'; p++) console_emit(*p, (unsigned char)colours[p - str]);
+    update_hardware_cursor();
+}
+
 int strcmp(const char* a, const char* b) {
     while (*a && *a == *b) { a++; b++; }
     return (unsigned char)*a - (unsigned char)*b;
@@ -765,6 +775,7 @@ char get_char(void) {
         usb_poll();
         c = kbd->try_get_char();
         if (c > 0) return (char)c;
+        vfs_writeback_poll();   /* the shell waits here: write back old data */
         asm volatile("pause");
     }
 }

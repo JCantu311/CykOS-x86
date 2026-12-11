@@ -2,7 +2,8 @@
  * one holding it while a button is down) and the keyboard to the focused
  * window, and does the window manager's part: pressing a window focuses and
  * raises it, title bars move windows, edges resize them, the title buttons
- * close, maximise and minimise; Alt+Tab switches windows, Alt+F4 closes. */
+ * close, maximise and minimise; Alt+Tab switches windows, Alt+F4 closes,
+ * and the Super key on its own or Ctrl+Esc asks the taskbar for its menu. */
 #include <string.h>
 
 #include "server.h"
@@ -237,8 +238,34 @@ static void switch_window(server_t* s) {
     }
 }
 
+/* Tells the docks (the taskbar) that the user asked for the main menu: they
+ * get a press of CYK_KEY_LEFTMETA. */
+static void menu_key(server_t* s) {
+    cykwin_ev_key_t k;
+    memset(&k, 0, sizeof(k));
+    k.code = CYK_KEY_LEFTMETA;
+    k.value = 1;
+    for (int i = 0; i < s->window_count; i++) {
+        window_t* w = s->stack[i];
+        if (w->layer == LAYER_DOCK && window_visible(w)) client_send(w->client, &k, CYKWIN_EV_KEY, sizeof(k), w->id);
+    }
+}
+
 /* Keys the window manager takes for itself. */
 static int window_key(server_t* s, const cyk_input_event_t* ev) {
+    /* The Super key pressed and released on its own, or Ctrl+Esc: the menu. */
+    int meta = ev->code == CYK_KEY_LEFTMETA || ev->code == CYK_KEY_RIGHTMETA;
+    if (meta) {
+        if (ev->value == 1) s->meta_alone = 1;
+        else if (ev->value == 0 && s->meta_alone) menu_key(s);
+        if (ev->value == 0) s->meta_alone = 0;
+        return 1;
+    }
+    if (ev->value) s->meta_alone = 0;
+    if (ev->code == CYK_KEY_ESC && (ev->modifiers & CYK_MOD_CTRL) && !(ev->modifiers & CYK_MOD_ALT)) {
+        if (ev->value == 1) menu_key(s);
+        return 1;
+    }
     int alt = (ev->modifiers & CYK_MOD_ALT) && !(ev->modifiers & CYK_MOD_CTRL);
     if (!alt || (ev->code != CYK_KEY_TAB && ev->code != CYK_KEY_F4)) return 0;
     if (ev->value == 1) {

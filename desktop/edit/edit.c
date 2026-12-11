@@ -8,7 +8,8 @@
  * Ctrl+A selects everything, Ctrl+C, Ctrl+X and Ctrl+V copy, cut and paste,
  * Ctrl+Z undoes, Ctrl+S saves, Ctrl+O and Ctrl+N open and start a file (the
  * name is typed in the bar at the top). Tab inserts four spaces and Enter
- * keeps the line's indentation. */
+ * keeps the line's indentation. The desktop bar's File and Edit menus have
+ * the same commands. */
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -17,6 +18,8 @@
 #include <unistd.h>
 
 #include <cykui.h>
+
+CYKWIN_APP("Text Editor", "Accessories", ""); /* for the Home menu (cykwin.h) */
 
 #define GUTTER_CHARS 5
 #define PAD 4
@@ -41,7 +44,6 @@ static int goal_x = -1;        /* column the cursor tries to keep going up and d
 static int top, scroll_x;      /* first line shown, pixels scrolled sideways */
 static int modified, close_armed, selecting;
 static char path[512];
-static char* clipboard;
 static int cw, ch;
 
 /* Undo: snapshots of the whole text, taken before each group of edits. */
@@ -343,8 +345,8 @@ static void draw_view(ui_widget_t* g, gfx_surface_t* s, void* data) {
     const gfx_font_t* f = ui_font();
     int gw = gutter_w();
     gfx_clear(s, UI_SURFACE);
-    gfx_fill_rect(s, gfx_rect(0, 0, gw, s->height), GFX_RGB(244, 245, 248));
-    gfx_fill_rect(s, gfx_rect(gw - 1, 0, 1, s->height), GFX_RGB(222, 224, 230));
+    gfx_fill_rect(s, gfx_rect(0, 0, gw, s->height), UI_BACKGROUND);
+    gfx_fill_rect(s, gfx_rect(gw - 1, 0, 1, s->height), UI_BORDER);
     pos_t a, b;
     selection(&a, &b);
     int sel = has_selection();
@@ -356,11 +358,12 @@ static void draw_view(ui_widget_t* g, gfx_surface_t* s, void* data) {
         char num[16];
         snprintf(num, sizeof(num), "%*d", GUTTER_CHARS, l + 1);
         gfx_draw_text(s, f, 4, y, num, l == cur.l ? UI_TEXT : UI_TEXT_DIM);
-        if (l == cur.l && !sel) gfx_fill_rect(&text, gfx_rect(gw, y, s->width, ch), GFX_RGB(246, 248, 253));
+        gfx_rect_t sel_rect = gfx_rect(0, 0, 0, 0);
         if (sel && l >= a.l && l <= b.l) {
             int from = l == a.l ? column_of(l, a.c) : 0;
             int to = l == b.l ? column_of(l, b.c) : column_of(l, lines[l].len) + 1;
-            gfx_fill_rect(&text, gfx_rect(x0 + from * cw, y, (to - from) * cw, ch), UI_SELECTION);
+            sel_rect = gfx_rect(x0 + from * cw, y, (to - from) * cw, ch);
+            gfx_fill_rect(&text, sel_rect, UI_SELECTION);
         }
         /* A tab shows as one blank cell; the file keeps it. */
         if (lines[l].len) {
@@ -368,6 +371,10 @@ static void draw_view(ui_widget_t* g, gfx_surface_t* s, void* data) {
             if (shown) {
                 for (int i = 0; i < lines[l].len; i++) shown[i] = lines[l].text[i] == '\t' ? ' ' : lines[l].text[i];
                 gfx_draw_text_ex(&text, f, x0, y, shown, lines[l].len, UI_TEXT, 0);
+                /* Selected text again, in the selection's text colour. */
+                gfx_surface_t selected = text;
+                if (gfx_rect_intersect(sel_rect, text.clip, &selected.clip))
+                    gfx_draw_text_ex(&selected, f, x0, y, shown, lines[l].len, UI_SELECTION_TEXT, 0);
                 free(shown);
             }
         }
@@ -375,7 +382,7 @@ static void draw_view(ui_widget_t* g, gfx_surface_t* s, void* data) {
     if (cur.l >= top && cur.l < top + rows_shown() + 1) {
         int x = x0 + column_of(cur.l, cur.c) * cw;
         gfx_fill_rect(&text, gfx_rect(x, PAD + (cur.l - top) * ch, 2, ch),
-                      ui_focused(win) == view ? UI_ACCENT : UI_TEXT_DIM);
+                      ui_focused(win) == view ? UI_ACCENT : UI_TEXT_DIM); /* gray while unfocused */
     }
 }
 
@@ -401,8 +408,22 @@ static void copy(void) {
     if (!has_selection()) return;
     pos_t a, b;
     selection(&a, &b);
-    free(clipboard);
-    clipboard = text_between(a, b, 0);
+    char* text = text_between(a, b, 0);
+    if (text) cykwin_clipboard_set(conn, text, strlen(text));
+    free(text);
+}
+
+/* Inserts the session's clipboard at the cursor, replacing the selection. */
+static void paste(void) {
+    size_t n;
+    char* clip = cykwin_clipboard_get(conn, &n);
+    if (clip && n) {
+        remember(EDIT_OTHER);
+        delete_selection();
+        insert_text(clip, n);
+        after_edit();
+    }
+    free(clip);
 }
 
 static int is_word(char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || (unsigned char)c >= 0x80; }
@@ -526,13 +547,7 @@ static int edit_key(const cykwin_event_t* ev) {
                 delete_selection();
                 after_edit();
                 return 1;
-            case CYK_KEY_V:
-                if (!clipboard) return 1;
-                remember(EDIT_OTHER);
-                delete_selection();
-                insert_text(clipboard, strlen(clipboard));
-                after_edit();
-                return 1;
+            case CYK_KEY_V: paste(); return 1;
             case CYK_KEY_Z:
                 undo_last();
                 after_edit();
@@ -581,11 +596,9 @@ static int view_event(ui_widget_t* g, const cykwin_event_t* ev, void* data) {
     case CYKWIN_EVENT_KEY: return ev->value ? edit_key(ev) : 0;
     case CYKWIN_EVENT_BUTTON:
         if (ev->button != CYK_BTN_LEFT) {
-            if (ev->button == CYK_BTN_MIDDLE && ev->value && clipboard) {
-                remember(EDIT_OTHER);
+            if (ev->button == CYK_BTN_MIDDLE && ev->value) {
                 move_to(pos_at(ev->x, ev->y), 0);
-                insert_text(clipboard, strlen(clipboard));
-                after_edit();
+                paste();
                 return 1;
             }
             return 0;
@@ -689,6 +702,39 @@ static int window_keys(ui_window_t* w, const cykwin_event_t* ev, void* data) {
     return 0;
 }
 
+/* The bar's menus: each item does what its shortcut does. */
+enum { MENU_NEW = 1, MENU_OPEN, MENU_SAVE, MENU_UNDO, MENU_CUT, MENU_COPY, MENU_PASTE, MENU_SELECT_ALL };
+
+static const cykwin_menu_item_t MENU[] = {
+    { "File", MENU_NEW, "New", "Ctrl+N", 0 },
+    { "File", MENU_OPEN, "Open...", "Ctrl+O", 0 },
+    { "File", MENU_SAVE, "Save", "Ctrl+S", 0 },
+    { "Edit", MENU_UNDO, "Undo", "Ctrl+Z", 0 },
+    { "Edit", 0, "", 0, CYKWIN_MENU_SEPARATOR },
+    { "Edit", MENU_CUT, "Cut", "Ctrl+X", 0 },
+    { "Edit", MENU_COPY, "Copy", "Ctrl+C", 0 },
+    { "Edit", MENU_PASTE, "Paste", "Ctrl+V", 0 },
+    { "Edit", 0, "", 0, CYKWIN_MENU_SEPARATOR },
+    { "Edit", MENU_SELECT_ALL, "Select All", "Ctrl+A", 0 },
+};
+
+static void on_menu(ui_window_t* w, unsigned int id, void* data) {
+    static const int KEYS[] = { 0, CYK_KEY_N, CYK_KEY_O, CYK_KEY_S, CYK_KEY_Z, CYK_KEY_X, CYK_KEY_C, CYK_KEY_V, CYK_KEY_A };
+    if (id < 1 || id >= sizeof KEYS / sizeof KEYS[0]) return;
+    cykwin_event_t key;
+    memset(&key, 0, sizeof key);
+    key.type = CYKWIN_EVENT_KEY;
+    key.value = 1;
+    key.key = KEYS[id];
+    key.modifiers = CYK_MOD_CTRL;
+    if (id <= MENU_SAVE) {
+        window_keys(w, &key, data);
+    } else {
+        edit_key(&key);
+        ui_focus(view);
+    }
+}
+
 static void on_close(ui_window_t* w, void* data) {
     (void)w, (void)data;
     if (modified && !close_armed) {
@@ -733,6 +779,7 @@ int main(int argc, char** argv) {
     ui_window_set_layout(win, layout, 0);
     ui_window_set_keys(win, window_keys, 0);
     ui_window_set_close(win, on_close, 0);
+    ui_window_set_menu(win, MENU, (int)(sizeof MENU / sizeof MENU[0]), on_menu, 0);
     if (argc > 1) {
         load_file(argv[1]);
         ui_set_text(path_field, argv[1]);

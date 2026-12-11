@@ -8,13 +8,16 @@ OUTPUT_ARCH(i386)
 ENTRY(_start)
 
 /* Code and read-only data load read/execute, everything after them
- * read/write; the TLS template is also described by its own header. */
+ * read/write; the TLS template is also described by its own header, and so
+ * is the dynamic section of a program linked against shared libraries
+ * (-specs=cykos-dynamic.specs); in a static program PT_DYNAMIC is empty. */
 PHDRS
 {
-    text  PT_LOAD FILEHDR PHDRS FLAGS(5);   /* headers mapped: __ehdr_start */
-    data  PT_LOAD FLAGS(6);
-    tls   PT_TLS FLAGS(4);
-    stack PT_GNU_STACK FLAGS(6);
+    text    PT_LOAD FILEHDR PHDRS FLAGS(5);   /* headers mapped: __ehdr_start */
+    data    PT_LOAD FLAGS(6);
+    tls     PT_TLS FLAGS(4);
+    dynamic PT_DYNAMIC FLAGS(6);
+    stack   PT_GNU_STACK FLAGS(6);
 }
 
 SECTIONS
@@ -25,6 +28,15 @@ SECTIONS
         *(.entry)
         *(.text .text.*)
     } :text
+
+    /* What the kernel needs to link a program against shared libraries:
+     * its symbols, their hash table and its relocations. */
+    .hash : { *(.hash) }
+    .dynsym : { *(.dynsym) }
+    .dynstr : { *(.dynstr) }
+    .rel.dyn : { *(.rel.dyn .rel.got .rel.bss .rel.data .rel.data.*) }
+    .rel.plt : { *(.rel.plt) }
+    .plt : { *(.plt .plt.*) }
 
     .rodata ALIGN(4096) : {
         *(.rodata .rodata.*)
@@ -78,14 +90,17 @@ SECTIONS
         *(.data .data.*)
         *(.got .got.* .got.plt)
     } :data
+    .dynamic : { *(.dynamic) } :data :dynamic
 
     .bss ALIGN(4096) : {
         *(COMMON)
         *(.bss .bss.*)
-    }
+        *(.dynbss)
+    } :data
 
     /DISCARD/ : {
         *(.comment)
         *(.note*)
+        *(.interp)
     }
 }

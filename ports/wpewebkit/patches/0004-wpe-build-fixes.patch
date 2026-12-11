@@ -1,0 +1,74 @@
+--- a/Source/ThirdParty/xdgmime/CMakeLists.txt
++++ b/Source/ThirdParty/xdgmime/CMakeLists.txt
+@@ -18,6 +18,9 @@
+ 
+ include_directories("${XDGMIME_INCLUDE_DIRECTORIES}")
+ add_definitions(-DXDG_PREFIX=_wk_xdg)
++# Two symbols escape XDG_PREFIX; GIO's own copy of xdgmime defines them too,
++# which clashes when GLib is linked statically.
++add_definitions(-D_caches=_wk_xdg_caches -D_xdg_binary_or_text_fallback=_wk_xdg_binary_or_text_fallback)
+ add_library(xdgmime STATIC ${XDGMIME_SOURCES})
+ 
+ if (CMAKE_CXX_BYTE_ORDER STREQUAL "LITTLE_ENDIAN")
+--- a/Source/WebKit/CMakeLists.txt
++++ b/Source/WebKit/CMakeLists.txt
+@@ -1483,6 +1483,24 @@
+     target_sources(WebKit PRIVATE $<TARGET_OBJECTS:WebKitARC>)
+ endif ()
+ 
++# A static WebKit must carry the objects of the OBJECT frameworks it uses
++# (WTF, JavaScriptCore, WebCore...) and of JavaScriptCore's interpreter:
++# CMake does not pass them on to the programs that link WebKit, and
++# WEBKIT_FRAMEWORK only merges them into a shared WebKit.
++if (WebKit_LIBRARY_TYPE STREQUAL "STATIC")
++    if (TARGET LowLevelInterpreterLib)
++        target_sources(WebKit PRIVATE $<TARGET_OBJECTS:LowLevelInterpreterLib>)
++    endif ()
++    foreach (framework IN LISTS WebKit_FRAMEWORKS)
++        if (TARGET ${framework} AND ${framework}_LIBRARY_TYPE STREQUAL "OBJECT")
++            target_sources(WebKit PRIVATE "$<FILTER:$<TARGET_OBJECTS:${framework}>,EXCLUDE,\\.(g|p)ch$>")
++            if (TARGET ${framework}_c)
++                target_sources(WebKit PRIVATE "$<FILTER:$<TARGET_OBJECTS:${framework}_c>,EXCLUDE,\\.(g|p)ch$>")
++            endif ()
++        endif ()
++    endforeach ()
++endif ()
++
+ list(APPEND WebProcess_PRIVATE_INCLUDE_DIRECTORIES $<TARGET_PROPERTY:WebKit,INCLUDE_DIRECTORIES>)
+ WEBKIT_EXECUTABLE(WebProcess)
+ WEBKIT_REUSE_PREFIX_HEADER(WebProcess WebKit WebKitPrefix.h PREFIX_LANGUAGES CXX)
+--- a/Source/WebKit/PlatformWPE.cmake
++++ b/Source/WebKit/PlatformWPE.cmake
+@@ -503,7 +503,7 @@
+     list(APPEND WebKit_LIBRARIES
+         ${GSTREAMER_FULL_LIBRARIES}
+     )
+-else ()
++elseif (USE_GSTREAMER)
+     list(APPEND WebKit_SYSTEM_INCLUDE_DIRECTORIES
+         ${GSTREAMER_INCLUDE_DIRS}
+         ${GSTREAMER_AUDIO_INCLUDE_DIRS}
+--- a/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
++++ b/Source/WebKit/Shared/WebCoreArgumentCoders.serialization.in
+@@ -5600,6 +5600,8 @@
+     bool isVideo;
+ #if ENABLE(VIDEO)
+     WebCore::MediaPlayer::VideoFullscreenMode fullscreenMode;
++#else
++    uint32_t fullscreenMode;
+ #endif
+ }
+ 
+--- a/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
++++ b/Source/WebKit/UIProcess/wpe/AcceleratedBackingStore.cpp
+@@ -43,6 +43,10 @@
+ #include <drm_fourcc.h>
+ #endif
+ 
++#ifndef DRM_FORMAT_XRGB8888
++#define DRM_FORMAT_XRGB8888 0x34325258 // fourcc_code('X', 'R', '2', '4')
++#endif
++
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+ #include <skia/core/SkColorSpace.h>
+ #include <skia/core/SkPixmap.h>

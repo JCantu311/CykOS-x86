@@ -22,6 +22,31 @@ int shm_open_name(const char* name, int flags, unsigned int access, unsigned int
 int shm_unlink_name(const char* name);
 /* A new nameless object of `size` bytes, referenced by the caller. */
 int shm_create_anonymous(unsigned int size, int* id_out);
+/* A nameless object of `pages` zeroed user frames, referenced by the
+ * caller, reached only by mapping it (the file cache): it has no size limit
+ * and no read or write through descriptors. */
+int shm_create_pages(unsigned int pages, int* id_out);
+/* From now on the object is never mapped writable (mprotect refuses too). */
+void shm_seal(int id);
+/* memfd seals, as Linux's F_SEAL_*: no more seals, no shrinking, no
+ * growing, no writing (write, writable mappings). Objects start with
+ * SHM_SEAL_SEAL; memfd_create(MFD_ALLOW_SEALING) clears it. Adding
+ * SHM_SEAL_WRITE fails with -EBUSY while a mapping may write. */
+#define SHM_SEAL_SEAL   0x1u
+#define SHM_SEAL_SHRINK 0x2u
+#define SHM_SEAL_GROW   0x4u
+#define SHM_SEAL_WRITE  0x8u
+#define SHM_SEALS_ALL   0xFu
+int shm_add_seals(int id, unsigned int seals);
+int shm_get_seals(int id);
+void shm_allow_sealing(int id);
+/* mprotect gave write access to part of [start, end): F_SEAL_WRITE must
+ * then wait for the mapping to go. */
+void shm_range_made_writable(paging_space_t* space, unsigned int start, unsigned int end);
+/* A number that differs between objects that used the same id. */
+unsigned int shm_serial(int id);
+/* Whether a sealed object is mapped anywhere in [start, end) of `space`. */
+int shm_range_sealed(paging_space_t* space, unsigned int start, unsigned int end);
 void shm_ref(int id);
 void shm_unref(int id);
 

@@ -138,5 +138,97 @@ struct lconv* localeconv(void) {
 }
 
 size_t __ctype_get_mb_cur_max(void) {
-    return __cykos_ctype_utf8 ? 4 : 1;
+    return __cykos_ctype_is_utf8() ? 4 : 1;
+}
+
+/* ---- Locale objects ---- */
+
+struct __cykos_locale {
+    char names[CATEGORY_COUNT][NAME_MAX_LEN];
+};
+
+extern void** __cykos_thread_locale(void);
+
+static int name_is_utf8(const char* name) {
+    return strcmp(name, "C") != 0;
+}
+
+int __cykos_ctype_is_utf8(void) {
+    struct __cykos_locale* l = *__cykos_thread_locale();
+    if (!l) return __cykos_ctype_utf8;
+    return name_is_utf8(l->names[LC_CTYPE]);
+}
+
+/* Copies the category names of `from`; LC_GLOBAL_LOCALE is the global
+ * locale as it is now. */
+static void copy_names(struct __cykos_locale* to, locale_t from) {
+    memcpy(to->names, from == LC_GLOBAL_LOCALE ? g_names : from->names, sizeof(to->names));
+}
+
+int __cykos_locale_is_utf8(struct __cykos_locale* locale) {
+    if (!locale || locale == LC_GLOBAL_LOCALE) return __cykos_ctype_utf8;
+    return name_is_utf8(locale->names[LC_CTYPE]);
+}
+
+locale_t newlocale(int category_mask, const char* locale, locale_t base) {
+    if (!locale || (category_mask & ~LC_ALL_MASK)) {
+        errno = EINVAL;
+        return (locale_t)0;
+    }
+    /* Check every name before changing anything. */
+    const char* names[CATEGORY_COUNT] = { 0 };
+    for (int c = 1; c < CATEGORY_COUNT; c++) {
+        if (!(category_mask & (1 << c))) continue;
+        names[c] = resolve(*locale ? locale : from_environment(c));
+        if (!names[c]) {
+            errno = ENOENT;
+            return (locale_t)0;
+        }
+    }
+
+    struct __cykos_locale* l = base;
+    if (!l || l == LC_GLOBAL_LOCALE) {
+        l = malloc(sizeof(*l));
+        if (!l) {
+            errno = ENOMEM;
+            return (locale_t)0;
+        }
+        if (base == LC_GLOBAL_LOCALE) {
+            copy_names(l, base);
+        } else {
+            for (int c = 0; c < CATEGORY_COUNT; c++) strcpy(l->names[c], "C");
+        }
+    }
+    for (int c = 1; c < CATEGORY_COUNT; c++) {
+        if (!names[c]) continue;
+        char copy[NAME_MAX_LEN];
+        strcpy(copy, names[c]);          /* names may point into l->names */
+        strcpy(l->names[c], copy);
+    }
+    return l;
+}
+
+locale_t duplocale(locale_t locale) {
+    if (!locale) {
+        errno = EINVAL;
+        return (locale_t)0;
+    }
+    struct __cykos_locale* l = malloc(sizeof(*l));
+    if (!l) {
+        errno = ENOMEM;
+        return (locale_t)0;
+    }
+    copy_names(l, locale);
+    return l;
+}
+
+void freelocale(locale_t locale) {
+    if (locale && locale != LC_GLOBAL_LOCALE) free(locale);
+}
+
+locale_t uselocale(locale_t locale) {
+    void** slot = __cykos_thread_locale();
+    locale_t old = *slot ? (locale_t)*slot : LC_GLOBAL_LOCALE;
+    if (locale) *slot = locale == LC_GLOBAL_LOCALE ? NULL : locale;
+    return old;
 }

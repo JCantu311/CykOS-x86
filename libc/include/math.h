@@ -164,6 +164,14 @@ double erf(double x);
 double erfc(double x);
 double lgamma(double x);
 double tgamma(double x);
+
+/* Bessel functions of the first and second kinds (XSI). */
+double j0(double x);
+double j1(double x);
+double jn(int n, double x);
+double y0(double x);
+double y1(double x);
+double yn(int n, double x);
 extern int signgam;             /* sign of the last lgamma() argument's Gamma */
 double remquo(double x, double y, int* quo);
 double nexttoward(double x, long double y);

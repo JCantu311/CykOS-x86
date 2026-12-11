@@ -944,8 +944,45 @@ void* paging_frame_pointer(unsigned int frame) {
     return phys_to_kvirt(frame);
 }
 
-int paging_map_user_frames(paging_space_t* space, unsigned int address,
-                           const unsigned int* frames, unsigned int count, int writable) {
+/* `count` contiguous zeroed lowmem frames for kernel objects that outgrow
+ * the kernel heap (task tables, kernel stacks), from the top of lowmem
+ * down; their kernel address, or 0. */
+void* paging_alloc_kernel_pages(unsigned int count) {
+    if (!g_paging_ready || !g_pmm_end_pfn || !count) return (void*)0;
+    unsigned int flags = irq_save();
+    unsigned int* words = pmm_words();
+    unsigned int run = 0, found = 0;
+    for (unsigned int pfn = g_pmm_low_pfn - 1u; pfn >= g_pmm_base_pfn;) {
+        if ((pfn & 31u) == 31u && words[pfn >> 5] == 0xFFFFFFFFu) {
+            run = 0;
+            if (pfn < g_pmm_base_pfn + 32u) break;
+            pfn -= 32u;
+            continue;
+        }
+        if ((words[pfn >> 5] >> (pfn & 31u)) & 1u) run = 0;
+        else if (++run == count) { found = pfn; break; }
+        if (pfn == g_pmm_base_pfn) break;
+        pfn--;
+    }
+    if (found)
+        for (unsigned int i = 0; i < count; i++) pmm_set(found + i, 1);
+    irq_restore(flags);
+    if (!found) return (void*)0;
+    void* pointer = phys_to_kvirt(found << 12);
+    memset(pointer, 0, count * PAGE_SIZE);
+    return pointer;
+}
+
+void paging_free_kernel_pages(void* pointer, unsigned int count) {
+    if (!pointer || (unsigned int)pointer < KERNEL_BASE) return;
+    unsigned int pfn = ((unsigned int)pointer - KERNEL_BASE) >> 12;
+    unsigned int flags = irq_save();
+    for (unsigned int i = 0; i < count; i++) pmm_free(pfn + i);
+    irq_restore(flags);
+}
+
+static int map_user_pages(paging_space_t* space, unsigned int address, const unsigned int* entries,
+                          unsigned int count, int writable, unsigned int shift) {
     if (!g_paging_ready || !space || !count || (address & ~PAGE_MASK) ||
         address < LOW_LIMIT || address >= USER_VIRT_LIMIT ||
         count > (USER_VIRT_LIMIT - address) / PAGE_SIZE) return -1;
@@ -956,8 +993,31 @@ int paging_map_user_frames(paging_space_t* space, unsigned int address,
             if (i) (void)paging_free_user_range(space, address, i * PAGE_SIZE);
             return -1;
         }
-        pte_set(pte, (u64)frames[i] | PTE_P | PTE_US | PTE_SHARED | (writable ? PTE_RW : 0));
+        pte_set(pte, ((u64)entries[i] << shift) | PTE_P | PTE_US | PTE_SHARED | (writable ? PTE_RW : 0));
     }
     if (g_active_space == space) paging_flush_tlb();
     return 0;
+}
+
+int paging_map_user_frames(paging_space_t* space, unsigned int address,
+                           const unsigned int* frames, unsigned int count, int writable) {
+    return map_user_pages(space, address, frames, count, writable, 0);
+}
+
+int paging_user_page_is_shared(paging_space_t* space, unsigned int address) {
+    pte_t* pte = space ? user_pte(space, address & PAGE_MASK, 0) : (pte_t*)0;
+    return pte && (*pte & PTE_US) && (*pte & PTE_SHARED);
+}
+
+unsigned int paging_alloc_user_pfn(void) {
+    return g_paging_ready ? pmm_alloc_user() : 0;
+}
+
+void paging_free_pfn(unsigned int pfn) {
+    if (pfn) pmm_free(pfn);
+}
+
+int paging_map_user_pfns(paging_space_t* space, unsigned int address,
+                         const unsigned int* pfns, unsigned int count, int writable) {
+    return map_user_pages(space, address, pfns, count, writable, 12);
 }

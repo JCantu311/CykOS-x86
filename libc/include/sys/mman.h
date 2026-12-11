@@ -54,6 +54,7 @@ extern "C" {
 #define MCL_FUTURE  2
 
 #define MFD_CLOEXEC 0x0001u
+#define MFD_ALLOW_SEALING 0x0002u   /* fcntl(F_ADD_SEALS) may seal it */
 
 /* MAP_SHARED mappings of shared memory objects (shm_open, memfd_create) or
  * of anonymous memory, which forked children then share. Mappings of

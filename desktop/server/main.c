@@ -5,8 +5,10 @@
  *   -m MODE       display mode 4-9 (640x480, 800x600, 1024x768 (default),
  *                 1280x720, 1280x1024, 9: the display's own size; a mode the
  *                 display cannot show falls back to 9)
- *   -w WALLPAPER  image file for the background
- *                 (default /usr/share/wallpapers/default.jpg)
+ *   -w WALLPAPER  the background: a pattern (pattern:NAME or pattern: and
+ *                 16 hex digits), the same with the CykOS logo in the
+ *                 bottom right corner (logo:NAME or logo: and hex), a colour (#RRGGBB)
+ *                 or an image file (default cykde)
  *   -t SECONDS    quit by itself after SECONDS (for tests)
  *   -q            quit when the last client disconnects (for tests)
  *   -v            print drawing statistics on exit
@@ -30,7 +32,7 @@
 
 #include "server.h"
 
-#define DEFAULT_WALLPAPER "/usr/share/wallpapers/default.jpg"
+#define DEFAULT_WALLPAPER "cykde"
 
 #define now_ms server_now_ms
 

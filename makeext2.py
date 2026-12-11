@@ -11,6 +11,44 @@ import tempfile
 import subprocess
 import shutil
 
+APP_SECTION = b".cykos.app"  # CYKWIN_APP metadata (libcykwin/include/cykwin.h)
+
+
+def keep_program_metadata(content, header, stripped):
+    """Carry the program's .cykos.app section (desktop menu metadata, not
+    loaded into memory) over to a stripped copy: it is appended with a
+    section table of its own (null, .cykos.app, .shstrtab)."""
+    shoff, shentsize, shnum, shstrndx = header[6], header[11], header[12], header[13]
+    if not shoff or shentsize != 40 or not shnum or shstrndx >= shnum or shoff + shnum * 40 > len(content):
+        return
+    sections = [struct.unpack_from("<IIIIIIIIII", content, shoff + i * 40) for i in range(shnum)]
+    str_off, str_size = sections[shstrndx][4], sections[shstrndx][5]
+    names = content[str_off:str_off + str_size]
+    for sh in sections:
+        name_end = names.find(b"\0", sh[0])
+        if name_end < 0 or names[sh[0]:name_end] != APP_SECTION:
+            continue
+        sh_type, sh_offset, sh_size = sh[1], sh[4], sh[5]
+        if sh_size == 0 or sh_offset + sh_size > len(content):
+            return
+        while len(stripped) % 4:
+            stripped.append(0)
+        data_at = len(stripped)
+        stripped += content[sh_offset:sh_offset + sh_size]
+        strtab = b"\0" + APP_SECTION + b"\0.shstrtab\0"
+        str_at = len(stripped)
+        stripped += strtab
+        while len(stripped) % 4:
+            stripped.append(0)
+        table_at = len(stripped)
+        stripped += bytes(40)  # the null section
+        stripped += struct.pack("<IIIIIIIIII", 1, sh_type, 0, 0, data_at, sh_size, 0, 0, 4, 0)
+        stripped += struct.pack("<IIIIIIIIII", 2 + len(APP_SECTION), 3, 0, 0, str_at, len(strtab), 0, 0, 1, 0)
+        struct.pack_into("<I", stripped, 32, table_at)
+        struct.pack_into("<HHH", stripped, 46, 40, 3, 2)
+        return
+
+
 def strip_elf_unloaded_tail(content):
     """Drop trailing ELF section/debug metadata while keeping all PT_LOAD bytes.
 
@@ -48,9 +86,14 @@ def strip_elf_unloaded_tail(content):
         # ELF32 e_shoff, e_shentsize, e_shnum, and e_shstrndx.
         struct.pack_into("<I", stripped, 32, 0)
         struct.pack_into("<HHH", stripped, 46, 0, 0, 0)
+        keep_program_metadata(content, header, stripped)
         return bytes(stripped)
     except (struct.error, OverflowError):
         return content
+
+# Paths (as bundled) whose file names keep their case on ext2.
+CASE_PRESERVING_DATA = ("usr/etc/", "usr/share/mime/", "usr/share/X11/")
+
 
 def format_disk(image_path, files_to_add=None, directories_to_add=None):
     if files_to_add is None:
@@ -115,10 +158,16 @@ def format_disk(image_path, files_to_add=None, directories_to_add=None):
                 directory_entry_counts[parent] += 1
             parent = directory
 
+    # Ports' run-time data keeps the case of its file names on ext2 (the
+    # directories stay upper-case, as the rest of the tree has them): its
+    # programs look for names by suffix, such as fontconfig for "*.conf".
+    leaf_case = {}
     for file_path, file_data in files_to_add.items():
         parts = [part.upper() for part in file_path.replace("\\", "/").split("/") if part]
         if not parts:
             raise ValueError(f"Invalid empty FAT16 file path: {file_path!r}")
+        if file_path.startswith(CASE_PRESERVING_DATA):
+            leaf_case["/".join(parts)] = file_path.rsplit("/", 1)[-1]
         parent = "/"
         for component in parts[:-1]:
             directory = (parent.rstrip("/") + "/" + component) if parent != "/" else "/" + component
@@ -390,6 +439,8 @@ def format_disk(image_path, files_to_add=None, directories_to_add=None):
                 short_leaf = stem[:8] + suffix
                 ext2_files[(parent + "/" if parent else "") + short_leaf] = file_data
         for index, (file_path, file_data) in enumerate(ext2_files.items()):
+            if file_path in leaf_case:
+                file_path = file_path.rpartition("/")[0] + "/" + leaf_case[file_path]
             host_path = os.path.join(temp_dir, f"file-{index}")
             with open(host_path, "wb") as staged:
                 staged.write(file_data.encode("utf-8") if isinstance(file_data, str) else file_data)
@@ -482,7 +533,7 @@ if __name__ == "__main__":
     # Keep diagnostics and demonstration programs separate from normal apps.
     test_binaries = {
         "HELLO.BIN", "SYSDEMO.BIN", "POSIXTEST.BIN", "SOUNDTEST.BIN", "GFXDEMO.BIN", "NETTEST.BIN", "TERMTEST.BIN", "AUDIOTEST.BIN", "PIPETEST.BIN", "TIMETEST.BIN", "TLSTEST.BIN", "GFXHIRES.BIN", "MOUSETEST.BIN", "FBTEST.BIN", "INPUTTEST.BIN", "SHMTEST.BIN", "UNIXTEST.BIN", "PTYTEST.BIN", "GFXTEST.BIN", "WINTEST.BIN",
-        "IDPROBE.BIN", "SYSTEST.BIN", "THREADTEST.BIN", "CXXTEST.BIN", "CXXTHR.BIN"
+        "IDPROBE.BIN", "SYSTEST.BIN", "THREADTEST.BIN", "CXXTEST.BIN", "CXXTHR.BIN", "EGLTEST.BIN", "DYNTEST.BIN"
     }
 
     # Automatically scan bin/ and apps/bin/ for all user binaries
@@ -638,6 +689,12 @@ if __name__ == "__main__":
         ("bin/libc.a", "usr/lib/libc.a"),
         ("bin/libc_objs/crt0.o", "usr/lib/crt0.o"),
         ("toolchain/cykos-high.ld", "usr/lib/cykos-high.ld"),
+        # Dynamic linking with the native GCC (-specs=cykos-dynamic.specs):
+        # the specs and the two libgcc variants it names, as in the cross
+        # toolchain's sysroot (build-cross-toolchain.sh sysroot).
+        ("toolchain/cykos-dynamic.specs", "usr/lib/cykos-dynamic.specs"),
+        ("toolchain/cross/sysroot/usr/lib/libgcc_shlib.a", "usr/lib/libgcc_shlib.a"),
+        ("toolchain/cross/sysroot/usr/lib/libgcc_unwind.a", "usr/lib/libgcc_unwind.a"),
     ]:
         if os.path.isfile(src_path):
             ensure_parent_dirs(dest_path)
@@ -683,22 +740,52 @@ if __name__ == "__main__":
     # Programs from the ports in toolchain/ports-root (ports/lib.sh), such
     # as jsc. Only CykOS executables: the libraries and headers there are
     # for building, and usr/bin also holds build scripts like icu-config.
-    ports_bin = "toolchain/ports-root/usr/bin"
-    if os.path.isdir(ports_bin):
+    # usr/libexec holds helper programs that other programs start, such as
+    # WebKit's web and network processes (usr/libexec/wpe-webkit-2.0).
+    ports_usr = "toolchain/ports-root/usr"
+    for sub in ("bin", "libexec"):
+        ports_dir = os.path.join(ports_usr, sub)
+        if not os.path.isdir(ports_dir):
+            continue
         port_count = 0
-        for fname in sorted(os.listdir(ports_bin)):
-            fpath = os.path.join(ports_bin, fname)
-            if not os.path.isfile(fpath):
-                continue
-            with open(fpath, "rb") as pf:
-                data = pf.read()
-            if not data.startswith(b"\x7fELF"):
-                continue
-            rel = f"usr/bin/{fname}"
-            ensure_parent_dirs(rel)
-            sample_files[rel] = data
-            port_count += 1
-        print(f"[makeext2] Bundled {port_count} program(s) from {ports_bin}.")
+        for root_dir, _dirs, fnames in os.walk(ports_dir):
+            for fname in sorted(fnames):
+                fpath = os.path.join(root_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                with open(fpath, "rb") as pf:
+                    if pf.read(4) != b"\x7fELF":
+                        continue
+                    pf.seek(0)
+                    data = pf.read()
+                rel = "usr/" + os.path.relpath(fpath, ports_usr).replace("\\", "/")
+                ensure_parent_dirs(rel)
+                sample_files[rel] = data
+                port_count += 1
+        print(f"[makeext2] Bundled {port_count} program(s) from {ports_dir}.")
+
+    # Port data read at run time: configuration under usr/etc, such as
+    # fontconfig's fonts.conf (its sysconfdir is /usr/etc), the
+    # shared-mime-info database that GLib and WebKit use to type files, and
+    # the X Window System's data (XKB keyboard descriptions, Xlib's locale
+    # tables, app-defaults, twm's configuration), ICU's data file and the
+    # fallback fonts of ports/fonts (CJK, Indic, Thai, emoji).
+    for sub in ("etc", "share/mime", "share/X11", "share/icu", "share/fonts"):
+        data_dir = os.path.join(ports_usr, sub)
+        if not os.path.isdir(data_dir):
+            continue
+        data_count = 0
+        for root_dir, _dirs, fnames in os.walk(data_dir):
+            for fname in sorted(fnames):
+                fpath = os.path.join(root_dir, fname)
+                if not os.path.isfile(fpath):
+                    continue
+                rel = "usr/" + os.path.relpath(fpath, ports_usr).replace("\\", "/")
+                ensure_parent_dirs(rel)
+                with open(fpath, "rb") as df:
+                    sample_files[rel] = df.read()
+                data_count += 1
+        print(f"[makeext2] Bundled {data_count} data file(s) from {data_dir}.")
 
     # Shared port libraries are loaded by the kernel ELF loader from /USR/LIB.
     ports_lib = "toolchain/ports-root/usr/lib"
@@ -718,6 +805,24 @@ if __name__ == "__main__":
             ensure_parent_dirs(dest)
             sample_files[dest] = data
             library_count += 1
+        # Modules that programs load from a directory of their own, such as
+        # WebKit's injected bundle, which its web process loads at start.
+        for sub in ("wpe-webkit-2.0/injected-bundle",):
+            module_dir = os.path.join(ports_lib, sub)
+            if not os.path.isdir(module_dir):
+                continue
+            for fname in sorted(os.listdir(module_dir)):
+                fpath = os.path.join(module_dir, fname)
+                if ".so" not in fname or not os.path.isfile(fpath):
+                    continue
+                with open(fpath, "rb") as sf:
+                    data = sf.read()
+                if not data.startswith(b"\x7fELF"):
+                    continue
+                dest = f"usr/lib/{sub}/{fname}"
+                ensure_parent_dirs(dest)
+                sample_files[dest] = data
+                library_count += 1
         print(f"[makeext2] Bundled {library_count} shared port library file(s) from {ports_lib}.")
 
     format_disk(target_img, sample_files, directories)

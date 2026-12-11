@@ -68,6 +68,8 @@ void  clearerr(FILE* stream);
 void  perror(const char* s);
 int   setvbuf(FILE* stream, char* buf, int mode, size_t size);
 void  setbuf(FILE* stream, char* buf);
+void  setbuffer(FILE* stream, char* buf, size_t size); /* BSD */
+void  setlinebuf(FILE* stream);                       /* BSD */
 int   fileno(FILE* stream);
 int   remove(const char* pathname);
 int   rename(const char* old_path, const char* new_path);

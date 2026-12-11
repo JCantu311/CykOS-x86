@@ -1,6 +1,8 @@
 #ifndef _LANGINFO_H
 #define _LANGINFO_H
 
+#include <locale.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -25,6 +27,7 @@ enum {
 };
 
 char* nl_langinfo(nl_item item);
+char* nl_langinfo_l(nl_item item, locale_t locale);
 
 #ifdef __cplusplus
 }

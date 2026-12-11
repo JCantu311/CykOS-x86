@@ -51,6 +51,10 @@ char* asctime(const struct tm* tm);
 char* ctime(const time_t* timep);
 time_t mktime(struct tm* tm);
 size_t strftime(char* s, size_t max, const char* format, const struct tm* tm);
+/* POSIX: the second form takes a locale_t (<locale.h>); every locale formats
+ * times as the C locale does. */
+struct __cykos_locale;
+size_t strftime_l(char* s, size_t max, const char* format, const struct tm* tm, struct __cykos_locale* locale);
 char*  strptime(const char* s, const char* format, struct tm* tm);
 time_t timegm(struct tm* tm);
 

@@ -22,9 +22,12 @@ gfx_rect_t window_frame(const window_t* w) {
 
 gfx_rect_t window_bounds(const window_t* w) {
     gfx_rect_t f = window_frame(w);
-    if (!window_decorated(w)) return f;
-    /* The shadow falls a little below the frame. */
-    return gfx_rect(f.x - DECOR_SHADOW, f.y - DECOR_SHADOW + 4, f.w + 2 * DECOR_SHADOW, f.h + 2 * DECOR_SHADOW);
+    /* The shadow reaches DECOR_SHADOW around the frame, a third of that
+     * lower (see gfx_draw_shadow). */
+    if (window_decorated(w))
+        f = gfx_rect(f.x - DECOR_SHADOW, f.y - DECOR_SHADOW + DECOR_SHADOW / 3, f.w + 2 * DECOR_SHADOW,
+                     f.h + 2 * DECOR_SHADOW);
+    return f;
 }
 
 window_t* window_find(server_t* s, client_t* c, uint32_t id) {
@@ -46,7 +49,7 @@ window_t* window_at(server_t* s, int x, int y, int* part, int* edges) {
         window_t* w = s->stack[i];
         if (!window_visible(w)) continue;
         if (window_decorated(w)) {
-            p = decor_hit(w, x, y, &e);
+            p = decor_hit(s, w, x, y, &e);
             if (p != PART_NONE) found = w;
         } else if (gfx_rect_contains(window_rect(w), x, y)) {
             p = PART_CONTENT;
@@ -118,6 +121,7 @@ window_t* window_create(server_t* s, client_t* c, uint32_t id, const cykwin_req_
         w->y = req->y;
     }
     stack_insert(s, w);
+    if (req->x == CYKWIN_POS_AUTO || req->y == CYKWIN_POS_AUTO) window_fit_new(s, w, (int)req->width, (int)req->height);
     return w;
 }
 
@@ -134,6 +138,7 @@ void window_destroy(server_t* s, window_t* w) {
     if (s->drag == w) s->drag = 0;
     if (s->hover == w) s->hover = 0;
     if (s->last_title_window == w) s->last_title_window = 0;
+    free(w->menu);
     input_forget_window(s, w);
     for (int b = 0; b < WINDOW_BUFFERS; b++) window_free_buffer(&w->buffers[b]);
     free(w);
@@ -234,6 +239,20 @@ void window_committed(server_t* s, window_t* w, gfx_rect_t old) {
     if (w->configuring && (w->want_w != w->sent_w || w->want_h != w->sent_h)) send_configure(s, w);
 }
 
+/* A new, automatically placed window larger than the work area (with its
+ * frame) is asked to shrink to fit, as for maximising; until it commits a
+ * buffer of that size it keeps the size it asked for. */
+void window_fit_new(server_t* s, window_t* w, int width, int height) {
+    if (w->layer != LAYER_NORMAL || (w->flags & CYKWIN_WINDOW_FIXED_SIZE)) return;
+    gfx_rect_t wa = window_work_area(s);
+    if (window_decorated(w))
+        wa = gfx_rect(wa.x + DECOR_BORDER, wa.y + DECOR_TITLE, wa.w - 2 * DECOR_BORDER, wa.h - DECOR_TITLE - DECOR_BORDER);
+    if (wa.w <= 0 || wa.h <= 0 || (width <= wa.w && height <= wa.h)) return;
+    int fw = width < wa.w ? width : wa.w, fh = height < wa.h ? height : wa.h;
+    int x = width <= wa.w ? w->x : wa.x, y = height <= wa.h ? w->y : wa.y;
+    window_configure(s, w, x, y, fw, fh);
+}
+
 void window_set_maximised(server_t* s, window_t* w, int on) {
     on = on ? 1 : 0;
     if (on == w->maximised || (on && (w->flags & CYKWIN_WINDOW_FIXED_SIZE)) || w->layer != LAYER_NORMAL) return;
@@ -316,6 +335,7 @@ static void announce_to(server_t* s, client_t* c, window_t* w, int removed) {
     ev.state = window_state(s, w);
     ev.removed = removed ? 1 : 0;
     memcpy(ev.title, w->title, sizeof(ev.title));
+    ev.menu_version = w->menu ? w->menu_version : 0;
     client_send(c, &ev, CYKWIN_EV_WINDOW_INFO, sizeof(ev), 0);
 }
 

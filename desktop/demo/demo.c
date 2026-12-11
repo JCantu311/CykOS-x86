@@ -15,6 +15,8 @@
 #include <cykos/syscall.h>
 #include <cykwin.h>
 
+CYKWIN_APP("Graphics Demo", "Graphics", ""); /* for the Home menu (cykwin.h) */
+
 #define BALLS 12
 #define PLASMA_SCALE 4      /* the plasma is computed at 1/4 size, then scaled */
 

@@ -66,18 +66,49 @@ stage_sysroot() {
     flock 9
     local sum
     sum="$(cd "${ROOT_DIR}" && find libc/include -type f | LC_ALL=C sort | xargs sha256sum |
-           cat - <(sha256sum bin/libc.a bin/libc_objs/crt0.o toolchain/cykos-high.ld) | sha256sum | cut -d' ' -f1)"
+           cat - <(sha256sum bin/libc.a bin/libc_objs/crt0.o toolchain/cykos-high.ld toolchain/cykos-dynamic.specs toolchain/build-cross-toolchain.sh toolchain/elf-unhide.py) | sha256sum | cut -d' ' -f1)"
     if [[ "$(cat "${SYSROOT}/.stage-sum" 2>/dev/null)" == "${sum}" ]]; then
         flock -u 9
         return
     fi
     echo "[cross] Staging sysroot ${SYSROOT}"
-    rm -rf "${SYSROOT}/usr/include"
-    mkdir -p "${SYSROOT}/usr/include"
-    cp -r "${ROOT_DIR}/libc/include/." "${SYSROOT}/usr/include/"
+    # Copy only the headers whose contents changed, keeping their time stamps
+    # (cp -p): a header copied again with a new time would make ninja and make
+    # rebuild every object of every port that includes it (all of WebKit).
+    local header
+    while IFS= read -r header; do
+        cmp -s "${ROOT_DIR}/libc/include/${header}" "${SYSROOT:?}/usr/include/${header}" && continue
+        mkdir -p "$(dirname "${SYSROOT}/usr/include/${header}")"
+        cp -p "${ROOT_DIR}/libc/include/${header}" "${SYSROOT}/usr/include/${header}"
+    done < <(cd "${ROOT_DIR}/libc/include" && find . -type f)
+    # Remove headers that libc no longer has.
+    while IFS= read -r header; do
+        [[ -f "${ROOT_DIR}/libc/include/${header}" ]] || rm -f "${SYSROOT:?}/usr/include/${header}"
+    done < <(cd "${SYSROOT}/usr/include" && find . -type f)
     cp "${ROOT_DIR}/bin/libc.a" "${SYSROOT}/usr/lib/libc.a"
     cp "${ROOT_DIR}/bin/libc_objs/crt0.o" "${SYSROOT}/usr/lib/crt0.o"
     cp "${TC_DIR}/cykos-high.ld" "${SYSROOT}/usr/lib/cykos-high.ld"
+    cp "${TC_DIR}/cykos-dynamic.specs" "${SYSROOT}/usr/lib/cykos-dynamic.specs"
+    # Shared libraries link libgcc without its unwinder (cykos-dynamic.specs):
+    # they use the program's, so a frame table they register and an
+    # exception they throw meet the same one.
+    local libgcc
+    libgcc="$("${PREFIX}/bin/i686-cykos-gcc" -print-libgcc-file-name 2>/dev/null || true)"
+    if [[ -f "${libgcc}" ]]; then
+        cp "${libgcc}" "${SYSROOT}/usr/lib/libgcc_shlib.a"
+        ar d "${SYSROOT}/usr/lib/libgcc_shlib.a" unwind-dw2.o unwind-dw2-fde.o unwind-sjlj.o unwind-c.o
+        # ...and dynamically linked programs take the unwinder from a copy
+        # whose functions they can export (libgcc hides them).
+        local unwind="${SYSROOT}/usr/lib/.unwind"
+        rm -rf "${unwind:?}"
+        mkdir -p "${unwind}"
+        (cd "${unwind}" && ar x "${libgcc}" unwind-dw2.o unwind-dw2-fde.o unwind-c.o)
+        python3 "${TC_DIR}/elf-unhide.py" _Unwind_,__register_frame,__deregister_frame,__gcc_personality \
+            "${unwind}"/*.o > /dev/null
+        rm -f "${SYSROOT}/usr/lib/libgcc_unwind.a"
+        ar rcs "${SYSROOT}/usr/lib/libgcc_unwind.a" "${unwind}"/*.o
+        rm -rf "${unwind:?}"
+    fi
     # libc.a holds the maths, threads, clock and dlopen functions; -lm,
     # -lpthread, -lrt and -ldl must still resolve.
     for lib in m pthread rt dl; do

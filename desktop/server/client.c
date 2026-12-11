@@ -141,11 +141,19 @@ static size_t request_size(uint16_t type) {
     case CYKWIN_REQ_SUBSCRIBE: return sizeof(cykwin_header_t);
     case CYKWIN_REQ_WINDOW_ACTION: return sizeof(cykwin_req_window_action_t);
     case CYKWIN_REQ_SET_WALLPAPER: return sizeof(cykwin_req_set_wallpaper_t);
+    case CYKWIN_REQ_SET_CLIPBOARD: return sizeof(cykwin_req_set_clipboard_t);
+    case CYKWIN_REQ_GET_CLIPBOARD: return sizeof(cykwin_req_get_clipboard_t);
+    case CYKWIN_REQ_SET_MENU: return sizeof(cykwin_req_set_menu_t);
+    case CYKWIN_REQ_GET_MENU: return sizeof(cykwin_req_get_menu_t);
+    case CYKWIN_REQ_MENU_ACTIVATE: return sizeof(cykwin_req_menu_activate_t);
     }
     return 0;
 }
 
-static int takes_fd(uint16_t type) { return type == CYKWIN_REQ_BUFFER_CREATE || type == CYKWIN_REQ_CAPTURE; }
+static int takes_fd(uint16_t type) {
+    return type == CYKWIN_REQ_BUFFER_CREATE || type == CYKWIN_REQ_CAPTURE || type == CYKWIN_REQ_SET_CLIPBOARD ||
+           type == CYKWIN_REQ_GET_CLIPBOARD || type == CYKWIN_REQ_SET_MENU || type == CYKWIN_REQ_GET_MENU;
+}
 
 static wbuffer_t* find_buffer(window_t* w, uint32_t id) {
     for (int i = 0; i < WINDOW_BUFFERS; i++)
@@ -306,6 +314,117 @@ static void handle_capture(server_t* s, client_t* c, const cykwin_req_capture_t*
     client_send(c, &done, CYKWIN_EV_CAPTURE_DONE, sizeof(done), 0);
 }
 
+/* Keeps a copy of the text in the client's memfd. */
+static void handle_set_clipboard(server_t* s, client_t* c, const cykwin_req_set_clipboard_t* m, int fd) {
+    if (m->length > CYKWIN_CLIPBOARD_MAX) {
+        send_error(c, 0, CYKWIN_ERROR_BAD_BUFFER, "clipboard text too long");
+        return;
+    }
+    char* text = (char*)malloc((size_t)m->length + 1);
+    if (!text) {
+        send_error(c, 0, CYKWIN_ERROR_NO_MEMORY, "out of memory for the clipboard");
+        return;
+    }
+    if (m->length) {
+        void* map = map_fd(fd, m->length, 0);
+        if (!map) {
+            free(text);
+            send_error(c, 0, CYKWIN_ERROR_BAD_BUFFER, "clipboard memfd too small");
+            return;
+        }
+        memcpy(text, map, m->length);
+        munmap(map, m->length);
+    }
+    text[m->length] = 0;
+    free(s->clipboard);
+    s->clipboard = text;
+    s->clipboard_length = m->length;
+    cykwin_header_t changed;
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        client_t* o = s->clients[i];
+        if (o && o != c && o->greeted && !o->dead) client_send(o, &changed, CYKWIN_EV_CLIPBOARD_CHANGED, sizeof(changed), 0);
+    }
+}
+
+/* Writes the clipboard text into the client's memfd. */
+static void handle_get_clipboard(server_t* s, client_t* c, const cykwin_req_get_clipboard_t* m, int fd) {
+    cykwin_ev_clipboard_t ev;
+    ev.serial = m->serial;
+    ev.status = 0;
+    ev.length = (uint32_t)s->clipboard_length;
+    if (s->clipboard_length) {
+        void* map = 0;
+        if (ftruncate(fd, (off_t)s->clipboard_length) == 0) map = map_fd(fd, s->clipboard_length, 1);
+        if (map) {
+            memcpy(map, s->clipboard, s->clipboard_length);
+            munmap(map, s->clipboard_length);
+        } else {
+            ev.status = -EINVAL;
+            ev.length = 0;
+        }
+    }
+    client_send(c, &ev, CYKWIN_EV_CLIPBOARD, sizeof(ev), 0);
+}
+
+/* Keeps a copy of the window's menu text and tells the bars. */
+static void handle_set_menu(server_t* s, client_t* c, window_t* w, const cykwin_req_set_menu_t* m, int fd) {
+    if (m->length > CYKWIN_MENU_MAX) {
+        send_error(c, w->id, CYKWIN_ERROR_BAD_BUFFER, "menu too long");
+        return;
+    }
+    char* text = 0;
+    if (m->length) {
+        void* map = map_fd(fd, m->length, 0);
+        if (!map) {
+            send_error(c, w->id, CYKWIN_ERROR_BAD_BUFFER, "menu memfd too small");
+            return;
+        }
+        text = (char*)malloc(m->length);
+        if (text) memcpy(text, map, m->length);
+        munmap(map, m->length);
+        if (!text) {
+            send_error(c, w->id, CYKWIN_ERROR_NO_MEMORY, "out of memory for the menu");
+            return;
+        }
+    }
+    free(w->menu);
+    w->menu = text;
+    w->menu_length = m->length;
+    if (++w->menu_version == 0) w->menu_version = 1;
+    window_announce(s, w, 0);
+}
+
+/* Writes a window's menu into the bar's memfd. */
+static void handle_get_menu(server_t* s, client_t* c, const cykwin_req_get_menu_t* m, int fd) {
+    cykwin_ev_menu_t ev;
+    ev.serial = m->serial;
+    ev.status = 0;
+    ev.length = 0;
+    window_t* w = window_by_serial(s, m->window_serial);
+    if (!w) {
+        ev.status = -ENOENT;
+    } else if (w->menu && w->menu_length) {
+        void* map = 0;
+        if (ftruncate(fd, (off_t)w->menu_length) == 0) map = map_fd(fd, w->menu_length, 1);
+        if (map) {
+            memcpy(map, w->menu, w->menu_length);
+            munmap(map, w->menu_length);
+            ev.length = (uint32_t)w->menu_length;
+        } else {
+            ev.status = -EINVAL;
+        }
+    }
+    client_send(c, &ev, CYKWIN_EV_MENU, sizeof(ev), 0);
+}
+
+static void handle_menu_activate(server_t* s, const cykwin_req_menu_activate_t* m) {
+    window_t* w = window_by_serial(s, m->window_serial);
+    if (!w || !w->client || w->client->dead) return; /* gone already: not an error */
+    cykwin_ev_menu_command_t ev;
+    ev.item = m->item;
+    client_send(w->client, &ev, CYKWIN_EV_MENU_COMMAND, sizeof(ev), w->id);
+}
+
 static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd) {
     const cykwin_header_t* h = (const cykwin_header_t*)data;
     c->requests++;
@@ -334,8 +453,15 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
         return;
     }
     if (!c->trusted && (h->type == CYKWIN_REQ_CAPTURE || h->type == CYKWIN_REQ_SUBSCRIBE ||
-                        h->type == CYKWIN_REQ_WINDOW_ACTION || h->type == CYKWIN_REQ_SET_WALLPAPER)) {
-        if (h->type == CYKWIN_REQ_CAPTURE) {
+                        h->type == CYKWIN_REQ_WINDOW_ACTION || h->type == CYKWIN_REQ_SET_WALLPAPER ||
+                        h->type == CYKWIN_REQ_GET_MENU || h->type == CYKWIN_REQ_MENU_ACTIVATE)) {
+        if (h->type == CYKWIN_REQ_GET_MENU) {
+            cykwin_ev_menu_t denied;
+            denied.serial = ((const cykwin_req_get_menu_t*)data)->serial;
+            denied.status = -EPERM;
+            denied.length = 0;
+            client_send(c, &denied, CYKWIN_EV_MENU, sizeof(denied), 0);
+        } else if (h->type == CYKWIN_REQ_CAPTURE) {
             /* the client waits for the answer */
             cykwin_ev_capture_done_t done;
             done.serial = ((const cykwin_req_capture_t*)data)->serial;
@@ -350,6 +476,14 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
         handle_capture(s, c, (const cykwin_req_capture_t*)data, fd);
         return;
     }
+    if (h->type == CYKWIN_REQ_SET_CLIPBOARD) {
+        handle_set_clipboard(s, c, (const cykwin_req_set_clipboard_t*)data, fd);
+        return;
+    }
+    if (h->type == CYKWIN_REQ_GET_CLIPBOARD) {
+        handle_get_clipboard(s, c, (const cykwin_req_get_clipboard_t*)data, fd);
+        return;
+    }
     if (h->type == CYKWIN_REQ_SUBSCRIBE) {
         if (!c->subscribed) {
             c->subscribed = 1;
@@ -362,7 +496,7 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
         char path[sizeof(m->path)];
         memcpy(path, m->path, sizeof(path));
         path[sizeof(path) - 1] = 0;
-        if (!client_may_read(c, path)) {
+        if (!wallpaper_is_colour(path) && !client_may_read(c, path)) {
             send_error(c, 0, CYKWIN_ERROR_DENIED, "the wallpaper file is not readable");
             return;
         }
@@ -378,6 +512,14 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
     }
     if (h->type == CYKWIN_REQ_WINDOW_ACTION) {
         handle_window_action(s, (const cykwin_req_window_action_t*)data);
+        return;
+    }
+    if (h->type == CYKWIN_REQ_GET_MENU) {
+        handle_get_menu(s, c, (const cykwin_req_get_menu_t*)data, fd);
+        return;
+    }
+    if (h->type == CYKWIN_REQ_MENU_ACTIVATE) {
+        handle_menu_activate(s, (const cykwin_req_menu_activate_t*)data);
         return;
     }
     window_t* w = window_find(s, c, h->window);
@@ -414,6 +556,7 @@ static void handle_request(server_t* s, client_t* c, const uint8_t* data, int fd
         break;
     }
     case CYKWIN_REQ_SET_STATE: handle_set_state(s, w, ((const cykwin_req_set_state_t*)data)->state); break;
+    case CYKWIN_REQ_SET_MENU: handle_set_menu(s, c, w, (const cykwin_req_set_menu_t*)data, fd); break;
     case CYKWIN_REQ_MOVE: {
         const cykwin_req_move_t* m = (const cykwin_req_move_t*)data;
         if (w->configuring) {

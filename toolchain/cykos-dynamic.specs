@@ -1,0 +1,22 @@
+# Dynamic linking for CykOS high-address programs. With this file,
+#   i686-cykos-g++ -specs=cykos-dynamic.specs -shared -nostdlib++ -fPIC ...
+# builds a shared library that uses the C library, libstdc++ and unwinder of
+# the program that loads it (they are left undefined in the library), and
+#   i686-cykos-g++ -specs=cykos-dynamic.specs ... -Wl,-Bdynamic LIB.so -Wl,-Bstatic
+# links a program against shared libraries (named as files between -Bdynamic
+# and -Bstatic, so the default libraries stay static). The kernel loads the
+# libraries (DT_NEEDED) and links the program first in symbol lookup. Both
+# use the SysV hash table the kernel reads. There is one unwinder, the
+# program's: libraries link libgcc without it (libgcc_shlib.a), and programs
+# take it from libgcc_unwind.a, whose functions they can export (libgcc.a
+# hides them), including the frame registration that libraries' crtbegin.o
+# calls. Both archives are made by build-cross-toolchain.sh sysroot.
+
+*link:
+%{shared:-shared -z noexecstack --hash-style=sysv} %{!shared:%{!r:-z noexecstack --hash-style=sysv --export-dynamic-symbol=__register_frame_info --export-dynamic-symbol=__deregister_frame_info %{!T*:-T cykos-high.ld%s}}}
+
+*lib:
+%{!shared:%{pthread:} -lc}
+
+*libgcc:
+%{shared:-lgcc_shlib;:-lgcc_unwind -lgcc}

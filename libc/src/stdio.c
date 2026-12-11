@@ -538,6 +538,9 @@ void setbuf(FILE* f, char* buf) {
     setvbuf(f, buf, buf ? _IOFBF : _IONBF, BUFSIZ);
 }
 
+void setbuffer(FILE* f, char* buf, size_t size) { setvbuf(f, buf, buf ? _IOFBF : _IONBF, size); }
+void setlinebuf(FILE* f) { setvbuf(f, NULL, _IOLBF, 0); }
+
 void perror(const char* s) {
     const char* msg = strerror(errno);
     if (s && s[0]) fprintf(stderr, "%s: %s\n", s, msg);

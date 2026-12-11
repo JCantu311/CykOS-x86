@@ -42,6 +42,8 @@
 #include "plot.h"
 #include "cursor.h"
 
+CYKWIN_APP("NetSurf", "Internet", ""); /* for the Home menu (cykwin.h) */
+
 #define QUEUE_SIZE 16
 
 typedef struct {

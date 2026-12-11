@@ -24,4 +24,16 @@ make -j"${JOBS}" -C src DESTDIR="${PORTS_ROOT}" install
 make DESTDIR="${PORTS_ROOT}" install-pkgconfigDATA install-data-local || true
 # Also install headers in fontconfig/
 make -C fontconfig DESTDIR="${PORTS_ROOT}" install
+# The standard configuration (conf.d): the generic families (serif,
+# sans-serif, monospace) and their fallbacks, the default family, rendering
+# settings. make links conf.d to /usr/share/fontconfig/conf.avail; the links
+# become copies so makeext2.py bundles the files themselves.
+make -C conf.d DESTDIR="${PORTS_ROOT}" install
+conf_d="${PREFIX}/etc/fonts/conf.d"
+for link in "${conf_d}"/*.conf; do
+    [[ -L "${link}" ]] || continue
+    target="${PREFIX}/share/fontconfig/conf.avail/$(basename "$(readlink "${link}")")"
+    rm -f "${link}"
+    cp "${target}" "${link}"
+done
 echo "[fontconfig] ${VER} installed in ${PREFIX}"

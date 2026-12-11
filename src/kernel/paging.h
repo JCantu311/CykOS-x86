@@ -60,8 +60,21 @@ void paging_revoke_device(unsigned int physical, unsigned int length);
 unsigned int paging_alloc_frame(void);
 void paging_free_frame(unsigned int frame);
 void* paging_frame_pointer(unsigned int frame);
+/* Contiguous zeroed lowmem frames for kernel objects too big for the kernel
+ * heap (the task table, kernel stacks): their kernel address, or 0. */
+void* paging_alloc_kernel_pages(unsigned int count);
+void paging_free_kernel_pages(void* pointer, unsigned int count);
 int paging_map_user_frames(paging_space_t* space, unsigned int address,
                            const unsigned int* frames, unsigned int count, int writable);
+/* The same for frames given by page number, which may lie anywhere in
+ * physical memory (above 4 GiB with PAE): zeroed user frames for objects
+ * that only processes read (the file cache). */
+/* Whether the user page at `address` maps a shared (shm.c) frame. */
+int paging_user_page_is_shared(paging_space_t* space, unsigned int address);
+unsigned int paging_alloc_user_pfn(void);
+void paging_free_pfn(unsigned int pfn);
+int paging_map_user_pfns(paging_space_t* space, unsigned int address,
+                         const unsigned int* pfns, unsigned int count, int writable);
 /* True when every page of the range maps to the same physical address, so a
  * device may access it by DMA. */
 int paging_is_identity_range(unsigned int address, unsigned int length);

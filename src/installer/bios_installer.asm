@@ -25,6 +25,8 @@ start:
     mov sp, 0x7C00
     sti
     mov [cd_drive], dl
+    mov si, logo_banner
+    call puts
     mov si, banner
     call puts
     mov si, menu
@@ -308,6 +310,7 @@ target_lba: dd 0
 remaining: dd 0
 progress: dd 0
 dest_seg: dw 0
+%include "logo_text.inc"
 banner: db 13, 10, 'CykOS BIOS CD Installer', 13, 10, 0
 menu: db '1) Run CykOS live from CD', 13, 10, '2) Install CykOS to a hard disk', 13, 10, 'Choose 1 or 2: ', 0
 invalid_menu: db 13, 10, 'Invalid choice. Reboot to try again.', 13, 10, 0

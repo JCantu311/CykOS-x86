@@ -15,6 +15,8 @@
 #include <cykos/syscall.h>
 #include <cykwin.h>
 
+CYKWIN_APP("Doom", "Games", ""); /* for the Home menu (cykwin.h) */
+
 void CYKOS_SoundPump(void);
 
 static cykwin_conn_t* conn;

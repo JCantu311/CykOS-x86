@@ -32,7 +32,8 @@ The toolchain build script is `toolchain/build-binutils-gcc.sh`. It builds in
 not handle workspace paths containing spaces. Set `CYKOS_TC_WORK` to select a
 different space-free build directory. GCC and Binutils sources and prerequisites
 are cached under `toolchain/src`; the staged programs and libraries are copied
-to `toolchain/root/usr` and then included in the ext2 image.
+to `toolchain/root/usr` and then included in the ext2 image. `toolchain/root`
+and the staged sysroot `toolchain/sysroot` are build output and not committed.
 
 The first build compiles GCC and Binutils from source and can take a while. A
 libc-only change refreshes the GCC runtime programs from the configured build

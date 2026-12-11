@@ -7,7 +7,7 @@
  * too. In canonical mode the input queue holds whole lines, and `records`
  * holds their lengths (0 marks an end-of-file from VEOF on an empty line).
  *
- * There are no signals: the interrupt keys and hang-ups stop processes
+ * The interrupt keys and hang-ups do not send signals: they stop processes
  * through syscall_pty_stop_users with the exit status the signal would give.
  *
  * Runs in system calls (not preempted); blocking calls sleep in 1 ms steps

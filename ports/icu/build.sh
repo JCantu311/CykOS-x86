@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
-# ICU 79.1 for CykOS: static libicuuc, libicui18n, libicuio and libicudata
-# (the full data library) installed into toolchain/ports-root (ports/lib.sh).
+# ICU 79.1 for CykOS: static libicuuc, libicui18n and libicuio installed
+# into toolchain/ports-root (ports/lib.sh). The data is a file,
+# /usr/share/icu/79.1/icudt79l.dat (30 MB), which ICU maps read-only when
+# it first needs it; the kernel shares those pages between processes (its
+# file cache), so every program using ICU shares one copy. libicudata.a is
+# then ICU's small stub.
 # ICU's cross build needs a build of the same version for this machine,
 # whose tools (genrb, pkgdata, ...) generate the data for CykOS.
 source "$(dirname "$0")/../lib.sh"
@@ -33,10 +37,11 @@ CXXFLAGS="-O2 -std=c++17" CFLAGS="-O2" \
 "${SRC}/configure" --build="${BUILD_TRIPLE}" --host="${TARGET}" --prefix=/usr \
     --with-cross-build="${HOST_BUILD}" --enable-static --disable-shared \
     --disable-tests --disable-samples --disable-extras --disable-tools \
-    --disable-dyload --disable-layoutex --with-data-packaging=static
+    --disable-dyload --disable-layoutex --with-data-packaging=archive
 make -j"${JOBS}"
 make DESTDIR="${PORTS_ROOT}" install
-# Static users of the .pc files need ICU's C++ runtime and the data library.
+[[ -f "${PREFIX}/share/icu/${VER}/icudt${VER%%.*}l.dat" ]] || { echo "[icu] the data file was not installed" >&2; exit 1; }
+# Static users of the .pc files need ICU's C++ runtime.
 for pc in "${PREFIX}"/lib/pkgconfig/icu-*.pc; do
     sed -i 's/^Libs\.private:.*/Libs.private: -lstdc++ -lm/' "${pc}"
 done

@@ -61,6 +61,7 @@ struct __pthread {
     void* specific[PTHREAD_KEYS_MAX];
     char name[16];
     struct __pthread* next_zombie;
+    void* locale;                  /* uselocale(); NULL: the global locale */
 };
 
 static struct __pthread g_main = { .self = &g_main };
@@ -150,6 +151,11 @@ int* __errno_location(void) {
     return t == &g_main ? &errno : &t->errno_value;
 }
 #define errno (*__errno_location())
+
+/* The calling thread's locale slot, for uselocale() in locale.c. */
+void** __cykos_thread_locale(void) {
+    return &current()->locale;
+}
 
 /* ---- threads ---- */
 

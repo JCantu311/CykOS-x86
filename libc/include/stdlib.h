@@ -55,6 +55,20 @@ char* mkdtemp(char* tmpl);
 
 int   rand(void);
 void  srand(unsigned int seed);
+/* XSI generators (not for cryptography; see getrandom). */
+long  random(void);
+void  srandom(unsigned int seed);
+char* initstate(unsigned int seed, char* state, size_t size);
+char* setstate(char* state);
+double drand48(void);
+double erand48(unsigned short xsubi[3]);
+long  lrand48(void);
+long  nrand48(unsigned short xsubi[3]);
+long  mrand48(void);
+long  jrand48(unsigned short xsubi[3]);
+void  srand48(long seedval);
+unsigned short* seed48(unsigned short seed16v[3]);
+void  lcong48(unsigned short param[7]);
 
 extern char** environ;
 char* getenv(const char* name);
@@ -89,6 +103,10 @@ int grantpt(int fd);
 int unlockpt(int fd);
 char* ptsname(int fd);
 int ptsname_r(int fd, char* buf, size_t buflen);
+/* BSD: the program's name (the last part of argv[0]). */
+const char* getprogname(void);
+void setprogname(const char* name);
+
 #ifdef __cplusplus
 }
 #endif

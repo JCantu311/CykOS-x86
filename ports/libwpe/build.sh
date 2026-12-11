@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# libwpe 1.16.2 for CykOS: static libwpe.a installed into toolchain/ports-root.
+# libwpe 1.16.2 for CykOS: static libwpe-1.0.a installed into
+# toolchain/ports-root, with the xkbcommon input helpers (ports/libxkbcommon).
 source "$(dirname "$0")/../lib.sh"
 
 VER=1.16.2
@@ -16,6 +17,7 @@ if [[ ! -f "${PREFIX}/include/EGL/egl.h" || ! -f "${EGL_LIBRARY}" ]]; then
     echo "[libwpe] CykOS EGL headers and library are missing; build the software EGL backend first" >&2
     exit 1
 fi
+[[ -f "${PREFIX}/lib/libxkbcommon.a" ]] || { echo "[libwpe] xkbcommon is missing (ports/libxkbcommon)" >&2; exit 1; }
 
 BUILD="${BUILD_ROOT}/libwpe-${VER}-cykos"
 rm -rf "${BUILD}"
@@ -26,8 +28,11 @@ cmake -S "${SRC}" -B "${BUILD}" -G Ninja \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DEGL_LIBRARY="${EGL_LIBRARY}" \
     -DBUILD_SHARED_LIBS=OFF \
-    -DWPE_ENABLE_XKB=OFF \
+    -DWPE_ENABLE_XKB=ON \
     -DBUILD_DOCS=OFF
 ninja -C "${BUILD}" -j"${JOBS}"
 DESTDIR="${PORTS_ROOT}" cmake --install "${BUILD}"
+# A static build keeps the target's plain name, but wpe-1.0.pc and WebKit's
+# FindWPE look for libwpe-1.0.
+mv -f "${PREFIX}/lib/libwpe.a" "${PREFIX}/lib/libwpe-1.0.a"
 echo "[libwpe] ${VER} installed in ${PREFIX}"

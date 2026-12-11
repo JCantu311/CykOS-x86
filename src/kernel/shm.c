@@ -15,14 +15,19 @@
 #include "permissions.h"
 #include "../../libc/include/cykos/errno.h"
 
-#define SHM_MAX_OBJECTS 128
-#define SHM_MAX_MAPS    512
 #define SHM_PAGE        4096u
+/* The tables start this big and double when full. */
+#define SHM_FIRST_OBJECTS 64
+#define SHM_FIRST_MAPS    256
 
 typedef struct {
     int in_use;
     int named;                  /* reachable as /dev/shm/name */
     char name[SHM_NAME_MAX];
+    int user_pages;             /* frames[] are page numbers of user frames (shm_create_pages) */
+    int read_only;              /* never mapped writable again (shm_seal) */
+    unsigned int seals;         /* SHM_SEAL_*: memfd seals (fcntl F_ADD_SEALS) */
+    unsigned int serial;        /* tells this object from a later one in the same slot */
     unsigned int size;          /* bytes, as set by ftruncate */
     unsigned int page_count;    /* frames allocated: size rounded up to pages */
     unsigned int* frames;
@@ -36,27 +41,39 @@ typedef struct {
     unsigned int start, end;    /* user address range */
     unsigned int first_page;    /* object page mapped at `start` */
     int id;
+    int may_write;              /* mapped writable, or made writable by mprotect */
 } shm_map_t;
 
+/* Both tables grow (kernel heap, doubled) and never shrink. Pointers into
+ * them are not kept across a call that may grow them. */
 static shm_object_t* g_objects;
+static int g_object_count;
 static shm_map_t* g_maps;
+static int g_map_count;
+static unsigned int g_next_serial = 1;
 
-static int shm_ready(void) {
-    if (g_objects) return 1;
-    shm_object_t* objects = (shm_object_t*)kcalloc(SHM_MAX_OBJECTS, sizeof(shm_object_t));
-    shm_map_t* maps = (shm_map_t*)kcalloc(SHM_MAX_MAPS, sizeof(shm_map_t));
-    if (!objects || !maps) {
-        free(objects);
-        free(maps);
-        return 0;
+/* Doubles a table of `*count` entries of `size` bytes; 0 when out of memory. */
+static int shm_grow(void** table, int* count, int first, unsigned int size) {
+    int wanted = *count ? *count * 2 : first;
+    unsigned char* bigger = (unsigned char*)kcalloc((unsigned int)wanted, size);
+    if (!bigger) return 0;
+    if (*table) {
+        memcpy(bigger, *table, (unsigned int)*count * size);
+        free(*table);
     }
-    g_objects = objects;
-    g_maps = maps;
+    *table = bigger;
+    *count = wanted;
     return 1;
 }
 
+static int shm_ready(void) {
+    if (g_objects) return 1;
+    if (!shm_grow((void**)&g_maps, &g_map_count, SHM_FIRST_MAPS, sizeof(shm_map_t))) return 0;
+    return shm_grow((void**)&g_objects, &g_object_count, SHM_FIRST_OBJECTS, sizeof(shm_object_t));
+}
+
 static shm_object_t* shm_get(int id) {
-    if (!g_objects || id < 0 || id >= SHM_MAX_OBJECTS || !g_objects[id].in_use) return (void*)0;
+    if (!g_objects || id < 0 || id >= g_object_count || !g_objects[id].in_use) return (void*)0;
     return &g_objects[id];
 }
 
@@ -64,7 +81,10 @@ static shm_object_t* shm_get(int id) {
 static void shm_release_if_unused(int id) {
     shm_object_t* o = shm_get(id);
     if (!o || o->named || o->refs || o->maps) return;
-    for (unsigned int i = 0; i < o->page_count; i++) paging_free_frame(o->frames[i]);
+    for (unsigned int i = 0; i < o->page_count; i++) {
+        if (o->user_pages) paging_free_pfn(o->frames[i]);
+        else paging_free_frame(o->frames[i]);
+    }
     free(o->frames);
     memset(o, 0, sizeof(*o));
 }
@@ -91,7 +111,7 @@ static int shm_check_name(const char* name) {
 
 static int shm_find_name(const char* name) {
     if (!g_objects) return -1;
-    for (int i = 0; i < SHM_MAX_OBJECTS; i++) {
+    for (int i = 0; i < g_object_count; i++) {
         if (g_objects[i].in_use && g_objects[i].named && shm_name_equal(g_objects[i].name, name))
             return i;
     }
@@ -99,16 +119,18 @@ static int shm_find_name(const char* name) {
 }
 
 static int shm_new_object(void) {
-    for (int i = 0; i < SHM_MAX_OBJECTS; i++) {
-        if (!g_objects[i].in_use) {
-            memset(&g_objects[i], 0, sizeof(g_objects[i]));
-            g_objects[i].in_use = 1;
-            g_objects[i].uid = permissions_uid();
-            g_objects[i].gid = permissions_gid();
-            return i;
-        }
-    }
-    return -ENFILE;
+    int i = 0;
+    while (i < g_object_count && g_objects[i].in_use) i++;
+    if (i == g_object_count && !shm_grow((void**)&g_objects, &g_object_count, SHM_FIRST_OBJECTS,
+                                         sizeof(shm_object_t)))
+        return -ENFILE;
+    memset(&g_objects[i], 0, sizeof(g_objects[i]));
+    g_objects[i].in_use = 1;
+    g_objects[i].serial = g_next_serial++;
+    g_objects[i].uid = permissions_uid();
+    g_objects[i].gid = permissions_gid();
+    g_objects[i].seals = SHM_SEAL_SEAL;   /* only memfd_create(MFD_ALLOW_SEALING) may add seals */
+    return i;
 }
 
 /* Same rule as files: root may do anything, others get the owner, group or
@@ -123,7 +145,7 @@ static int shm_allowed(const shm_object_t* o, unsigned int access) {
 /* Highest object page (exclusive) any mapping record uses. */
 static unsigned int shm_mapped_pages(int id) {
     unsigned int high = 0;
-    for (int i = 0; i < SHM_MAX_MAPS; i++) {
+    for (int i = 0; i < g_map_count; i++) {
         shm_map_t* m = &g_maps[i];
         if (!m->space || m->id != id) continue;
         unsigned int last = m->first_page + (m->end - m->start) / SHM_PAGE;
@@ -135,7 +157,10 @@ static unsigned int shm_mapped_pages(int id) {
 int shm_truncate(int id, unsigned int size) {
     shm_object_t* o = shm_get(id);
     if (!o) return -EBADF;
+    if (o->user_pages || o->read_only) return -EPERM;
     if (size > SHM_SIZE_MAX) return -EFBIG;
+    if ((size < o->size && (o->seals & SHM_SEAL_SHRINK)) || (size > o->size && (o->seals & SHM_SEAL_GROW)))
+        return -EPERM;
     unsigned int pages = (size + SHM_PAGE - 1u) / SHM_PAGE;
     if (pages < o->page_count && o->maps && shm_mapped_pages(id) > pages) return -EBUSY;
     if (pages > o->page_count) {
@@ -234,6 +259,94 @@ void shm_unref(int id) {
     shm_release_if_unused(id);
 }
 
+/* A nameless object of `pages` user frames, for the kernel only (the file
+ * cache): no size limit beyond memory, and frames anywhere in physical
+ * memory, so it is reached only through mappings. */
+int shm_create_pages(unsigned int pages, int* id_out) {
+    if (!pages || !shm_ready()) return -EINVAL;
+    unsigned int* frames = (unsigned int*)kmalloc(pages * sizeof(unsigned int));
+    if (!frames) return -ENOMEM;
+    for (unsigned int i = 0; i < pages; i++) {
+        frames[i] = paging_alloc_user_pfn();
+        if (!frames[i]) {
+            while (i--) paging_free_pfn(frames[i]);
+            free(frames);
+            return -ENOMEM;
+        }
+    }
+    int id = shm_new_object();
+    if (id < 0) {
+        for (unsigned int i = 0; i < pages; i++) paging_free_pfn(frames[i]);
+        free(frames);
+        return id;
+    }
+    shm_object_t* o = &g_objects[id];
+    o->user_pages = 1;
+    o->mode = 0400u;
+    o->refs = 1;
+    o->frames = frames;
+    o->page_count = pages;
+    o->size = pages * SHM_PAGE;
+    *id_out = id;
+    return 0;
+}
+
+void shm_seal(int id) {
+    shm_object_t* o = shm_get(id);
+    if (o) o->read_only = 1;
+}
+
+int shm_add_seals(int id, unsigned int seals) {
+    shm_object_t* o = shm_get(id);
+    if (!o) return -EBADF;
+    if (seals & ~SHM_SEALS_ALL) return -EINVAL;
+    if (o->seals & SHM_SEAL_SEAL) return -EPERM;
+    if ((seals & SHM_SEAL_WRITE) && !(o->seals & SHM_SEAL_WRITE)) {
+        for (int i = 0; i < g_map_count; i++) {
+            if (g_maps[i].space && g_maps[i].id == id && g_maps[i].may_write) return -EBUSY;
+        }
+    }
+    o->seals |= seals;
+    return 0;
+}
+
+int shm_get_seals(int id) {
+    shm_object_t* o = shm_get(id);
+    return o ? (int)o->seals : -EBADF;
+}
+
+void shm_allow_sealing(int id) {
+    shm_object_t* o = shm_get(id);
+    if (o) o->seals &= ~SHM_SEAL_SEAL;
+}
+
+/* An object that may never be written: shm_seal'd or F_SEAL_WRITE. */
+static int shm_unwritable(const shm_object_t* o) {
+    return o->read_only || (o->seals & SHM_SEAL_WRITE);
+}
+
+unsigned int shm_serial(int id) {
+    shm_object_t* o = shm_get(id);
+    return o ? o->serial : 0;
+}
+
+int shm_range_sealed(paging_space_t* space, unsigned int start, unsigned int end) {
+    for (int i = 0; i < g_map_count; i++) {
+        shm_map_t* m = &g_maps[i];
+        if (m->space != space || m->end <= start || m->start >= end) continue;
+        shm_object_t* o = shm_get(m->id);
+        if (o && shm_unwritable(o)) return 1;
+    }
+    return 0;
+}
+
+void shm_range_made_writable(paging_space_t* space, unsigned int start, unsigned int end) {
+    for (int i = 0; i < g_map_count; i++) {
+        shm_map_t* m = &g_maps[i];
+        if (m->space == space && m->end > start && m->start < end) m->may_write = 1;
+    }
+}
+
 unsigned int shm_size(int id) {
     shm_object_t* o = shm_get(id);
     return o ? o->size : 0;
@@ -249,6 +362,7 @@ void shm_stat(int id, unsigned int* mode, unsigned int* uid, unsigned int* gid) 
 static int shm_copy(int id, unsigned int offset, unsigned char* buffer, unsigned int length, int to_object) {
     shm_object_t* o = shm_get(id);
     if (!o) return -EBADF;
+    if (o->user_pages || (to_object && o->read_only)) return -EPERM;
     if (offset >= o->size) return 0;
     if (length > o->size - offset) length = o->size - offset;
     unsigned int done = 0;
@@ -269,14 +383,18 @@ int shm_read(int id, unsigned int offset, void* buffer, unsigned int length) {
 }
 
 int shm_write(int id, unsigned int offset, const void* buffer, unsigned int length) {
+    shm_object_t* o = shm_get(id);
+    if (o && (o->seals & SHM_SEAL_WRITE)) return -EPERM;
     return shm_copy(id, offset, (unsigned char*)buffer, length, 1);
 }
 
-static shm_map_t* shm_free_record(void) {
-    for (int i = 0; i < SHM_MAX_MAPS; i++) {
-        if (!g_maps[i].space) return &g_maps[i];
-    }
-    return (void*)0;
+/* The index of a free mapping record (the table grows), or -1. */
+static int shm_free_record(void) {
+    int i = 0;
+    while (i < g_map_count && g_maps[i].space) i++;
+    if (i == g_map_count && !shm_grow((void**)&g_maps, &g_map_count, SHM_FIRST_MAPS, sizeof(shm_map_t)))
+        return -1;
+    return i;
 }
 
 int shm_map(paging_space_t* space, int id, unsigned int address, unsigned int offset,
@@ -287,14 +405,21 @@ int shm_map(paging_space_t* space, int id, unsigned int address, unsigned int of
     unsigned int first = offset / SHM_PAGE;
     unsigned int pages = length / SHM_PAGE + (length % SHM_PAGE ? 1u : 0u);
     if (first > o->page_count || pages > o->page_count - first) return -ENXIO;
-    shm_map_t* record = shm_free_record();
-    if (!record) return -ENOMEM;
-    if (paging_map_user_frames(space, address, o->frames + first, pages, writable) != 0) return -ENOMEM;
+    if (writable && o->read_only) return -EACCES;
+    if (writable && (o->seals & SHM_SEAL_WRITE)) return -EPERM;
+    int slot = shm_free_record();
+    if (slot < 0) return -ENOMEM;
+    o = shm_get(id);   /* the object table did not move, but be plain about it */
+    int mapped = o->user_pages ? paging_map_user_pfns(space, address, o->frames + first, pages, writable)
+                               : paging_map_user_frames(space, address, o->frames + first, pages, writable);
+    if (mapped != 0) return -ENOMEM;
+    shm_map_t* record = &g_maps[slot];
     record->space = space;
     record->start = address;
     record->end = address + pages * SHM_PAGE;
     record->first_page = first;
     record->id = id;
+    record->may_write = writable;
     o->maps++;
     return 0;
 }
@@ -309,7 +434,7 @@ static void shm_drop_record(shm_map_t* m) {
 
 void shm_space_unmapped(paging_space_t* space, unsigned int start, unsigned int end) {
     if (!g_maps) return;
-    for (int i = 0; i < SHM_MAX_MAPS; i++) {
+    for (int i = 0; i < g_map_count; i++) {
         shm_map_t* m = &g_maps[i];
         if (m->space != space || m->end <= start || m->start >= end) continue;
         if (start <= m->start && end >= m->end) {
@@ -320,8 +445,10 @@ void shm_space_unmapped(paging_space_t* space, unsigned int start, unsigned int 
         } else if (end >= m->end) {              /* the back went */
             m->end = start;
         } else {                                 /* a hole in the middle */
-            shm_map_t* tail = shm_free_record();
-            if (!tail) continue;   /* keep the whole record: the object just lives longer */
+            int t = shm_free_record();           /* may move the table */
+            if (t < 0) continue;   /* keep the whole record: the object just lives longer */
+            m = &g_maps[i];
+            shm_map_t* tail = &g_maps[t];
             *tail = *m;
             tail->first_page += (end - m->start) / SHM_PAGE;
             tail->start = end;
@@ -333,20 +460,21 @@ void shm_space_unmapped(paging_space_t* space, unsigned int start, unsigned int 
 
 void shm_space_destroyed(paging_space_t* space) {
     if (!g_maps) return;
-    for (int i = 0; i < SHM_MAX_MAPS; i++) {
+    for (int i = 0; i < g_map_count; i++) {
         if (g_maps[i].space == space) shm_drop_record(&g_maps[i]);
     }
 }
 
 int shm_space_cloned(paging_space_t* src, paging_space_t* dst) {
     if (!g_maps) return 0;
-    for (int i = 0; i < SHM_MAX_MAPS; i++) {
+    int count = g_map_count;   /* records added below are dst's */
+    for (int i = 0; i < count; i++) {
         if (g_maps[i].space != src) continue;
-        shm_map_t* copy = shm_free_record();
-        if (!copy) return -ENOMEM;   /* the caller destroys dst, dropping its copies */
-        *copy = g_maps[i];
-        copy->space = dst;
-        g_objects[copy->id].maps++;
+        int c = shm_free_record();
+        if (c < 0) return -ENOMEM;   /* the caller destroys dst, dropping its copies */
+        g_maps[c] = g_maps[i];
+        g_maps[c].space = dst;
+        g_objects[g_maps[c].id].maps++;
     }
     return 0;
 }

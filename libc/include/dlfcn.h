@@ -7,6 +7,7 @@ extern "C" {
 
 #define RTLD_LAZY   1
 #define RTLD_NOW    2
+#define RTLD_NOLOAD 4   /* only return a library that is already loaded */
 #define RTLD_GLOBAL 0x100
 #define RTLD_LOCAL  0
 

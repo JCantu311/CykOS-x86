@@ -20,8 +20,16 @@ static const char* const g_c_locale[_NL_ITEM_COUNT] = {
     [YESEXPR] = "^[yY]", [NOEXPR] = "^[nN]", [CRNCYSTR] = "-",
 };
 
-char* nl_langinfo(nl_item item) {
-    if (item == CODESET) return (char*)(__cykos_ctype_utf8 ? "UTF-8" : "ANSI_X3.4-1968");
+static char* lookup(nl_item item, int utf8) {
+    if (item == CODESET) return (char*)(utf8 ? "UTF-8" : "ANSI_X3.4-1968");
     if (item < 0 || item >= _NL_ITEM_COUNT || !g_c_locale[item]) return (char*)"";
     return (char*)g_c_locale[item];
+}
+
+char* nl_langinfo(nl_item item) {
+    return lookup(item, __cykos_ctype_is_utf8());
+}
+
+char* nl_langinfo_l(nl_item item, locale_t locale) {
+    return lookup(item, __cykos_locale_is_utf8(locale));
 }

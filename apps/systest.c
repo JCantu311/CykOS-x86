@@ -1,6 +1,7 @@
 /* systest: kernel and libc regression checks. Installed to /USR/BIN/TESTS.
  * Prints one PASS/FAIL line per check and "systest: N failed" at the end. */
 #include <fcntl.h>
+#include <sys/file.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,7 @@
 #include <math.h>
 #include <ctype.h>
 #include <locale.h>
+#include <langinfo.h>
 #include <wchar.h>
 #include <wctype.h>
 #include <uchar.h>
@@ -24,6 +26,10 @@
 #include <fenv.h>
 #include <pthread.h>
 #include <sys/ucontext.h>
+#include <sys/eventfd.h>
+#include <sys/epoll.h>
+#include <poll.h>
+#include <time.h>
 
 static int g_failed;
 static volatile sig_atomic_t g_signal_seen;
@@ -115,7 +121,190 @@ static void test_signals(void) {
     int sent = pthread_kill(pthread_self(), SIGUSR2) == 0;
     check(sent && g_thread_signal_seen == SIGUSR2,
           "pthread_kill delivers to the calling thread");
+
+    /* Programs set only the POSIX fields; the rest of the structure may
+     * hold whatever was on the stack (sa_restorer included). */
+    memset(&action, 0xA5, sizeof(action));
+    action.sa_handler = test_signal_handler;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    g_signal_seen = 0;
+    ok = sigaction(SIGUSR1, &action, NULL) == 0 && raise(SIGUSR1) == 0 &&
+         g_signal_seen == SIGUSR1;
+    check(ok, "sigaction ignores an uninitialized sa_restorer");
     sigaction(SIGUSR1, &old_action, NULL);
+}
+
+static int set_lock(int fd, int cmd, short type, off_t start, off_t length) {
+    struct flock lock;
+    memset(&lock, 0, sizeof(lock));
+    lock.l_type = type;
+    lock.l_whence = SEEK_SET;
+    lock.l_start = start;
+    lock.l_len = length;
+    return fcntl(fd, cmd, &lock);
+}
+
+/* POSIX record locks between two processes. The parent write-locks bytes
+ * 0-49 and read-locks 80-89; the child checks that it cannot take those
+ * bytes, sees the parent as their owner, can share the read lock, and that
+ * F_SETLKW waits until the parent's close() releases its locks. */
+static void test_record_locks(void) {
+    int fd = open("/TMP/SYSTEST.LCK", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    char data[100];
+    memset(data, 'L', sizeof(data));
+    int ready[2];
+    int ok = fd >= 0 && write(fd, data, sizeof(data)) == (int)sizeof(data) && pipe(ready) == 0 &&
+             set_lock(fd, F_SETLK, F_WRLCK, 0, 50) == 0 &&
+             set_lock(fd, F_SETLK, F_RDLCK, 80, 10) == 0;
+    if (!ok) {
+        check(0, "record locks: fcntl F_SETLK takes locks");
+        if (fd >= 0) close(fd);
+        return;
+    }
+    pid_t parent = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        int failed = 0;
+        int cfd = open("/TMP/SYSTEST.LCK", O_RDWR);
+        errno = 0;
+        if (cfd < 0 || set_lock(cfd, F_SETLK, F_WRLCK, 10, 10) != -1 || errno != EAGAIN) failed |= 1;
+        struct flock query;
+        memset(&query, 0, sizeof(query));
+        query.l_type = F_WRLCK;
+        query.l_whence = SEEK_SET;
+        query.l_start = 10;
+        query.l_len = 10;
+        if (fcntl(cfd, F_GETLK, &query) != 0 || query.l_type != F_WRLCK || query.l_pid != parent ||
+            query.l_start != 0 || query.l_len != 50) failed |= 2;
+        if (set_lock(cfd, F_SETLK, F_WRLCK, 60, 10) != 0) failed |= 4;    /* free bytes */
+        if (set_lock(cfd, F_SETLK, F_RDLCK, 85, 1) != 0) failed |= 8;     /* shared read */
+        errno = 0;
+        if (set_lock(cfd, F_SETLK, F_WRLCK, 85, 1) != -1 || errno != EAGAIN) failed |= 16;
+        (void)write(ready[1], "r", 1);
+        if (set_lock(cfd, F_SETLKW, F_WRLCK, 0, 10) != 0) failed |= 32;  /* waits for close */
+        close(cfd);
+        _exit(failed);
+    }
+    char c = 0;
+    ok = child > 0 && read(ready[0], &c, 1) == 1;
+    struct flock query;
+    memset(&query, 0, sizeof(query));
+    query.l_type = F_RDLCK;
+    query.l_whence = SEEK_SET;
+    query.l_start = 60;
+    query.l_len = 1;
+    ok = ok && fcntl(fd, F_GETLK, &query) == 0 && query.l_type == F_WRLCK && query.l_pid == child;
+    struct timespec pause = { 0, 200 * 1000 * 1000 };
+    nanosleep(&pause, NULL);
+    close(fd);                                 /* releases the parent's locks */
+    int status = -1;
+    ok = ok && waitpid(child, &status, 0) == child && WIFEXITED(status);
+    if (ok && WEXITSTATUS(status) != 0) {
+        printf("  record locks: child checks failed (mask %d)\n", WEXITSTATUS(status));
+        ok = 0;
+    }
+    close(ready[0]);
+    close(ready[1]);
+    unlink("/TMP/SYSTEST.LCK");
+    check(ok, "record locks: F_SETLK, F_GETLK, shared read locks, F_SETLKW, release on close");
+}
+
+/* dup and fork copy a descriptor's open file description, so the copies
+ * share one file offset (POSIX): output from both ends up in sequence. */
+static void test_shared_offsets(void) {
+    int fd = open("/TMP/SYSTEST.OFS", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int copy = fd >= 0 ? dup(fd) : -1;
+    int ok = copy >= 0 && write(fd, "ab", 2) == 2 && write(copy, "cd", 2) == 2 &&
+             lseek(fd, 0, SEEK_CUR) == 4 && lseek(copy, 0, SEEK_CUR) == 4;
+    pid_t child = ok ? fork() : -1;
+    if (child == 0) _exit(write(fd, "ef", 2) == 2 ? 0 : 1);
+    int status = -1;
+    ok = ok && child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0 && lseek(copy, 0, SEEK_CUR) == 6 && write(fd, "gh", 2) == 2;
+    char text[16] = { 0 };
+    int other = open("/TMP/SYSTEST.OFS", O_RDONLY);
+    ok = ok && other >= 0 && read(other, text, sizeof(text) - 1) == 8 && strcmp(text, "abcdefgh") == 0 &&
+         lseek(other, 0, SEEK_CUR) == 8 && lseek(copy, 0, SEEK_CUR) == 8;
+    /* A separate open() has its own offset. */
+    ok = ok && lseek(other, 2, SEEK_SET) == 2 && lseek(fd, 0, SEEK_CUR) == 8;
+    if (other >= 0) close(other);
+    if (copy >= 0) close(copy);
+    if (fd >= 0) close(fd);
+    unlink("/TMP/SYSTEST.OFS");
+    check(ok, "dup and fork share a file offset; open() gets its own");
+}
+
+/* F_SETFL on one descriptor changes the status flags of its copies (one
+ * open file description), not those of a separate open(). */
+static void test_shared_status_flags(void) {
+    int p[2] = { -1, -1 };
+    int ok = pipe(p) == 0;
+    int copy = ok ? dup(p[0]) : -1;
+    ok = ok && copy >= 0 && fcntl(p[0], F_SETFL, fcntl(p[0], F_GETFL) | O_NONBLOCK) == 0 &&
+         (fcntl(copy, F_GETFL) & O_NONBLOCK) != 0;
+    char c;
+    ok = ok && read(copy, &c, 1) == -1 && errno == EAGAIN;
+    pid_t child = ok ? fork() : -1;
+    if (child == 0) _exit(fcntl(p[0], F_SETFL, 0) == 0 ? 0 : 1);
+    int status = -1;
+    ok = ok && child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0 && (fcntl(copy, F_GETFL) & O_NONBLOCK) == 0;
+    int fd = open("/TMP/SYSTEST.FL", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int fcopy = fd >= 0 ? dup(fd) : -1;
+    int other = fd >= 0 ? open("/TMP/SYSTEST.FL", O_RDWR) : -1;
+    ok = ok && fcopy >= 0 && other >= 0 && fcntl(fd, F_SETFL, O_APPEND) == 0 &&
+         (fcntl(fcopy, F_GETFL) & O_APPEND) != 0 && (fcntl(other, F_GETFL) & O_APPEND) == 0 &&
+         (fcntl(fcopy, F_GETFL) & O_ACCMODE) == O_RDWR;
+    if (other >= 0) close(other);
+    if (fcopy >= 0) close(fcopy);
+    if (fd >= 0) close(fd);
+    unlink("/TMP/SYSTEST.FL");
+    if (copy >= 0) close(copy);
+    if (p[0] >= 0) { close(p[0]); close(p[1]); }
+    check(ok, "F_SETFL reaches dup and fork copies, not another open()");
+}
+
+/* flock(): whole-file locks owned by the open file description. */
+static void test_flock(void) {
+    int fd = open("/TMP/SYSTEST.FLK", O_RDWR | O_CREAT | O_TRUNC, 0644);
+    int other = fd >= 0 ? open("/TMP/SYSTEST.FLK", O_RDWR) : -1;
+    int copy = fd >= 0 ? dup(fd) : -1;
+    int ok = other >= 0 && copy >= 0 && flock(fd, LOCK_EX) == 0;
+    errno = 0;
+    ok = ok && flock(other, LOCK_SH | LOCK_NB) == -1 && errno == EWOULDBLOCK;   /* separate open() */
+    ok = ok && flock(copy, LOCK_SH | LOCK_NB) == 0;          /* same description: converts it */
+    ok = ok && flock(other, LOCK_SH | LOCK_NB) == 0;         /* two shared locks */
+    ok = ok && set_lock(other, F_SETLK, F_WRLCK, 0, 0) == 0; /* fcntl locks are separate */
+    errno = 0;
+    ok = ok && flock(fd, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK;
+    ok = ok && flock(other, LOCK_UN) == 0 && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    /* A forked child shares the description, so its lock is the parent's. */
+    pid_t child = ok ? fork() : -1;
+    if (child == 0) {
+        int failed = 0;
+        int mine = open("/TMP/SYSTEST.FLK", O_RDONLY);
+        if (flock(copy, LOCK_EX | LOCK_NB) != 0) failed |= 1;
+        errno = 0;
+        if (mine < 0 || flock(mine, LOCK_SH | LOCK_NB) != -1 || errno != EWOULDBLOCK) failed |= 2;
+        close(copy);
+        close(fd);
+        if (flock(mine, LOCK_SH) != 0) failed |= 4;          /* waits for the parent's last copy */
+        _exit(failed);
+    }
+    struct timespec pause = { 0, 200 * 1000 * 1000 };
+    if (ok) nanosleep(&pause, NULL);
+    close(copy);                     /* the lock stays: `fd` shares the description */
+    close(fd);                       /* the last copy: releases it */
+    int status = -1;
+    ok = ok && waitpid(child, &status, 0) == child && WIFEXITED(status);
+    if (ok && WEXITSTATUS(status) != 0) {
+        printf("  flock: child checks failed (mask %d)\n", WEXITSTATUS(status));
+        ok = 0;
+    }
+    if (other >= 0) close(other);
+    unlink("/TMP/SYSTEST.FLK");
+    check(ok, "flock: shared and exclusive locks, per open file description, released on last close");
 }
 
 static unsigned int ticks_ms(void) {
@@ -141,6 +330,35 @@ static void test_fstat(void) {
     check(ok, "fstat(file) matches stat(path)");
     close(fd);
     unlink("/TMP/SYSTEST.STA");
+}
+
+/* The console stdio has no descriptor slot of its own; copies of it (dup,
+ * dup2, F_DUPFD) must still reach the console, also after stdout itself has
+ * been redirected, as programs that save and restore stdout do. */
+static void test_console_dup(void) {
+    int saved = dup(1);
+    int cloexec = fcntl(1, F_DUPFD_CLOEXEC, 10);
+    struct stat st;
+    int ok = saved >= 3 && cloexec >= 10 && (fcntl(cloexec, F_GETFD) & FD_CLOEXEC) &&
+             write(saved, "", 0) == 0 && fstat(saved, &st) == 0 && S_ISCHR(st.st_mode) &&
+             lseek(saved, 0, SEEK_CUR) == -1 && errno == ESPIPE;
+    int fd = open("/TMP/SYSTEST.DUP", O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (ok && fd >= 0 && dup2(fd, 1) == 1) {
+        int a = write(1, "file", 4) == 4;              /* goes to the file */
+        int b = write(saved, "\r", 1) == 1;            /* still the console */
+        ok = a && b && dup2(saved, 1) == 1;             /* stdout back on the console */
+    } else ok = 0;
+    if (fd >= 0) close(fd);
+    struct stat f;
+    ok = ok && stat("/TMP/SYSTEST.DUP", &f) == 0 && f.st_size == 4;
+    ok = ok && dup2(2, 2) == 2 && isatty(saved) == isatty(2);
+    if (saved >= 0) close(saved);
+    if (cloexec >= 0) close(cloexec);
+    unlink("/TMP/SYSTEST.DUP");
+    check(ok, "dup, dup2 and F_DUPFD_CLOEXEC of console stdout");
+    check(fabs(j0(1.0) - 0.76519768655796661) < 1e-14 && fabs(y1(2.0) - -0.10703243154093754) < 1e-14 &&
+          fabs(jn(3, 2.5) - 0.21660039103911352) < 1e-14 && fabs(yn(2, 30.0) - 0.12292410306411385) < 1e-14,
+          "Bessel functions j0, y1, jn, yn");
 }
 
 /* Chunked writes cost time proportional to the data, and files may exceed
@@ -427,6 +645,42 @@ static int cmp_int(const void* a, const void* b) {
 }
 
 /* Formatted I/O and number parsing in libc. */
+/* strftime: every conversion, the GNU flags, and 0 for a buffer too small. */
+static void test_strftime(void) {
+    struct tm tm;
+    memset(&tm, 0, sizeof(tm));
+    tm.tm_year = 126, tm.tm_mon = 11, tm.tm_mday = 10, tm.tm_hour = 8, tm.tm_min = 38, tm.tm_sec = 5;
+    tm.tm_wday = 4, tm.tm_yday = 343;
+    static const char* const cases[][2] = {
+        { "%A, %d %B %Y", "Thursday, 10 December 2026" },
+        { "%c", "Thu Dec 10 08:38:05 2026" },
+        { "%D|%F|%r|%R|%T|%x|%X", "12/10/26|2026-12-10|08:38:05 AM|08:38|08:38:05|12/10/26|08:38:05" },
+        { "%j %U %W %V %G %g %u %w", "344 49 49 50 2026 26 4 4" },
+        { "%-d %_m %^a %10A| %I %l %p %P %C %y %z", "10 12 THU   Thursday| 08  8 AM am 20 26 +0000" },
+        { "%Ex %Oy %e %k %%", "12/10/26 26 10  8 %" },
+        { "%s", "1796891885" },
+    };
+    char buf[128];
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t n = strftime(buf, sizeof(buf), cases[i][0], &tm);
+        if (n != strlen(cases[i][1]) || strcmp(buf, cases[i][1])) {
+            printf("  strftime \"%s\" gave \"%s\"\n", cases[i][0], buf);
+            bad = 1;
+        }
+    }
+    check(!bad, "strftime conversions");
+    check(strftime(buf, 5, "%A", &tm) == 0, "strftime returns 0 when the result does not fit");
+    struct tm j;
+    memset(&j, 0, sizeof(j));
+    j.tm_year = 121, j.tm_mday = 1, j.tm_wday = 5; /* 2021-01-01 is in 2020's week 53 */
+    strftime(buf, sizeof(buf), "%G-W%V-%u", &j);
+    check(!strcmp(buf, "2020-W53-5"), "strftime ISO week at the start of a year");
+    j.tm_year = 124, j.tm_mon = 11, j.tm_mday = 30, j.tm_yday = 364, j.tm_wday = 1; /* 2024-12-30 */
+    strftime(buf, sizeof(buf), "%G-W%V-%u", &j);
+    check(!strcmp(buf, "2025-W01-1"), "strftime ISO week at the end of a year");
+}
+
 static void test_libc_formatting(void) {
     char buf[128];
     snprintf(buf, sizeof(buf), "%.3f|%e|%g|%g|%a|%+08.2f|%lld|%#x|%5.1s|", 3.14159, 12345.678,
@@ -711,6 +965,47 @@ static void test_mprotect(void) {
 }
 
 /* UTF-8 multibyte conversion and the locale that selects it. */
+/* A read-only file mapping comes from the kernel's file cache: its pages
+ * are sealed (no write access, even through mprotect), and a change to the
+ * file drops the cached copy, so a new mapping sees the new contents. */
+static int write_pattern(const char* path, unsigned char* data, unsigned int size, unsigned char seed) {
+    for (unsigned int i = 0; i < size; i++) data[i] = (unsigned char)(i * 7u + seed);
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) return 0;
+    int ok = write(fd, data, size) == (ssize_t)size;
+    return close(fd) == 0 && ok;
+}
+
+static void test_mmap_file(void) {
+    static unsigned char data[3 * 4096 + 100];
+    const char* path = "/TMP/SYSTEST.MAP";
+    int ok = write_pattern(path, data, sizeof(data), 1);
+    int fd = ok ? open(path, O_RDONLY) : -1;
+    unsigned char* p = fd >= 0 ? mmap(NULL, sizeof(data), PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    ok = p != MAP_FAILED && !memcmp(p, data, sizeof(data));
+    check(ok, "read-only file mmap shows the file");
+    errno = 0;
+    int sealed = p != MAP_FAILED && mprotect(p, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+    check(sealed, "read-only file mmap comes from the sealed file cache");
+    if (p != MAP_FAILED) munmap(p, sizeof(data));
+    if (fd >= 0) close(fd);
+
+    /* Rewriting the file, then writing into it in place, drops the cache. */
+    ok = write_pattern(path, data, sizeof(data), 2);
+    fd = ok ? open(path, O_RDWR) : -1;
+    p = fd >= 0 ? mmap(NULL, sizeof(data), PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    ok = p != MAP_FAILED && !memcmp(p, data, sizeof(data));
+    if (p != MAP_FAILED) munmap(p, sizeof(data));
+    ok = ok && lseek(fd, 4096, SEEK_SET) == 4096 && write(fd, "CYKOS", 5) == 5;
+    memcpy(data + 4096, "CYKOS", 5);
+    p = fd >= 0 ? mmap(NULL, sizeof(data), PROT_READ, MAP_PRIVATE, fd, 0) : MAP_FAILED;
+    ok = ok && p != MAP_FAILED && !memcmp(p, data, sizeof(data));
+    if (p != MAP_FAILED) munmap(p, sizeof(data));
+    if (fd >= 0) close(fd);
+    check(ok, "file mmap sees a rewritten and an updated file");
+    unlink(path);
+}
+
 static void test_wide_chars(void) {
     const char* utf8 = "caf\xc3\xa9 \xe4\xb8\x96\xf0\x9f\x98\x80";
     wchar_t wbuf[16];
@@ -739,6 +1034,32 @@ static void test_wide_chars(void) {
           MB_CUR_MAX == 1, "UTF-8 locale: mbrtowc, wcrtomb, %ls, swprintf, wctype");
 }
 
+/* POSIX locale objects: uselocale() changes the calling thread's locale
+ * without touching the global one. */
+static void test_locale_objects(void) {
+    locale_t utf8 = newlocale(LC_ALL_MASK, "C.UTF-8", (locale_t)0);
+    int created = utf8 != (locale_t)0;
+    int bad_name = newlocale(LC_ALL_MASK, "xx_XX.LATIN1", (locale_t)0) == (locale_t)0 && errno == ENOENT;
+    locale_t previous = uselocale(utf8);
+    int was_global = previous == LC_GLOBAL_LOCALE;
+    int switched = MB_CUR_MAX == 4 && strcmp(nl_langinfo(CODESET), "UTF-8") == 0;
+    int query = uselocale((locale_t)0) == utf8;
+    wchar_t wc = 0;
+    mbstate_t st = {0, 0};
+    int decodes = mbrtowc(&wc, "\xc3\xa9", 2, &st) == 2 && wc == 0xE9;
+    uselocale(LC_GLOBAL_LOCALE);
+    int restored = MB_CUR_MAX == 1 && strcmp(nl_langinfo(CODESET), "UTF-8") != 0;
+    /* Changing only LC_CTYPE of a copy leaves the original alone. */
+    locale_t copy = duplocale(utf8);
+    locale_t c_ctype = newlocale(LC_CTYPE_MASK, "C", copy);
+    int partial = c_ctype == copy && strcmp(nl_langinfo_l(CODESET, c_ctype), "UTF-8") != 0 &&
+                  strcmp(nl_langinfo_l(CODESET, utf8), "UTF-8") == 0;
+    freelocale(c_ctype);
+    freelocale(utf8);
+    check(created && bad_name && was_global && switched && query && decodes && restored && partial,
+          "locale objects: newlocale, uselocale, duplocale, nl_langinfo_l");
+}
+
 static int g_exit_order[64];
 static int g_exit_count;
 static void exit_a(void* arg) { g_exit_order[g_exit_count++] = (int)(intptr_t)arg; }
@@ -747,7 +1068,7 @@ static void exit_b(void) { g_exit_order[g_exit_count++] = 3; }
 /* FD_CLOEXEC: a child's execve closes flagged descriptors (git waits on
  * such a pipe to learn that its child started). */
 static void test_cloexec(void) {
-    int p[2];
+    int p[2] = { -1, -1 };
     int ok = pipe2(p, O_CLOEXEC) == 0 && fcntl(p[1], F_GETFD) == FD_CLOEXEC;
     int d = ok ? dup(p[1]) : -1;
     ok = ok && d >= 0 && fcntl(d, F_GETFD) == 0;
@@ -819,6 +1140,87 @@ static void test_libc_additions(void) {
     check(getppid() >= 1, "getppid");
 }
 
+static void test_eventfd_epoll(void) {
+    eventfd_t v = 0;
+    int e = eventfd(3, EFD_NONBLOCK);
+    check(e >= 0 && eventfd_write(e, 4) == 0 && eventfd_read(e, &v) == 0 && v == 7,
+          "eventfd adds writes and read returns the sum");
+    errno = 0;
+    check(eventfd_read(e, &v) == -1 && errno == EAGAIN, "empty non-blocking eventfd gives EAGAIN");
+    close(e);
+
+    e = eventfd(2, EFD_SEMAPHORE);
+    int ok = e >= 0 && eventfd_read(e, &v) == 0 && v == 1 && eventfd_read(e, &v) == 0 && v == 1;
+    struct pollfd pfd = { e, POLLIN, 0 };
+    check(ok && poll(&pfd, 1, 0) == 0, "EFD_SEMAPHORE reads count down by one");
+    pid_t child = fork();
+    if (child == 0) {
+        usleep(50000);
+        _exit(eventfd_write(e, 5) == 0 ? 0 : 1);
+    }
+    int status = -1;
+    ok = child > 0 && eventfd_read(e, &v) == 0 && v == 1;
+    ok = child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) &&
+         WEXITSTATUS(status) == 0 && ok;
+    check(ok, "blocking eventfd read wakes on a forked child's write");
+    close(e);
+
+    int ep = epoll_create1(EPOLL_CLOEXEC);
+    int fds[2];
+    e = eventfd(0, EFD_NONBLOCK);
+    ok = ep >= 0 && e >= 0 && pipe(fds) == 0;
+    struct epoll_event ev = { EPOLLIN, { .u64 = 0x1122334455667788ull } }, out[4];
+    ok = ok && epoll_ctl(ep, EPOLL_CTL_ADD, e, &ev) == 0;
+    ev.events = EPOLLIN | EPOLLET;
+    ev.data.fd = fds[0];
+    ok = ok && epoll_ctl(ep, EPOLL_CTL_ADD, fds[0], &ev) == 0;
+    errno = 0;
+    check(ok && epoll_ctl(ep, EPOLL_CTL_ADD, e, &ev) == -1 && errno == EEXIST, "epoll_ctl adds, refuses duplicates");
+    check(epoll_wait(ep, out, 4, 0) == 0, "epoll_wait with nothing ready returns 0");
+    unsigned int t0;
+    struct timespec a, b;
+    clock_gettime(CLOCK_MONOTONIC, &a);
+    int n = epoll_wait(ep, out, 4, 60);
+    clock_gettime(CLOCK_MONOTONIC, &b);
+    t0 = (unsigned int)((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000);
+    check(n == 0 && t0 >= 50, "epoll_wait times out");
+    eventfd_write(e, 1);
+    n = epoll_wait(ep, out, 4, 1000);
+    check(n == 1 && out[0].events == EPOLLIN && out[0].data.u64 == 0x1122334455667788ull,
+          "epoll_wait reports a ready eventfd with its data");
+    check(epoll_wait(ep, out, 4, 0) == 1, "level-triggered entries are reported again");
+    eventfd_read(e, &v);
+    write(fds[1], "x", 1);
+    n = epoll_wait(ep, out, 4, 0);
+    ok = n == 1 && out[0].data.fd == fds[0] && epoll_wait(ep, out, 4, 0) == 0;
+    check(ok, "edge-triggered entries are reported once per change");
+    pfd.fd = ep; pfd.events = POLLIN; pfd.revents = 0;
+    ok = poll(&pfd, 1, 0) == 0;
+    eventfd_write(e, 1);
+    check(ok && poll(&pfd, 1, 0) == 1, "poll reports an epoll descriptor with ready entries");
+    eventfd_read(e, &v);
+    ev.events = EPOLLIN | EPOLLONESHOT;
+    ok = epoll_ctl(ep, EPOLL_CTL_DEL, fds[0], 0) == 0 && epoll_ctl(ep, EPOLL_CTL_ADD, fds[0], &ev) == 0 &&
+         epoll_wait(ep, out, 4, 0) == 1 && epoll_wait(ep, out, 4, 0) == 0 &&
+         epoll_ctl(ep, EPOLL_CTL_MOD, fds[0], &ev) == 0 && epoll_wait(ep, out, 4, 0) == 1;
+    check(ok, "EPOLLONESHOT disarms until EPOLL_CTL_MOD");
+    close(fds[0]);
+    close(fds[1]);
+    check(epoll_wait(ep, out, 4, 0) == 0, "closed descriptors leave the set");
+    int many = 0;
+    int extra[40];
+    for (int i = 0; i < 40; i++) {
+        extra[i] = eventfd(1, 0);
+        struct epoll_event x = { EPOLLIN, { .fd = extra[i] } };
+        if (extra[i] >= 0 && epoll_ctl(ep, EPOLL_CTL_ADD, extra[i], &x) == 0) many++;
+    }
+    struct epoll_event big[64];
+    check(many == 40 && epoll_wait(ep, big, 64, 0) == 40, "an epoll set grows past its first allocation");
+    for (int i = 0; i < 40; i++) close(extra[i]);
+    close(e);
+    close(ep);
+}
+
 static void test_shell(void) {
     int status = system("echo hello > /TMP/SYSTEST.SH && exit 3");
     char buf[32];
@@ -839,6 +1241,7 @@ int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
     printf("systest: kernel and libc regression checks\n");
     test_fstat();
+    test_console_dup();
     test_file_writes();
     test_directory_growth();
     test_mmap_reuse();
@@ -849,6 +1252,7 @@ int main(void) {
     test_fpu_isolation();
     test_malloc();
     test_libc_formatting();
+    test_strftime();
     test_errno();
     test_rename();
     test_truncate();
@@ -856,13 +1260,20 @@ int main(void) {
     test_math();
     test_math_c99();
     test_wide_chars();
+    test_locale_objects();
     test_libc_additions();
     test_cloexec();
     test_fenv();
     test_long_path();
     test_dev_random();
     test_mprotect();
+    test_mmap_file();
     test_signals();
+    test_record_locks();
+    test_shared_offsets();
+    test_shared_status_flags();
+    test_flock();
+    test_eventfd_epoll();
     test_shell();
     printf("systest: %d failed\n", g_failed);
     return g_failed ? 1 : 0;

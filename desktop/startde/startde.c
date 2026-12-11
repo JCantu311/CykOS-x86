@@ -7,7 +7,9 @@
  * The session's settings are in /etc/cykde/session.conf:
  *   mode = 6                 display mode 4-9 (6 is 1024x768, 9 the display's
  *                            own size)
- *   wallpaper = PATH         background image
+ *   wallpaper = VALUE        background pattern (pattern:NAME), the logo on
+ *                            a pattern (logo:NAME), colour
+ *                            (#RRGGBB) or image (default cykde)
  *   start_at_boot = no       whether "startde --boot" starts the desktop
  *   autostart = COMMAND      a program to start with the session (repeatable)
  *
@@ -27,7 +29,7 @@
 #define MAX_AUTOSTART 16
 
 static char mode[8] = "6";
-static char wallpaper[192] = "/usr/share/wallpapers/default.jpg";
+static char wallpaper[192] = "cykde";
 static int start_at_boot;
 static char autostart[MAX_AUTOSTART][192];
 static int autostart_count;

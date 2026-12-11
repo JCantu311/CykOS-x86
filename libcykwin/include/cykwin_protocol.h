@@ -59,6 +59,11 @@ enum {
     CYKWIN_REQ_SUBSCRIBE,       /* window list events (taskbars) */
     CYKWIN_REQ_WINDOW_ACTION,   /* act on any window by serial (taskbars) */
     CYKWIN_REQ_SET_WALLPAPER,   /* settings programs */
+    CYKWIN_REQ_SET_CLIPBOARD,   /* with one memfd */
+    CYKWIN_REQ_GET_CLIPBOARD,   /* with one memfd; answered by CLIPBOARD */
+    CYKWIN_REQ_SET_MENU,        /* with one memfd: the window's commands for the bar */
+    CYKWIN_REQ_GET_MENU,        /* with one memfd; answered by MENU (bars) */
+    CYKWIN_REQ_MENU_ACTIVATE,   /* run a window's command by serial (bars) */
 };
 
 /* Window flags (CREATE). */
@@ -67,7 +72,10 @@ enum {
 #define CYKWIN_WINDOW_NO_FOCUS    0x4u /* never takes the keyboard */
 #define CYKWIN_WINDOW_FIXED_SIZE  0x8u /* the user cannot resize or maximise it */
 #define CYKWIN_WINDOW_DOCK       0x10u /* a panel: undecorated, above normal windows,
-                                          its area kept free of maximised windows */
+                                          its area kept free of maximised windows;
+                                          gets a CYK_KEY_LEFTMETA press when the user
+                                          asks for the main menu (Super alone,
+                                          Ctrl+Esc) */
 #define CYKWIN_WINDOW_POPUP      0x20u /* a menu: undecorated, on top; gets CLOSE when
                                           the user clicks outside it */
 
@@ -174,6 +182,58 @@ typedef struct {
     char path[192];
 } cykwin_req_set_wallpaper_t;
 
+/* The clipboard: UTF-8 text the server keeps for every program. SET_CLIPBOARD
+ * passes a memfd whose first `length` bytes are the text (length 0 empties
+ * it). GET_CLIPBOARD passes a memfd the server resizes to the text's length
+ * and fills; the CLIPBOARD event answers with the length. */
+#define CYKWIN_CLIPBOARD_MAX (16u << 20)
+
+typedef struct {
+    cykwin_header_t h;
+    uint32_t length;
+} cykwin_req_set_clipboard_t;
+
+typedef struct {
+    cykwin_header_t h;
+    uint32_t serial;
+} cykwin_req_get_clipboard_t;
+
+/* Application menus. A window may give the desktop's bar its commands,
+ * which the bar shows in its File, Edit and Settings tabs while the window
+ * has the focus; choosing one sends the owner MENU_COMMAND with the item.
+ *
+ * SET_MENU passes a memfd whose first `length` bytes are UTF-8 lines, one
+ * per item, of five fields separated by tabs:
+ *
+ *     menu  id  flags  label  shortcut
+ *
+ * menu is "File", "Edit" or "Settings" (others are kept but not shown);
+ * id is the decimal number MENU_COMMAND carries (non-zero); flags is a
+ * string of 'd' (disabled), 'c' (checked) and 's' (a separator: the other
+ * fields but menu are ignored), or "-" for none; shortcut is text shown on
+ * the right, such as "Ctrl+S", or empty. Length 0 removes the menu.
+ *
+ * Bars learn of changes from WINDOW_INFO's menu_version and fetch a menu
+ * with GET_MENU, which works like GET_CLIPBOARD. */
+#define CYKWIN_MENU_MAX (64u << 10)
+
+typedef struct {
+    cykwin_header_t h; /* window: the window whose menu this is */
+    uint32_t length;
+} cykwin_req_set_menu_t;
+
+typedef struct {
+    cykwin_header_t h;
+    uint32_t window_serial; /* from WINDOW_INFO */
+    uint32_t serial;        /* echoed in MENU */
+} cykwin_req_get_menu_t;
+
+typedef struct {
+    cykwin_header_t h;
+    uint32_t window_serial;
+    uint32_t item;          /* an id from the menu */
+} cykwin_req_menu_activate_t;
+
 /* ---- Events ------------------------------------------------------------ */
 
 enum {
@@ -187,6 +247,10 @@ enum {
     CYKWIN_EV_KEY,
     CYKWIN_EV_CAPTURE_DONE,
     CYKWIN_EV_WINDOW_INFO,
+    CYKWIN_EV_CLIPBOARD,
+    CYKWIN_EV_CLIPBOARD_CHANGED, /* another program set the clipboard (header only) */
+    CYKWIN_EV_MENU,              /* answers GET_MENU */
+    CYKWIN_EV_MENU_COMMAND,      /* the user chose an item of the window's menu */
 };
 
 typedef struct {
@@ -231,6 +295,7 @@ typedef struct {
     uint32_t state;    /* CYKWIN_STATE_* */
     uint32_t removed;
     char title[CYKWIN_TITLE_MAX];
+    uint32_t menu_version; /* changes when the window's menu does; 0: none */
 } cykwin_ev_window_info_t;
 
 typedef struct {
@@ -268,5 +333,24 @@ typedef struct {
     uint32_t serial;
     int32_t status;      /* 0 or a negative errno */
 } cykwin_ev_capture_done_t;
+
+typedef struct {
+    cykwin_header_t h;
+    uint32_t serial;     /* from GET_CLIPBOARD */
+    int32_t status;      /* 0 or a negative errno */
+    uint32_t length;     /* bytes of text written into the memfd */
+} cykwin_ev_clipboard_t;
+
+typedef struct {
+    cykwin_header_t h;
+    uint32_t serial;     /* from GET_MENU */
+    int32_t status;      /* 0 or a negative errno (-ENOENT: no such window) */
+    uint32_t length;     /* bytes written into the memfd */
+} cykwin_ev_menu_t;
+
+typedef struct {
+    cykwin_header_t h;   /* window: the window whose menu it was */
+    uint32_t item;
+} cykwin_ev_menu_command_t;
 
 #endif
