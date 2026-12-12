@@ -97,6 +97,14 @@ Then, in CykOS: `jsc file.js` or `jsc -e 'print(1+1)'`.
   `WebKitWebContext` is made. Certificates are checked against
   `/etc/ssl/ca-certificates.crt` (OpenSSL reads `SSL_CERT_FILE`, which the
   shell sets).
+- `0006`: view transitions (`document.startViewTransition()` and
+  cross-document `@view-transition`) are skipped when accelerated
+  compositing is off. A view transition switches the page to compositing
+  mode, and the non-composited renderer that CykOS uses aborts when it is
+  asked for graphics layers, which ended the web process on any page using
+  them (YouTube's watch pages). A skipped transition still runs the page's
+  update callback, so the page changes without the animation, as the
+  specification does for hidden documents.
 
 ## How WebKit is configured
 

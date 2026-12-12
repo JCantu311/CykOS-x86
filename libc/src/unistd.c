@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <limits.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <stdarg.h>
@@ -324,7 +325,7 @@ int execvp(const char* file, char* const argv[]) {
     for (const char* p = path_env; ; ) {
         const char* colon = strchr(p, ':');
         size_t dir_len = colon ? (size_t)(colon - p) : strlen(p);
-        char candidate[256];
+        char candidate[PATH_MAX];
         if (dir_len == 0) { candidate[0] = '.'; dir_len = 1; } else memcpy(candidate, p, dir_len);
         if (dir_len + 1 + file_len + 4 < sizeof(candidate)) {
             candidate[dir_len] = '/';
@@ -369,7 +370,7 @@ int execlp(const char* file, const char* arg, ...) {
 long pathconf(const char* path, int name) {
     (void)path;
     switch (name) {
-        case _PC_PATH_MAX: return 256;
+        case _PC_PATH_MAX: return PATH_MAX;
         case _PC_NAME_MAX: return 127;
         case _PC_PIPE_BUF: return 4096;
         default: return 256;

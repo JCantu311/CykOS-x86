@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <limits.h>
 
 #define MAX_ENV_VARS 64
 
@@ -216,28 +217,49 @@ char* mktemp(char* tmpl) {
     return tmpl;
 }
 
+/* CykOS has no symbolic links, so resolving "." and ".." by name gives the
+ * canonical path. Like POSIX, the result must exist and fit in PATH_MAX. */
 char* realpath(const char* path, char* resolved_path) {
-    if (!path || !path[0]) { errno = EINVAL; return (void*)0; }
-    char* out = resolved_path ? resolved_path : (char*)malloc(256);
-    if (!out) { errno = ENOMEM; return (void*)0; }
-
-    if (path[0] == '/') {
-        strncpy(out, path, 255);
-        out[255] = '\0';
-    } else {
-        char cwd[128];
-        if (!getcwd(cwd, sizeof(cwd))) {
-            if (!resolved_path) free(out);
-            return (void*)0;
-        }
-        size_t clen = strlen(cwd);
-        strncpy(out, cwd, 255);
-        out[255] = '\0';
-        if (clen > 1 && clen < 254) {
-            out[clen++] = '/';
-            out[clen] = '\0';
-        }
-        strncat(out, path, 255 - clen);
+    if (!path) { errno = EINVAL; return (void*)0; }
+    if (!path[0]) { errno = ENOENT; return (void*)0; }
+    char joined[2 * PATH_MAX];
+    size_t length = 0, path_length = strlen(path);
+    if (path[0] != '/') {
+        if (!getcwd(joined, PATH_MAX)) return (void*)0;
+        length = strlen(joined);
+        joined[length++] = '/';
     }
-    return out;
+    if (length + path_length >= sizeof(joined)) { errno = ENAMETOOLONG; return (void*)0; }
+    memcpy(joined + length, path, path_length + 1);
+    length += path_length;
+
+    char out[PATH_MAX];
+    size_t out_length = 1;
+    out[0] = '/';
+    for (size_t pos = 0; pos < length;) {
+        while (pos < length && joined[pos] == '/') pos++;
+        if (pos >= length) break;
+        size_t start = pos;
+        while (pos < length && joined[pos] != '/') pos++;
+        size_t n = pos - start;
+        if (n == 1 && joined[start] == '.') continue;
+        if (n == 2 && joined[start] == '.' && joined[start + 1] == '.') {
+            while (out_length > 1 && out[out_length - 1] != '/') out_length--;
+            if (out_length > 1) out_length--;
+            continue;
+        }
+        size_t separator = out_length > 1 ? 1u : 0u;
+        if (out_length + separator + n >= sizeof(out)) { errno = ENAMETOOLONG; return (void*)0; }
+        if (separator) out[out_length++] = '/';
+        memcpy(out + out_length, joined + start, n);
+        out_length += n;
+    }
+    out[out_length] = '\0';
+
+    struct stat st;
+    if (stat(out, &st) != 0) return (void*)0;   /* errno from stat */
+    char* result = resolved_path ? resolved_path : (char*)malloc(out_length + 1);
+    if (!result) { errno = ENOMEM; return (void*)0; }
+    memcpy(result, out, out_length + 1);
+    return result;
 }

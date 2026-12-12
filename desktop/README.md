@@ -4,7 +4,7 @@ This directory holds the CykOS desktop: the window server `cykws`
 (`server/`), the session starter `startde`, the bar `cykpanel` and the
 desktop programs. It builds on two libraries in the tree, `libcykgfx`
 (2D drawing) and `libcykwin` (the window-server client and the `cykui`
-toolkit). The top-level `README.md` has the overview and the roadmap.
+toolkit). The top-level `README.md` has the overview, and `ROADMAP.md` the roadmap.
 
 ## Design
 

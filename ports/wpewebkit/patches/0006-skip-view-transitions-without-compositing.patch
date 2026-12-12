@@ -1,0 +1,36 @@
+Skip view transitions when accelerated compositing is disabled.
+
+A view transition switches the page into compositing mode, which asks the
+drawing area for a graphics-layer factory. CykOS runs WebKit without GL, so
+the drawing area uses NonCompositedFrameRenderer, whose factory aborts: any
+page calling document.startViewTransition() (YouTube's watch pages do) killed
+the web process. Such a transition is now skipped, as the specification does
+for hidden documents: the update callback still runs and the page changes
+without the animation. Cross-document transitions are skipped the same way.
+
+--- a/Source/WebCore/dom/Document.cpp
++++ b/Source/WebCore/dom/Document.cpp
+@@ -9004,7 +9004,7 @@
+ // https://www.w3.org/TR/css-view-transitions-2/#vt-rule-algo
+ Variant<Document::SkipTransition, Vector<AtomString>> Document::resolveViewTransitionRule()
+ {
+-    if (hidden())
++    if (hidden() || !settings().acceleratedCompositingEnabled())
+         return SkipTransition { };
+ 
+     RefPtr rule = protect(styleScope().resolver())->viewTransitionRule();
+@@ -12268,6 +12268,14 @@
+         return viewTransition;
+     }
+ 
++    // A view transition draws through composited layers; without accelerated
++    // compositing (a non-composited renderer, as on CykOS) the page could not
++    // be shown, so the transition is skipped and the update callback still runs.
++    if (!settings().acceleratedCompositingEnabled()) {
++        viewTransition->skipViewTransition(Exception { ExceptionCode::InvalidStateError, "View transition was skipped because accelerated compositing is disabled."_s });
++        return viewTransition;
++    }
++
+     if (RefPtr activeViewTransition = m_activeViewTransition)
+         activeViewTransition->skipViewTransition(Exception { ExceptionCode::AbortError, "Old view transition aborted by new view transition."_s });
+ 

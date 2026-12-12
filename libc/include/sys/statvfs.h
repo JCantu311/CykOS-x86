@@ -7,8 +7,8 @@ extern "C" {
 
 #include <sys/types.h>
 
-/* File system statistics. The kernel does not report them yet, so
- * statvfs() and fstatvfs() fail with ENOSYS. */
+/* File system statistics (SYS_STATFS). Every file is on the root volume,
+ * so any existing path or open descriptor reports its size and free space. */
 
 typedef unsigned long fsblkcnt_t;
 typedef unsigned long fsfilcnt_t;

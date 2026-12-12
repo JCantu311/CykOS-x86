@@ -111,6 +111,12 @@ int vfs_truncate(const char* path, unsigned int length) {
     return ok ? 0 : -1;
 }
 
+int vfs_statfs(vfs_space_t* out) {
+    if (!out) return -14;                                         /* -EFAULT */
+    if (!g_root_driver || !g_root_driver->statfs) return -38;     /* -ENOSYS */
+    return g_root_driver->statfs(out) == 0 ? 0 : -5;              /* -EIO */
+}
+
 int vfs_sync(void) {
     g_vfs_dirty = 0;
     if (!g_root_driver || !g_root_driver->sync) return 0;

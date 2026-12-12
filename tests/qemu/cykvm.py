@@ -9,7 +9,7 @@ used by ``run_regressions.py`` and can be imported by other tests::
         vm.login()
         out = vm.run("/USR/BIN/TESTS/SYSTEST.BIN", r"systest: \\d+ failed", 300)
 
-Notes (see also HANDOFF/README):
+Notes (see also ROADMAP.md and README.md):
 - Typed command lines echo, so wait for text that only the output contains.
 - Keystrokes right after a program exits can be lost; ``run`` waits for a
   fresh prompt and pauses between commands.

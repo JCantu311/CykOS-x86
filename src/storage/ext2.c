@@ -48,7 +48,7 @@ static struct {
     unsigned int root_inode;
     int write_protected;
     int mounted;
-    char cwd[128];
+    char cwd[VFS_PATH_MAX];
 } g_ext2;
 
 static unsigned short g_ext2_sector[256];
@@ -780,14 +780,14 @@ static int ext2_find_in_dir(unsigned int dir_number, const char* name, unsigned 
 static int ext2_resolve_parent(const char* path, unsigned int* parent_inode, char* leaf) {
     if (!path || !path[0] || !parent_inode || !leaf) return -1;
     unsigned int length = (unsigned int)strlen(path);
-    if (length >= 256 || path[length - 1] == '/') return -1;
+    if (length >= VFS_PATH_MAX || path[length - 1] == '/') return -1;
     unsigned int split = length;
     while (split > 0 && path[split - 1] != '/') split--;
     unsigned int leaf_len = length - split;
     if (!leaf_len || leaf_len > EXT2_NAME_MAX) return -1;
     memcpy(leaf, path + split, leaf_len);
     leaf[leaf_len] = 0;
-    char parent[256];
+    char parent[VFS_PATH_MAX];
     if (split == 0) {
         parent[0] = '.'; parent[1] = 0;
     } else if (split == 1) {
@@ -1305,16 +1305,18 @@ static int ext2_truncate(const vfs_file_t* file, unsigned int length) {
 
 static int ext2_walk(const char* path, unsigned int* inode_out, unsigned short* mode_out) {
     if (!g_ext2.mounted || !path || !inode_out) return -1;
-    char full[256];
+    char full[VFS_PATH_MAX];
     unsigned int n = 0;
     if (path[0] == '/') {
         while (path[n] && n < sizeof(full) - 1) { full[n] = path[n]; n++; }
+        if (path[n]) return -1;   /* longer than VFS_PATH_MAX */
     } else {
         unsigned int cwd_len = (unsigned int)strlen(g_ext2.cwd);
         while (n < cwd_len && n < sizeof(full) - 1) { full[n] = g_ext2.cwd[n]; n++; }
         if (n > 1 && n < sizeof(full) - 1) full[n++] = '/';
         unsigned int p = 0;
         while (path[p] && n < sizeof(full) - 1) full[n++] = path[p++];
+        if (path[p]) return -1;
     }
     full[n] = 0;
     unsigned int current = EXT2_ROOT_INO;
@@ -1520,7 +1522,7 @@ static int ext2_list(const char* path, vfs_dir_callback_t callback) {
 static int ext2_chdir(const char* path) {
     unsigned int inode; unsigned short mode;
     if (ext2_walk(path, &inode, &mode) != 0 || (mode & 0xF000u) != EXT2_MODE_DIR) return -1;
-    char combined[256];
+    char combined[VFS_PATH_MAX];
     unsigned int input_len = 0;
     if (path[0] != '/') {
         unsigned int cwd_len = (unsigned int)strlen(g_ext2.cwd);
@@ -1536,7 +1538,7 @@ static int ext2_chdir(const char* path) {
     }
     combined[input_len] = 0;
 
-    char normalized[128];
+    char normalized[VFS_PATH_MAX];
     unsigned int output_len = 1;
     normalized[0] = '/';
     unsigned int pos = 0;
@@ -1567,6 +1569,23 @@ static int ext2_getcwd(char* buffer, unsigned int capacity) {
     unsigned int n=(unsigned int)strlen(g_ext2.cwd); if (!buffer || capacity <= n) return -1; memcpy(buffer,g_ext2.cwd,n+1); return (int)n;
 }
 
+/* The superblock's free counts are kept current by every allocation. */
+static int ext2_statfs(vfs_space_t* out) {
+    if (!g_ext2.mounted) return -1;
+    unsigned char* sb = (unsigned char*)g_ext2_block;
+    if (ext2_read_block(1, g_ext2_block) != 0) return -1;
+    unsigned int free_blocks = ext2_u32(sb + 12), reserved = ext2_u32(sb + 8);
+    out->block_size = EXT2_BLOCK_SIZE;
+    out->blocks = g_ext2.blocks_count - g_ext2.first_data_block;
+    out->free_blocks = free_blocks;
+    out->available = free_blocks > reserved ? free_blocks - reserved : 0;
+    out->files = g_ext2.inodes_count;
+    out->free_files = ext2_u32(sb + 16);
+    out->name_max = EXT2_NAME_MAX;
+    out->read_only = g_ext2.write_protected != 0;
+    return 0;
+}
+
 const vfs_driver_t ext2_vfs_driver = {
     .name = "ext2",
     .mount_root = ext2_mount_root,
@@ -1583,4 +1602,5 @@ const vfs_driver_t ext2_vfs_driver = {
     .sync = ext2_sync,
     .rename = ext2_rename,
     .truncate = ext2_truncate,
+    .statfs = ext2_statfs,
 };

@@ -13,83 +13,9 @@ the text-mode banner the kernel and the BIOS installer print.
 
 ## Roadmap
 
-This list tracks what CykOS can do and what is planned, so that anyone
-working on it (people or agents) can see where things stand. Update it when
-a milestone is finished or a plan changes. Details are in the sections below
-and in `ports/README.md`, `ports/wpewebkit/README.md` and `toolchain/README.md`.
-
-**Implemented**
-- **Boot:** BIOS (FAT16 loader) and UEFI (GRUB, Multiboot2); an installer ISO
-  with a live session.
-- **Memory:** PAE paging. CykOS uses up to 64 GiB of RAM, and each process
-  has about 3 GiB of address space. Pages can be no-execute (see
-  [Memory](#memory)).
-- **Processes:** preemptive scheduling of a task table sized from RAM; `fork`,
-  `execve`, `waitpid` and pipes; kernel threads behind pthreads and futexes;
-  user signal delivery (`sigaction`, `siginfo_t`, masks, `sigsuspend` and
-  `pthread_kill`, including the nested SIGUSR1 suspend/resume pattern WTF uses;
-  tested in QEMU, with some POSIX semantics still incomplete);
-  `mmap`, `mprotect` and `madvise`; a file cache through which processes
-  share the read-only pages of shared libraries (WebKit's 125 MB library)
-  and of read-only file mappings (ICU's data); shared memory; Unix sockets with
-  descriptor passing; pseudo-terminals; `eventfd` and `epoll`.
-- **Storage:** IDE, AHCI, NVMe and USB mass storage; FAT16, FAT32 and an
-  ext2 root (files up to 4 GiB, through triple-indirect blocks).
-- **Networking:** e1000, DHCP, TCP/IP sockets and DNS; HTTPS through
-  wolfSSL (curl, git).
-- **Input and output:** PS/2 and USB keyboards, a mouse, the Bochs/QEMU
-  display and UEFI framebuffers, PC speaker sound.
-- **Power:** `shutdown` and `reboot` (commands, the desktop's Home menu
-  and `reboot(2)`) sync the disks and power off or restart through ACPI
-  (the `_S5_` sleep state and the FADT reset register), falling back to the
-  keyboard controller and the emulators' power-off ports.
-- **Desktop:** a window server (`cykws`), the `cykui` toolkit, a terminal,
-  file manager, text editor, image viewer, settings, Doom, chess against a
-  bot, the Cykis falling-blocks game, and the Links
-  and NetSurf browsers, in CykDE, a colour look that keeps the family
-  marks of CykOS-65 (the logo, its yellow-red-blue band and the Spleen
-  font): a bar of tabs along the top with a Home start menu, and windows
-  with rounded corners, soft shadows and modern window buttons.
-- **Toolchains:** a GCC 16.2 cross compiler (`make cross-toolchain`) and a
-  native GCC 16.2 with binutils 2.45 and libstdc++ (`make native-toolchain`),
-  plus the older bundled GCC 4.6.4. The native g++ also builds shared
-  libraries and programs that use them (`-specs=cykos-dynamic.specs`),
-  including C++ exceptions thrown across them.
-- **Ports:** make, git 2.56.1 with HTTPS, ICU 79.1, and WPE WebKit 2.54.4:
-  the `jsc` shell and `cykbrowse`, a browser window on cykws with tabs, a
-  toolbar (back, forward, reload, address field), find in page, zoom,
-  bookmarks and history, text selection, the desktop clipboard and
-  downloads; Wikipedia and GitHub pages render
-  fully. WebKit paints
-  pages on the CPU through a CykOS WPE platform (`libcykwin`), with HTML,
-  CSS and JavaScript working, and HTTPS pages load with certificate
-  checks (libsoup over glib-networking's OpenSSL backend); its web and
-  network processes are separate programs, as on Linux. Mesa 24.3.4 softpipe provides surfaceless EGL and
-  OpenGL ES (`EGLTEST.BIN` clears and reads back a framebuffer), loaded as
-  shared libraries with `dlopen`. The X Window System: the X.Org 21.1
-  server as `Xcykws`, whose screen is a cykws window, with the X client
-  libraries, twm and the classic X programs (see [X11](#x11)). FFmpeg 9.1:
-  `ffmpeg`, `ffprobe` and the libraries, with x86 assembly up to SSE4.2,
-  decoding H.264 and VP9 bit for bit as on Linux, and `cykplay`, a video and
-  sound player window (`tests/qemu/test_ffmpeg.py`). See
-  `ports/README.md` for the full list.
-
-**Planned, roughly in order**
-1. **Web engine:** speed (the C loop interpreter, CPU painting). WebKit is
-   one shared library (125 MB, with ICU's data in a separate 33 MB file),
-   and its read-only pages are shared between processes since 2026-12-10.
-   See `ports/wpewebkit/README.md`.
-2. **Kernel features the engine needs:** remaining signal semantics only if
-   WebKit requires them (`SA_RESTART`, alternate signal stacks and
-   synchronous fault-to-signal delivery).
-3. **Memory:** copy-on-write `fork` and pages allocated on first touch (today
-   both copy or allocate every page at once); more kernel heap than the
-   current 4 MiB.
-4. **x86_64:** a 64-bit kernel and userland after the browser work. The PAE
-   page tables already use the long-mode entry format.
-
-Known limits are listed under [Hardware Limitations](#hardware-limitations)
-and [Memory](#memory).
+What CykOS can do, what is planned, the working rules and the known gotchas
+are in [`ROADMAP.md`](ROADMAP.md). Update it when a milestone is verified or
+a plan changes.
 
 ## Testing
 
@@ -217,6 +143,18 @@ The root filesystem is ext2 on an MBR Linux partition; the FAT16 boot
 partition holds the boot files. `src/storage/README.md` describes the VFS,
 what the ext2 driver supports and how to add a filesystem.
 
+- **Path length:** an absolute path may be up to 511 bytes (`VFS_PATH_MAX`
+  in `src/storage/vfs.h`, 512 with the terminator); libc's `PATH_MAX`
+  matches it. A longer path fails with `ENAMETOOLONG`. A path given to a
+  system call may be up to twice that long if it shrinks to fit once `.`
+  and `..` are resolved. The kernel keeps paths on its 16 KiB stacks, so the
+  limit is lower than Linux's 4096. Names within a path may be 255 bytes.
+- **Free space:** `statvfs()` and `fstatvfs()` (`SYS_STATFS`) report the
+  root volume's size and free blocks and inodes from the ext2 superblock.
+  Every file is on the root volume.
+- **`realpath()`:** resolves `.` and `..` by name (CykOS has no symbolic
+  links) and fails with `ENOENT` if the result does not exist.
+
 ## Shells
 
 CykShell, the console shell, and `/bin/sh`, used by `system()`, make and the
@@ -297,6 +235,12 @@ the kernel, the C library and C programs include (`#include <cykos/syscall.h>`);
   - A forked child that causes a CPU exception is stopped on its own; its
     parent collects exit status 128 plus the exception vector (142 for a
     page fault).
+  - A process ended by a signal that means it crashed (`SIGILL`,
+    `SIGTRAP`, `SIGABRT`, `SIGBUS`, `SIGFPE`, `SIGSEGV`, `SIGSYS`) is
+    reported on the console with its signal and EIP, like a CPU exception.
+    `abort()` exits with status 134 without raising a signal; with
+    `CYKOS_BACKTRACE` set in its environment, it first prints the return
+    addresses on its stack.
   - Blocking `waitpid`, `poll`, pipe and `/dev/input` waits return `-EINTR`
     when Ctrl+C stops the foreground program.
   - The shell's `wait` command collects the PID and status of the most
@@ -351,7 +295,10 @@ the kernel, the C library and C programs include (`#include <cykos/syscall.h>`);
 CykOS applies numeric UID/GID and Unix-style `rwx` mode checks at the VFS
 boundary, including shell reads, writes, listings, directory changes, and
 deletes. Paths are normalized before permission records are looked up. The
-persistent `/ETC/PERMISSIONS.DB` stores up to 128 explicit path records; files
+persistent `/ETC/PERMISSIONS.DB` stores up to 2048 explicit path records
+(`PERMISSION_ENTRIES_MAX`), each a full path of up to `VFS_PATH_MAX` bytes. A
+database from before 2026-12-11, with 128-byte path fields, is still read and is
+rewritten in the current format at the next change. Files
 created through CykOS receive the current UID/GID and the active umask. Files
 without an explicit record default to root ownership, directories to `0755`,
 ordinary files to `0644`, and `.BIN`, `.COM`, and `.SHE` files to `0755`.
@@ -459,6 +406,8 @@ Messages carry descriptors with `SCM_RIGHTS` control messages (`CMSG_*` macros, 
 ## Network interfaces
 
 `getifaddrs` (`<ifaddrs.h>`) lists `lo` (127.0.0.1/8) and, with a network card, `eth0`. `eth0` has `IFF_RUNNING` while its link is up, and has an address, netmask and broadcast address once DHCP has given one. `if_nametoindex`, `if_indextoname` and `if_nameindex` know both interfaces (1 and 2). The card's state comes from `SYS_NET_INFO` (253). `cyk_net_get_info` (`<cykos/netinfo.h>`) returns it whole: the link, the MAC address, the address, netmask, gateway and name server, the packet counts and the card's name. Without a card it fails with `ENODEV`. The desktop bar shows it.
+
+There is no fixed limit on the number of TCP and UDP sockets: the kernel's socket table doubles when every slot is in use. Each TCP socket has a 32 KiB receive buffer and a 16 KiB send buffer, and each UDP socket a 16 KiB receive buffer. These come from page memory rather than the small kernel heap, so a browser can keep dozens of connections open.
 
 ## Pseudo-terminals
 

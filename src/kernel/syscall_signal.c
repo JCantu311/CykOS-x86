@@ -67,6 +67,17 @@ static void syscall_signal_deliver(registers_t* regs) {
                 sched_signal_restore_mask(old_mask);
                 continue;
             }
+            /* Signals that mean the program crashed (SIGILL, SIGTRAP, SIGABRT,
+             * SIGBUS, SIGFPE, SIGSEGV, SIGSYS) are reported like CPU faults. */
+            if ((signal >= 4 && signal <= 8) || signal == 11 || signal == 31) {
+                print_color_string("Process ", VGA_RED);
+                syscall_print_hex(sched_current_pid());
+                print_color_string(" ended by signal ", VGA_RED);
+                syscall_print_hex((unsigned int)signal);
+                print_string(", EIP ");
+                syscall_print_hex(regs->eip);
+                print_char('\n');
+            }
             syscall_signal_exit(128 + signal);
         }
 

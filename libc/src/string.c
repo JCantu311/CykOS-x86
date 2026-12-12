@@ -143,6 +143,30 @@ char* strerror(int error_number) {
         case ECANCELED: return (char*)"Operation canceled";
         case EOWNERDEAD: return (char*)"Owner died";
         case ENOTRECOVERABLE: return (char*)"State not recoverable";
+        case ESRCH: return (char*)"No such process";
+        case ENXIO: return (char*)"No such device or address";
+        case E2BIG: return (char*)"Argument list too long";
+        case ENOEXEC: return (char*)"Exec format error";
+        case ECHILD: return (char*)"No child processes";
+        case EBUSY: return (char*)"Device or resource busy";
+        case EXDEV: return (char*)"Invalid cross-device link";
+        case ENODEV: return (char*)"No such device";
+        case ENFILE: return (char*)"Too many open files in system";
+        case ENOTTY: return (char*)"Inappropriate ioctl for device";
+        case ETXTBSY: return (char*)"Text file busy";
+        case EFBIG: return (char*)"File too large";
+        case ESPIPE: return (char*)"Illegal seek";
+        case EMLINK: return (char*)"Too many links";
+        case EDOM: return (char*)"Numerical argument out of domain";
+        case ERANGE: return (char*)"Numerical result out of range";
+        case EDEADLK: return (char*)"Resource deadlock avoided";
+        case ENAMETOOLONG: return (char*)"File name too long";
+        case ENOLCK: return (char*)"No locks available";
+        case ENOTEMPTY: return (char*)"Directory not empty";
+        case ELOOP: return (char*)"Too many levels of symbolic links";
+        case EOVERFLOW: return (char*)"Value too large for defined data type";
+        case EILSEQ: return (char*)"Invalid or incomplete multibyte or wide character";
+        case EHOSTDOWN: return (char*)"Host is down";
         default: return (char*)"Unknown error";
     }
 }

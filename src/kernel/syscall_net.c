@@ -179,7 +179,7 @@ static int syscall_read_sockaddr_un(const registers_t* regs, unsigned int addr, 
         k++;
     }
     path[k] = 0;
-    char absolute[128];
+    char absolute[VFS_PATH_MAX];
     if (syscall_absolute_path(path, absolute) != 0) return -ENOENT;
     unsigned int length = strlen(absolute);
     if (length >= UNIX_ADDR_MAX) return -ENAMETOOLONG;

@@ -26,7 +26,7 @@
 #define LLONG_MAX  9223372036854775807LL
 #define ULLONG_MAX 18446744073709551615ULL
 
-#define PATH_MAX             256
+#define PATH_MAX             512   /* the kernel's VFS_PATH_MAX */
 #define NAME_MAX             128
 #define HOST_NAME_MAX        255
 #define _POSIX_HOST_NAME_MAX 255

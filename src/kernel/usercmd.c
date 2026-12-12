@@ -1481,7 +1481,7 @@ void usercmd_forget_task_context(unsigned int pid) {
 #define EXECVE_ENV_BUF  8192
 
 typedef struct {
-    char kpath[128];
+    char kpath[VFS_PATH_MAX];
     char arg_pool[EXECVE_ARG_BUF];
     unsigned int arg_offsets[EXECVE_MAX_ARGS];
     unsigned int user_argv[EXECVE_MAX_ARGS + 1];

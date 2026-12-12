@@ -15,13 +15,16 @@
 #include "net.h"
 #include "net_internal.h"
 #include "heap.h"
+#include "paging.h"
 #include "cykastd.h"
 #include "idt.h"
 
-#define MAX_SOCKETS     32
+#define SOCKETS_FIRST   32  /* the socket table starts this big and doubles when full */
 #define TCP_RX_BUF      (32u * 1024u)
 #define TCP_TX_BUF      (16u * 1024u)
 #define UDP_RX_BUF      (16u * 1024u)
+_Static_assert(TCP_RX_BUF % 4096u == 0 && TCP_TX_BUF % 4096u == 0 && UDP_RX_BUF % 4096u == 0,
+               "socket buffers are whole pages (sock_buf_alloc)");
 #define TCP_MSS         1460u
 #define TCP_DEFAULT_MSS 536u
 #define TCP_RTO_INIT    1000u
@@ -103,9 +106,14 @@ typedef struct {
     int backlog;
     int accept_q[TCP_BACKLOG_MAX];
     int aq_head, aq_count;
+    int id;                 /* this socket's index in g_socks, kept for life */
 } sock_t;
 
-static sock_t* g_socks;           /* MAX_SOCKETS entries, heap allocated */
+/* The sockets, g_sock_count of them. Each sock_t is allocated once and never
+ * moves, because callers keep pointers to them across waits; only this
+ * array of pointers grows (doubling, kernel heap) when every slot is in use. */
+static sock_t** g_socks;
+static int g_sock_count;
 static unsigned short g_next_port;
 static unsigned char* g_seg;       /* 60 + TCP_MSS bytes */
 
@@ -113,11 +121,34 @@ static unsigned char* g_seg;       /* 60 + TCP_MSS bytes */
 /* Helpers                                                                  */
 /* ======================================================================= */
 static sock_t* sock_get(int id) {
-    if (!g_socks || id < 0 || id >= MAX_SOCKETS || !g_socks[id].in_use) return (sock_t*)0;
-    return &g_socks[id];
+    if (!g_socks || id < 0 || id >= g_sock_count || !g_socks[id]->in_use) return (sock_t*)0;
+    return g_socks[id];
 }
 
-static int sock_index(const sock_t* s) { return (int)(s - g_socks); }
+static int sock_index(const sock_t* s) { return s->id; }
+
+/* Doubles the table (SOCKETS_FIRST slots the first time); 0 when out of
+ * memory. The new sockets come in one block that is never freed. */
+static int sock_grow(void) {
+    int added = g_sock_count ? g_sock_count : SOCKETS_FIRST;
+    sock_t** table = (sock_t**)kcalloc((size_t)(g_sock_count + added), sizeof(sock_t*));
+    sock_t* block = (sock_t*)kcalloc((size_t)added, sizeof(sock_t));
+    if (!table || !block) {
+        if (table) free(table);
+        if (block) free(block);
+        return 0;
+    }
+    for (int i = 0; i < g_sock_count; i++) table[i] = g_socks[i];
+    for (int i = 0; i < added; i++) {
+        block[i].id = g_sock_count + i;
+        block[i].parent = -1;
+        table[g_sock_count + i] = &block[i];
+    }
+    if (g_socks) free(g_socks);
+    g_socks = table;
+    g_sock_count += added;
+    return 1;
+}
 
 static void ring_write(unsigned char* buf, unsigned int cap, unsigned int head, unsigned int count,
                        const unsigned char* data, unsigned int len) {
@@ -135,27 +166,43 @@ static void ring_read(const unsigned char* buf, unsigned int cap, unsigned int h
     if (len > first) memcpy(out + first, buf, len - first);
 }
 
+/* Socket buffers are whole pages from the page allocator, not the kernel
+ * heap, which is small (heap.h) and would run out with a few dozen
+ * connections. Capacities are multiples of the page size. */
+static unsigned char* sock_buf_alloc(unsigned int cap) {
+    return (unsigned char*)paging_alloc_kernel_pages(cap / 4096u);
+}
+
+static void sock_buf_free(unsigned char* buf, unsigned int cap) {
+    if (buf) paging_free_kernel_pages(buf, cap / 4096u);
+}
+
 static void sock_free(sock_t* s) {
-    if (s->rx) free(s->rx);
-    if (s->tx) free(s->tx);
+    sock_buf_free(s->rx, s->rx_cap);
+    sock_buf_free(s->tx, s->tx_cap);
+    int id = s->id;
     memset(s, 0, sizeof(*s));
+    s->id = id;
 }
 
 static sock_t* sock_alloc(int type) {
     if (!g_socks) return (sock_t*)0;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        sock_t* s = &g_socks[i];
-        if (s->in_use) continue;
+    int i = 0;
+    while (i < g_sock_count && g_socks[i]->in_use) i++;
+    if (i == g_sock_count && !sock_grow()) return (sock_t*)0;
+    {
+        sock_t* s = g_socks[i];
         memset(s, 0, sizeof(*s));
+        s->id = i;
         s->type = type;
         s->parent = -1;
         s->rto = TCP_RTO_INIT;
         s->mss = TCP_DEFAULT_MSS;
         s->rx_cap = type == NET_SOCK_STREAM ? TCP_RX_BUF : UDP_RX_BUF;
-        s->rx = (unsigned char*)kmalloc(s->rx_cap);   /* shared by fork */
+        s->rx = sock_buf_alloc(s->rx_cap);   /* shared by fork */
         if (type == NET_SOCK_STREAM) {
             s->tx_cap = TCP_TX_BUF;
-            s->tx = (unsigned char*)kmalloc(s->tx_cap);
+            s->tx = sock_buf_alloc(s->tx_cap);
         }
         if (!s->rx || (type == NET_SOCK_STREAM && !s->tx)) {
             sock_free(s);
@@ -164,12 +211,11 @@ static sock_t* sock_alloc(int type) {
         s->in_use = 1;
         return s;
     }
-    return (sock_t*)0;
 }
 
 static int port_in_use(int type, unsigned short port, unsigned int ip, int ignore_timewait) {
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        sock_t* s = &g_socks[i];
+    for (int i = 0; i < g_sock_count; i++) {
+        sock_t* s = g_socks[i];
         if (!s->in_use || s->type != type || s->lport != port) continue;
         if (s->parent >= 0) continue;               /* children share the listener's port */
         if (ignore_timewait && s->state == TCP_TIME_WAIT) continue;
@@ -412,8 +458,8 @@ static void tcp_listen_input(sock_t* l, unsigned int src, unsigned int dst,
     if (!(flags & TCP_SYN)) return;
 
     int pending = 0;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        if (g_socks[i].in_use && g_socks[i].parent == sock_index(l)) pending++;
+    for (int i = 0; i < g_sock_count; i++) {
+        if (g_socks[i]->in_use && g_socks[i]->parent == sock_index(l)) pending++;
     }
     if (pending >= l->backlog) return; /* drop; the peer retries */
 
@@ -491,8 +537,8 @@ void tcp_input(unsigned int src, unsigned int dst, const unsigned char* seg, uns
 
     sock_t* s = (sock_t*)0;
     sock_t* listener = (sock_t*)0;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        sock_t* c = &g_socks[i];
+    for (int i = 0; i < g_sock_count; i++) {
+        sock_t* c = g_socks[i];
         if (!c->in_use || c->type != NET_SOCK_STREAM || c->lport != dport) continue;
         if (c->state == TCP_LISTEN) {
             if (c->lip == 0 || c->lip == dst) listener = c;
@@ -690,8 +736,8 @@ void netsock_timers(unsigned int now_ms) {
     static unsigned int last;
     if (now_ms == last) return;
     last = now_ms;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        sock_t* s = &g_socks[i];
+    for (int i = 0; i < g_sock_count; i++) {
+        sock_t* s = g_socks[i];
         if (s->in_use && s->type == NET_SOCK_STREAM && s->state != TCP_CLOSED &&
             s->state != TCP_LISTEN) {
             tcp_timer(s, now_ms);
@@ -702,8 +748,8 @@ void netsock_timers(unsigned int now_ms) {
 void netsock_icmp_error(unsigned int proto, unsigned int inner_src, unsigned int inner_dst,
                         unsigned short sport, unsigned short dport, int err) {
     if (!g_socks) return;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        sock_t* s = &g_socks[i];
+    for (int i = 0; i < g_sock_count; i++) {
+        sock_t* s = g_socks[i];
         if (!s->in_use || s->lport != sport || s->rport != dport || s->rip != inner_dst) continue;
         if (s->lip != inner_src && s->lip != 0) continue;
         if (proto == IP_PROTO_TCP && s->type == NET_SOCK_STREAM && s->state == TCP_SYN_SENT) {
@@ -722,8 +768,8 @@ int udp_socket_input(unsigned int src, unsigned int dst, unsigned short sport,
                      unsigned short dport, const unsigned char* data, unsigned int len) {
     if (!g_socks) return -1;
     sock_t* match = (sock_t*)0;
-    for (int i = 0; i < MAX_SOCKETS; i++) {
-        sock_t* s = &g_socks[i];
+    for (int i = 0; i < g_sock_count; i++) {
+        sock_t* s = g_socks[i];
         if (!s->in_use || s->type != NET_SOCK_DGRAM || s->lport != dport) continue;
         if (s->lip != 0 && s->lip != dst && dst != 0xFFFFFFFFu) continue;
         if (s->connected && (s->rip != src || s->rport != sport)) continue;
@@ -749,14 +795,12 @@ int udp_socket_input(unsigned int src, unsigned int dst, unsigned short sport,
 /* Socket API                                                               */
 /* ======================================================================= */
 void netsock_init(void) {
-    g_socks = (sock_t*)calloc(MAX_SOCKETS, sizeof(sock_t));
     g_seg = (unsigned char*)malloc(60u + TCP_MSS);
-    if (!g_socks || !g_seg) {
-        if (g_socks) free(g_socks);
-        g_socks = (sock_t*)0;
+    if (!g_seg || !sock_grow()) {
+        g_socks = (sock_t**)0;
+        g_sock_count = 0;
         return;
     }
-    for (int i = 0; i < MAX_SOCKETS; i++) g_socks[i].parent = -1;
 }
 
 /* Waits until `ready(s)` is true, the timeout passes or the socket fails. */
@@ -799,8 +843,8 @@ void sock_release(int id) {
     if (s->type == NET_SOCK_DGRAM) {
         sock_free(s);
     } else if (s->state == TCP_LISTEN) {
-        for (int i = 0; i < MAX_SOCKETS; i++) {
-            sock_t* c = &g_socks[i];
+        for (int i = 0; i < g_sock_count; i++) {
+            sock_t* c = g_socks[i];
             if (c->in_use && c->parent == id) {
                 tcp_send_rst_for(c);
                 c->parent = -1;
@@ -965,7 +1009,7 @@ int sock_accept(int id, unsigned int* ip, unsigned short* port, int nonblock) {
                 int child = s->accept_q[s->aq_head];
                 s->aq_head = (s->aq_head + 1) % TCP_BACKLOG_MAX;
                 s->aq_count--;
-                sock_t* c = &g_socks[child];
+                sock_t* c = g_socks[child];
                 c->parent = -1;
                 c->refs = 1;
                 if (ip) *ip = c->rip;

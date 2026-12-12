@@ -106,7 +106,7 @@ void syscall_process_call(registers_t* regs, unsigned int num,
 
         case SYS_EXECVE: {
             /* Relative to this process's working directory, not the shell's. */
-            char exec_path[128];
+            char exec_path[VFS_PATH_MAX];
             if (sched_current_is_thread()) {   /* only a process's first thread may exec */
                 regs->eax = (unsigned int)-EINVAL;
                 break;

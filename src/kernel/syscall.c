@@ -482,7 +482,7 @@ void syscall_flush_deferred_console(void) {
  * the record goes when the process ends. */
 typedef struct {
     unsigned int pid;      /* 0: free */
-    char path[128];
+    char path[VFS_PATH_MAX];
 } cwd_record_t;
 /* One record per task slot, from page frames on first use. */
 static cwd_record_t* g_cwds;
@@ -520,7 +520,7 @@ static int syscall_getcwd_of(unsigned int pid, char* out, unsigned int capacity)
 void syscall_copy_cwd(unsigned int parent, unsigned int child) {
     cwd_record_t* from = syscall_cwd_record(parent, 0);
     if (!from) return;   /* the child also falls back to the shell's directory */
-    char path[128];
+    char path[VFS_PATH_MAX];
     memcpy(path, from->path, sizeof(path));
     cwd_record_t* to = syscall_cwd_record(child, 1);
     if (to) memcpy(to->path, path, sizeof(path));
@@ -528,7 +528,7 @@ void syscall_copy_cwd(unsigned int parent, unsigned int child) {
 
 /* Resolves "." and ".." and repeated separators in an absolute path,
  * keeping the case of the names. */
-static int syscall_normalize_path(const char* path, char output[128]) {
+static int syscall_normalize_path(const char* path, char output[VFS_PATH_MAX]) {
     unsigned int out = 1, pos = 0;
     output[0] = '/';
     while (path[pos]) {
@@ -544,7 +544,7 @@ static int syscall_normalize_path(const char* path, char output[128]) {
             continue;
         }
         unsigned int separator = out > 1 ? 1u : 0u;
-        if (out + separator + n >= 128u) return -1;
+        if (out + separator + n >= VFS_PATH_MAX) return -1;
         if (separator) output[out++] = '/';
         memcpy(output + out, path + start, n);
         out += n;
@@ -566,37 +566,37 @@ void syscall_close_process_fds(unsigned int owner) {
     }
 }
 
-/* User paths may be longer than the 128-byte kernel form as long as they
- * shrink to fit once "." and ".." are resolved, as compiler search paths
+/* User paths may be longer than the kernel form (VFS_PATH_MAX) as long as
+ * they shrink to fit once "." and ".." are resolved, as compiler search paths
  * such as /usr/lib/gcc/<target>/<ver>/../../../../include/... do. */
-#define SYSCALL_USER_PATH_MAX 256u
+#define SYSCALL_USER_PATH_MAX (2u * VFS_PATH_MAX)
 
-int syscall_absolute_path(const char* path, char output[128]) {
+int syscall_absolute_path(const char* path, char output[VFS_PATH_MAX]) {
     if (!path || !path[0]) return -1;
     /* Bound the scan so a malformed path cannot run into unrelated memory. */
     unsigned int length = 0;
     while (length < SYSCALL_USER_PATH_MAX && path[length]) length++;
     if (length == SYSCALL_USER_PATH_MAX) return -1;
     if (path[0] == '/' || path[0] == '\\') {
-        if (length < 128) {
+        if (length < VFS_PATH_MAX) {
             memcpy(output, path, length + 1);
             return 0;
         }
         return syscall_normalize_path(path, output);
     }
 
-    char cwd[128];
+    char cwd[VFS_PATH_MAX];
     int cwd_length = syscall_getcwd_of(usercmd_current_pid(), cwd, sizeof(cwd));
     if (cwd_length < 0) return -1;
     unsigned int separator = cwd_length > 1 ? 1 : 0;
-    if ((unsigned int)cwd_length + separator + length < 128) {
+    if ((unsigned int)cwd_length + separator + length < VFS_PATH_MAX) {
         memcpy(output, cwd, (unsigned int)cwd_length);
         unsigned int offset = (unsigned int)cwd_length;
         if (separator) output[offset++] = '/';
         memcpy(output + offset, path, length + 1);
         return 0;
     }
-    char joined[128 + SYSCALL_USER_PATH_MAX + 1];
+    char joined[VFS_PATH_MAX + SYSCALL_USER_PATH_MAX + 1];
     memcpy(joined, cwd, (unsigned int)cwd_length);
     unsigned int offset = (unsigned int)cwd_length;
     if (separator) joined[offset++] = '/';
@@ -606,7 +606,7 @@ int syscall_absolute_path(const char* path, char output[128]) {
 
 /* A path naming a directory, where POSIX allows trailing slashes
  * (mkdir("a/b/")): the absolute path without them. */
-static int syscall_dir_path(const char* path, char output[128]) {
+static int syscall_dir_path(const char* path, char output[VFS_PATH_MAX]) {
     if (syscall_absolute_path(path, output) != 0) return -1;
     unsigned int length = strlen(output);
     while (length > 1 && (output[length - 1] == '/' || output[length - 1] == '\\')) output[--length] = '\0';
@@ -726,10 +726,10 @@ static int syscall_validate_user_arguments(const registers_t* regs,
             return a3 <= SYS_FILE_IO_LIMIT &&
                    (!a3 || syscall_user_range_valid(regs, a2, a3));
         case SYS_CYK_GETCWD:
-            return a2 <= 128u && (!a2 || syscall_user_range_writable(regs, a1, a2));
+            return a2 <= VFS_PATH_MAX && (!a2 || syscall_user_range_writable(regs, a1, a2));
         case SYS_GETCWD:
-            /* Linux getcwd callers may pass PATH_MAX-sized buffers even
-               though CykOS paths are currently limited to 128 bytes. GCC's
+            /* Linux getcwd callers may pass buffers larger than CykOS
+               paths can be (VFS_PATH_MAX, 4096 on Linux). GCC's
                libiberty retries with larger buffers when this syscall
                rejects the initial request, so validate a bounded range
                rather than requiring the buffer to be exactly path-sized. */
@@ -1344,12 +1344,12 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_VFS_READ_FILE:
         case SYS_VFS_WRITE_FILE: {
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int is_write = syscall_num == SYS_VFS_WRITE_FILE;
             unsigned int limit = arg3;
             int result = -1;
             if (limit <= SYS_FILE_IO_LIMIT &&
-                syscall_user_string_valid(regs, (const char*)arg1, 128) &&
+                syscall_user_string_valid(regs, (const char*)arg1, SYSCALL_USER_PATH_MAX) &&
                 (!limit || syscall_user_range_valid(regs, arg2, limit)) &&
                 syscall_absolute_path((const char*)arg1, absolute_path) == 0 &&
                 (!is_write || permissions_check(absolute_path, CYK_PERMISSION_WRITE) == 0)) {
@@ -1684,7 +1684,7 @@ static void syscall_dispatch(registers_t* regs) {
             // Linux i386 open(path, flags, mode); this VFS currently supports read-only opens.
             const char* filename = (const char*)arg1;
             unsigned int flags = arg2;
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             if (!filename || (flags & OPEN_ACCMODE) == 3 || (flags & ~OPEN_SUPPORTED) != 0 ||
                 syscall_absolute_path(filename, absolute_path) != 0) {
                 regs->eax = (unsigned int)-1;
@@ -2009,7 +2009,7 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_FAT_READ: {
             // arg1 = filename, arg2 = buffer, arg3 = max_bytes
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0 &&
                 permissions_check(absolute_path, CYK_PERMISSION_READ) == 0
                 ? vfs_read_file_by_name(absolute_path, (void*)arg2, arg3) : -1;
@@ -2019,7 +2019,7 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_FAT_WRITE: {
             // arg1 = filename, arg2 = data, arg3 = size
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0 &&
                 (permissions_check(absolute_path, CYK_PERMISSION_WRITE) == 0 ||
                  vfs_find_file(absolute_path, &(vfs_file_t){0}) != 0)
@@ -2030,7 +2030,7 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_FAT_DELETE: {
             // arg1 = filename
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0
                 ? vfs_delete_file(absolute_path) : -1;
             regs->eax = (unsigned int)res;
@@ -2040,7 +2040,7 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_MKDIR:
         case SYS_CYK_MKDIR: {
             // arg1 = path
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int res = syscall_dir_path((const char*)arg1, absolute_path) == 0
                 ? vfs_mkdir(absolute_path) : -1;
             if (res == 0 && permissions_create(absolute_path, arg2, 1) != 0) {
@@ -2053,7 +2053,7 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_RMDIR:
         case SYS_CYK_RMDIR: {
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int res = syscall_dir_path((const char*)arg1, absolute_path) == 0
                 ? vfs_rmdir(absolute_path) : -1;
             regs->eax = (unsigned int)res;
@@ -2063,14 +2063,14 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_CHDIR:
         case SYS_CYK_CHDIR: {
             // arg1 = path
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             int res = syscall_absolute_path((const char*)arg1, absolute_path) == 0 &&
                 permissions_check(absolute_path, CYK_PERMISSION_EXEC) == 0 ? 0 : -1;
             unsigned int pid = usercmd_current_pid();
             if (res == 0 && !pid) {
                 res = vfs_chdir(absolute_path);   /* CykShell or the kernel */
             } else if (res == 0) {
-                char normalized[128];
+                char normalized[VFS_PATH_MAX];
                 vfs_file_t dir;
                 if (syscall_normalize_path(absolute_path, normalized) != 0) {
                     res = -1;
@@ -2100,7 +2100,7 @@ static void syscall_dispatch(registers_t* regs) {
         }
 
         case SYS_UNLINK: {
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             if (syscall_absolute_path((const char*)arg1, absolute_path) != 0) {
                 regs->eax = (unsigned int)-1;
             } else if (syscall_shm_name(absolute_path)) {
@@ -2173,7 +2173,7 @@ static void syscall_dispatch(registers_t* regs) {
         }
 
         case SYS_TRUNCATE: {
-            char path[128];
+            char path[VFS_PATH_MAX];
             vfs_file_t file;
             if ((int)arg2 < 0) regs->eax = (unsigned int)-EINVAL;
             else if (syscall_absolute_path((const char*)arg1, path) != 0 || vfs_find_file(path, &file) != 0)
@@ -2185,7 +2185,7 @@ static void syscall_dispatch(registers_t* regs) {
         }
 
         case SYS_RENAME: {
-            char from[128], to[128];
+            char from[VFS_PATH_MAX], to[VFS_PATH_MAX];
             if (syscall_absolute_path((const char*)arg1, from) != 0 ||
                 syscall_absolute_path((const char*)arg2, to) != 0) {
                 regs->eax = (unsigned int)-2;   /* -ENOENT */
@@ -2201,7 +2201,7 @@ static void syscall_dispatch(registers_t* regs) {
         }
 
         case SYS_STAT: {
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             const char* path = absolute_path;
             unsigned int* statbuf = (unsigned int*)arg2;
             if (!statbuf || syscall_absolute_path((const char*)arg1, absolute_path) != 0) {
@@ -2255,7 +2255,7 @@ static void syscall_dispatch(registers_t* regs) {
         case SYS_CHMOD:
         case SYS_CHOWN:
         case SYS_ACCESS: {
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             if (syscall_absolute_path((const char*)arg1, absolute_path) != 0) {
                 regs->eax = (unsigned int)-1;
                 break;
@@ -2273,6 +2273,41 @@ static void syscall_dispatch(registers_t* regs) {
                 if (arg2 & 1) requested |= CYK_PERMISSION_EXEC;
                 regs->eax = (unsigned int)permissions_check(absolute_path, requested);
             }
+            break;
+        }
+
+        case SYS_STATFS: {
+            /* Every path is on the root volume: the file only has to exist. */
+            int r;
+            char absolute_path[VFS_PATH_MAX];
+            vfs_file_t file;
+            vfs_space_t space;
+            if (!syscall_user_range_writable(regs, arg3, sizeof(cyk_statfs_t))) {
+                r = -EFAULT;
+            } else if (arg1) {
+                if (!syscall_user_string_valid(regs, (const char*)arg1, SYSCALL_USER_PATH_MAX)) r = -EFAULT;
+                else if (syscall_absolute_path((const char*)arg1, absolute_path) != 0) r = -ENAMETOOLONG;
+                else if (strcmp(absolute_path, "/") != 0 && vfs_find_file(absolute_path, &file) != 0) r = -ENOENT;
+                else r = 0;
+            } else {
+                int fd = (int)arg2;
+                int fslot = syscall_find_fd_slot(usercmd_current_pid(), fd);
+                r = fslot >= 0 || (fd >= 0 && fd <= 2) ? 0 : -EBADF;
+            }
+            if (r == 0) r = vfs_statfs(&space);
+            if (r == 0) {
+                cyk_statfs_t* out = (cyk_statfs_t*)arg3;
+                memset(out, 0, sizeof(*out));
+                out->block_size = space.block_size;
+                out->blocks = space.blocks;
+                out->free_blocks = space.free_blocks;
+                out->available = space.available;
+                out->files = space.files;
+                out->free_files = space.free_files;
+                out->name_max = space.name_max;
+                out->flags = space.read_only ? CYK_STATFS_READ_ONLY : 0u;
+            }
+            regs->eax = (unsigned int)r;
             break;
         }
 
@@ -2561,11 +2596,11 @@ static void syscall_dispatch(registers_t* regs) {
 
         case SYS_LISTDIR:
         case SYS_LISTDIR_FROM: {   /* arg4: index of the first entry wanted */
-            char absolute_path[128];
+            char absolute_path[VFS_PATH_MAX];
             sys_dirent_t* out = (sys_dirent_t*)arg2;
             unsigned int max_entries = arg3;
             if (!out || max_entries == 0 || max_entries > 256u ||
-                !syscall_user_string_valid(regs, (const char*)arg1, 128u) ||
+                !syscall_user_string_valid(regs, (const char*)arg1, SYSCALL_USER_PATH_MAX) ||
                 !syscall_user_range_valid(regs, arg2, max_entries * sizeof(sys_dirent_t)) ||
                 syscall_absolute_path((const char*)arg1, absolute_path) != 0 ||
                 permissions_check(absolute_path, CYK_PERMISSION_READ) != 0) {
@@ -2616,7 +2651,7 @@ static void syscall_count_entry(const char* name, unsigned int size, unsigned ch
 }
 
 static int syscall_path_errno(unsigned int number, const char* user_path, unsigned int flags) {
-    char path[128], parent[128];
+    char path[VFS_PATH_MAX], parent[VFS_PATH_MAX];
     if (!user_path || !user_path[0]) return ENOENT;
     if (syscall_absolute_path(user_path, path) != 0) return ENAMETOOLONG;
     unsigned int length = strlen(path);
@@ -2777,7 +2812,10 @@ static void syscall_handler(registers_t* regs) {
 
 void syscall_init(void) {
     if (!g_fds) {
-        g_fds = (fd_table_t*)calloc(MAX_FDS, sizeof(fd_table_t));
+        /* Page memory: with VFS_PATH_MAX-byte paths the table is too big
+           for the kernel heap. It lives as long as the kernel. */
+        g_fds = (fd_table_t*)paging_alloc_kernel_pages(
+            (MAX_FDS * (unsigned int)sizeof(fd_table_t) + 4095u) / 4096u);
     } else {
         memset(g_fds, 0, MAX_FDS * sizeof(fd_table_t));
     }

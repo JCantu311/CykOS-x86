@@ -67,7 +67,7 @@ typedef struct {
     fd_offset_t* offset;   /* the open file description shared with copies, or null */
     unsigned int flags;
     unsigned int owner;
-    char path[128];
+    char path[VFS_PATH_MAX];
     pipe_buf_t* pipe;
     int pipe_write;
     int sock;          /* socket id + 1; 0 when the descriptor is not a socket */
@@ -121,7 +121,7 @@ void syscall_fd_add_ref(int slot);
 int syscall_user_range_valid(const registers_t* regs, unsigned int address, unsigned int length);
 int syscall_user_range_writable(const registers_t* regs, unsigned int address, unsigned int length);
 int syscall_user_string_valid(const registers_t* regs, const char* string, unsigned int maximum);
-int syscall_absolute_path(const char* path, char output[128]);
+int syscall_absolute_path(const char* path, char output[VFS_PATH_MAX]);
 int syscall_stdin_poll(void);
 
 void syscall_exit_current_task(int exit_code) __attribute__((noreturn));

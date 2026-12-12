@@ -157,6 +157,21 @@ extern "C" {
 #define SYS_EVENTFD2     328 /* Linux eventfd2(initval, EFD_* flags) */
 #define SYS_EPOLL_CREATE1 329 /* Linux epoll_create1(EPOLL_CLOEXEC or 0) */
 #define SYS_TLS_MODULE_INFO 251 /* (module_id, cykos_tls_module_info_t*) */
+#define SYS_STATFS       257 /* (path or 0, fd when path is 0, cyk_statfs_t*) -> 0 or -errno:
+                                the space on the volume holding the file */
+
+typedef struct {
+    unsigned int block_size;
+    unsigned int blocks;
+    unsigned int free_blocks;
+    unsigned int available;   /* free blocks an ordinary user may take */
+    unsigned int files;
+    unsigned int free_files;
+    unsigned int name_max;
+    unsigned int flags;       /* CYK_STATFS_READ_ONLY */
+} cyk_statfs_t;
+
+#define CYK_STATFS_READ_ONLY 1u
 
 typedef struct {
     unsigned int image;

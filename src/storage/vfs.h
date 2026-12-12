@@ -1,6 +1,12 @@
 #ifndef VFS_H
 #define VFS_H
 
+/* The longest absolute path the kernel handles, terminator included: every
+ * path buffer in the syscall, permission and ext2 layers is this size, and
+ * libc's PATH_MAX matches it. Paths live on 16 KiB kernel stacks, a few
+ * buffers deep, so this stays well below Linux's 4096. */
+#define VFS_PATH_MAX 512u
+
 typedef struct vfs_driver vfs_driver_t;
 
 typedef struct {
@@ -13,6 +19,18 @@ typedef struct {
 } vfs_file_t;
 
 typedef void (*vfs_dir_callback_t)(const char* name, unsigned int size, unsigned char is_dir);
+
+/* Space on a mounted file system (statvfs). */
+typedef struct {
+    unsigned int block_size;
+    unsigned int blocks;        /* all data blocks */
+    unsigned int free_blocks;
+    unsigned int available;     /* free blocks an ordinary user may take */
+    unsigned int files;         /* inodes */
+    unsigned int free_files;
+    unsigned int name_max;
+    int read_only;
+} vfs_space_t;
 
 struct vfs_driver {
     const char* name;
@@ -36,6 +54,8 @@ struct vfs_driver {
     int (*rename)(const char* old_path, const char* new_path);
     /* Optional: set a regular file's size (ftruncate). */
     int (*truncate)(const vfs_file_t* file, unsigned int length);
+    /* Optional: size and free space of the volume. */
+    int (*statfs)(vfs_space_t* out);
 };
 
 int vfs_register_driver(const vfs_driver_t* driver);
@@ -67,5 +87,7 @@ int vfs_mkdir(const char* path);
 int vfs_rmdir(const char* path);
 int vfs_chdir(const char* path);
 int vfs_getcwd(char* buffer, unsigned int capacity);
+/* The root volume's space: 0, or a negative errno. */
+int vfs_statfs(vfs_space_t* out);
 
 #endif

@@ -118,8 +118,8 @@ void syscall_memory_call(registers_t* regs, unsigned int num,
 
         case SYS_DLOPEN: {
             const char* path = (const char*)arg1;
-            char dl_path[128];
-            if (syscall_user_string_valid(regs, path, 128)) {
+            char dl_path[VFS_PATH_MAX];
+            if (syscall_user_string_valid(regs, path, VFS_PATH_MAX)) {
                 /* A name with a slash is a path, relative to this process's directory. */
                 int has_slash = 0;
                 for (const char* c = path; *c; c++) has_slash |= *c == '/';

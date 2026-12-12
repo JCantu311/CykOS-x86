@@ -32,7 +32,6 @@ __pycache__/
 .vscode/
 .continue
 *~
-HANDOFF.md
 
 # Platform files of third-party sources that CykOS does not use
 third_party/doomgeneric/doomgeneric/build/

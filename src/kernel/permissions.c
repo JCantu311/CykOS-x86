@@ -8,8 +8,15 @@
 #define PERMISSION_ENTRIES_INITIAL 128u
 #define PERMISSION_ENTRIES_MAX 2048u
 #define PERMISSION_DB "/ETC/PERMISSIONS.DB"
-#define PERMISSION_MAGIC 0x43595031u
-#define PERMISSION_PATH_MAX 128
+#define PERMISSION_PATH_MAX VFS_PATH_MAX
+
+/* The database: a header, then per record mode, uid, gid, the path length
+ * and the path bytes (no terminator). Version 1 stored each path in a fixed
+ * 128-byte field; such a file is still read, and rewritten as version 2 on
+ * the next change. */
+#define PERMISSION_MAGIC_V1 0x43595031u
+#define PERMISSION_MAGIC 0x43595032u
+#define PERMISSION_V1_PATH 128u
 
 typedef struct {
     unsigned int magic;
@@ -17,7 +24,24 @@ typedef struct {
 } permission_header_t;
 
 typedef struct {
-    char path[PERMISSION_PATH_MAX];
+    char path[PERMISSION_V1_PATH];
+    unsigned int mode;
+    unsigned int uid;
+    unsigned int gid;
+} permission_record_v1_t;
+
+typedef struct {
+    unsigned int mode;
+    unsigned int uid;
+    unsigned int gid;
+    unsigned int path_length;
+} permission_record_t;
+
+/* `path` is a kmalloc'd canonical path owned by the record. delete_entry
+ * keeps it, so a failed save can put the record back; callers free it with
+ * drop_path once the change is saved. */
+typedef struct {
+    char* path;
     unsigned int mode;
     unsigned int uid;
     unsigned int gid;
@@ -37,6 +61,17 @@ static char permission_upper(char c) {
     return c >= 'a' && c <= 'z' ? (char)(c - 'a' + 'A') : c;
 }
 
+static char* copy_path(const char* path) {
+    unsigned int length = (unsigned int)strlen(path) + 1u;
+    char* copy = (char*)kmalloc(length);
+    if (copy) memcpy(copy, path, length);
+    return copy;
+}
+
+static void drop_path(char* path) {
+    if (path) free(path);
+}
+
 static int path_equal(const char* a, const char* b) {
     while (*a && *b) {
         if (permission_upper(*a) != permission_upper(*b)) return 0;
@@ -48,7 +83,7 @@ static int path_equal(const char* a, const char* b) {
 int permissions_normalize_path(const char* path, char output[PERMISSION_PATH_MAX]) {
     if (!path || !output || !path[0]) return -1;
 
-    char joined[256];
+    char joined[2u * PERMISSION_PATH_MAX];
     unsigned int length = 0;
     if (path[0] != '/' && path[0] != '\\') {
         char cwd[PERMISSION_PATH_MAX];
@@ -163,10 +198,12 @@ static int ensure_entry(const char* canonical_path, int is_dir) {
 
     vfs_file_t file;
     if (vfs_find_file(canonical_path, &file) != 0) return -1;
+    char* path = copy_path(canonical_path);
+    if (!path) return -1;
     index = (int)g_count++;
     permission_entry_t* entry = &g_entries[index];
     memset(entry, 0, sizeof(*entry));
-    memcpy(entry->path, canonical_path, strlen(canonical_path) + 1);
+    entry->path = path;
     entry->mode = default_mode(canonical_path, &file);
     entry->uid = 0;
     entry->gid = 0;
@@ -175,13 +212,22 @@ static int ensure_entry(const char* canonical_path, int is_dir) {
 
 static int persist(void) {
     if (!g_ready || !g_entries) return 0;
-    unsigned int cap = sizeof(permission_header_t) + sizeof(permission_entry_t) * g_count;
-    unsigned char* data = (unsigned char*)malloc(cap);
+    unsigned int bytes = sizeof(permission_header_t);
+    for (unsigned int i = 0; i < g_count; i++)
+        bytes += sizeof(permission_record_t) + (unsigned int)strlen(g_entries[i].path);
+    unsigned char* data = (unsigned char*)malloc(bytes);
     if (!data) return -1;
     permission_header_t header = { PERMISSION_MAGIC, g_count };
-    unsigned int bytes = sizeof(header) + g_count * sizeof(permission_entry_t);
     memcpy(data, &header, sizeof(header));
-    memcpy(data + sizeof(header), g_entries, g_count * sizeof(permission_entry_t));
+    unsigned int at = sizeof(header);
+    for (unsigned int i = 0; i < g_count; i++) {
+        permission_record_t record = { g_entries[i].mode, g_entries[i].uid, g_entries[i].gid,
+                                       (unsigned int)strlen(g_entries[i].path) };
+        memcpy(data + at, &record, sizeof(record));
+        at += sizeof(record);
+        memcpy(data + at, g_entries[i].path, record.path_length);
+        at += record.path_length;
+    }
     g_persisting = 1;
     int result = vfs_write_file(PERMISSION_DB, data, bytes);
     g_persisting = 0;
@@ -189,9 +235,35 @@ static int persist(void) {
     return result;
 }
 
+/* Adds a record read from the database, if it still names a file. */
+static int load_record(const char* path, unsigned int path_length,
+                       unsigned int mode, unsigned int uid, unsigned int gid) {
+    if (!path_length || path_length >= PERMISSION_PATH_MAX) return 0;
+    char stored[PERMISSION_PATH_MAX];
+    memcpy(stored, path, path_length);
+    stored[path_length] = '\0';
+    if (strlen(stored) != path_length) return 0;
+    char canonical[PERMISSION_PATH_MAX];
+    if (permissions_normalize_path(stored, canonical) != 0 || !path_equal(stored, canonical)) return 0;
+    vfs_file_t file;
+    if (vfs_find_file(canonical, &file) != 0) return 0;
+    if ((mode & 0170000u) != 0100000u && (mode & 0170000u) != 0040000u) return 0;
+    if (find_entry(canonical) >= 0) return 0;
+    if (reserve_entry() != 0) return -1;
+    char* copy = copy_path(canonical);
+    if (!copy) return -1;
+    permission_entry_t* entry = &g_entries[g_count++];
+    entry->path = copy;
+    entry->mode = mode;
+    entry->uid = uid;
+    entry->gid = gid;
+    return 0;
+}
+
 void permissions_init(void) {
     permission_header_t header;
-    unsigned int cap = sizeof(permission_header_t) + sizeof(permission_entry_t) * PERMISSION_ENTRIES_MAX;
+    unsigned int cap = sizeof(permission_header_t) +
+        (sizeof(permission_record_t) + PERMISSION_PATH_MAX) * PERMISSION_ENTRIES_MAX;
     vfs_file_t db;
     if (vfs_find_file(PERMISSION_DB, &db) == 0 && db.size < cap) cap = db.size;
     if (cap < sizeof(permission_header_t)) cap = sizeof(permission_header_t);
@@ -205,29 +277,34 @@ void permissions_init(void) {
     g_persisting = 0;
     g_metadata_degraded = 0;
     if (!g_entries && reserve_entry() != 0) { free(data); return; }
+    for (unsigned int i = 0; i < g_capacity; i++) drop_path(g_entries[i].path);
     memset(g_entries, 0, g_capacity * sizeof(permission_entry_t));
     (void)vfs_mkdir("/ETC");
 
     int bytes = vfs_read_file_by_name(PERMISSION_DB, data, cap);
     if (bytes >= (int)sizeof(header)) {
         memcpy(&header, data, sizeof(header));
-        if (header.magic == PERMISSION_MAGIC && header.count <= PERMISSION_ENTRIES_MAX &&
-            (unsigned int)bytes >= sizeof(header) + header.count * sizeof(permission_entry_t)) {
-            permission_entry_t* stored = (permission_entry_t*)(data + sizeof(header));
-            for (unsigned int i = 0; i < header.count; i++) {
+        unsigned int at = sizeof(header);
+        if (header.magic == PERMISSION_MAGIC_V1 && header.count <= PERMISSION_ENTRIES_MAX &&
+            (unsigned int)bytes >= at + header.count * sizeof(permission_record_v1_t)) {
+            for (unsigned int i = 0; i < header.count; i++, at += sizeof(permission_record_v1_t)) {
+                permission_record_v1_t stored;
+                memcpy(&stored, data + at, sizeof(stored));
                 unsigned int path_length = 0;
-                while (path_length < PERMISSION_PATH_MAX && stored[i].path[path_length]) path_length++;
-                if (!path_length || path_length == PERMISSION_PATH_MAX) continue;
-                char canonical[PERMISSION_PATH_MAX];
-                if (permissions_normalize_path(stored[i].path, canonical) != 0 ||
-                    !path_equal(stored[i].path, canonical)) continue;
-                vfs_file_t file;
-                if (vfs_find_file(canonical, &file) != 0) continue;
-                if ((stored[i].mode & 0170000u) != 0100000u &&
-                    (stored[i].mode & 0170000u) != 0040000u) continue;
-                if (reserve_entry() != 0) break;
-                g_entries[g_count] = stored[i];
-                g_count++;
+                while (path_length < PERMISSION_V1_PATH && stored.path[path_length]) path_length++;
+                if (path_length == PERMISSION_V1_PATH) continue;
+                if (load_record(stored.path, path_length, stored.mode, stored.uid, stored.gid) != 0) break;
+            }
+        } else if (header.magic == PERMISSION_MAGIC && header.count <= PERMISSION_ENTRIES_MAX) {
+            for (unsigned int i = 0; i < header.count; i++) {
+                permission_record_t stored;
+                if ((unsigned int)bytes - at < sizeof(stored)) break;
+                memcpy(&stored, data + at, sizeof(stored));
+                at += sizeof(stored);
+                if (stored.path_length > (unsigned int)bytes - at) break;
+                const char* path = (const char*)(data + at);
+                at += stored.path_length;
+                if (load_record(path, stored.path_length, stored.mode, stored.uid, stored.gid) != 0) break;
             }
         }
     }
@@ -383,16 +460,18 @@ int permissions_create(const char* path, unsigned int mode, int is_dir) {
             g_metadata_degraded = 1;
             return -1;
         }
+        drop_path(removed.path);
         return 0;
     }
 
     unsigned int previous_count = g_count;
     permission_entry_t previous;
     if (index < 0) {
-        if (reserve_entry() != 0) return -1;
+        char* copy;
+        if (reserve_entry() != 0 || !(copy = copy_path(canonical))) return -1;
         index = (int)g_count++;
         memset(&g_entries[index], 0, sizeof(g_entries[index]));
-        memcpy(g_entries[index].path, canonical, strlen(canonical) + 1);
+        g_entries[index].path = copy;
     } else {
         previous = g_entries[index];
     }
@@ -403,6 +482,7 @@ int permissions_create(const char* path, unsigned int mode, int is_dir) {
     if (persist() != 0) {
         if (previous_count == g_count) g_entries[index] = previous;
         else {
+            drop_path(g_entries[index].path);
             memset(&g_entries[index], 0, sizeof(g_entries[index]));
             g_count = previous_count;
         }
@@ -428,6 +508,7 @@ int permissions_remove(const char* path) {
         g_metadata_degraded = 1;
         return -1;
     }
+    drop_path(removed.path);
     return 0;
 }
 
@@ -445,7 +526,11 @@ int permissions_rename(const char* old_path, const char* new_path,
 
     /* The replaced target's record goes away. */
     int target = find_entry(to);
-    if (target >= 0) delete_entry((unsigned int)target);
+    if (target >= 0) {
+        char* replaced = g_entries[target].path;
+        delete_entry((unsigned int)target);
+        drop_path(replaced);
+    }
 
     int moved_own = 0;
     for (unsigned int i = 0; i < g_count; i++) {
@@ -455,23 +540,29 @@ int permissions_rename(const char* old_path, const char* new_path,
         int child = !exact && len > from_len && p[from_len] == '/' &&
                     !strncmp(p, from, from_len);   /* canonical paths are upper case */
         if (!exact && !child) continue;
-        if (to_len + (len - from_len) >= PERMISSION_PATH_MAX) {
+        char* renamed = (char*)0;
+        if (to_len + (len - from_len) < PERMISSION_PATH_MAX &&
+            (renamed = (char*)kmalloc(to_len + (len - from_len) + 1u)) != (char*)0) {
+            memcpy(renamed, to, to_len);
+            memcpy(renamed + to_len, p + from_len, len - from_len + 1);
+        }
+        drop_path(p);
+        if (!renamed) {
             delete_entry(i--);   /* too long to keep: falls back to defaults */
             continue;
         }
-        char renamed[PERMISSION_PATH_MAX];
-        memcpy(renamed, to, to_len);
-        memcpy(renamed + to_len, p + from_len, len - from_len + 1);
-        memcpy(p, renamed, strlen(renamed) + 1);
+        g_entries[i].path = renamed;
         if (exact) moved_own = 1;
     }
 
     if (!moved_own) {
         vfs_file_t file;
-        if (vfs_find_file(to, &file) == 0 && default_mode(to, &file) != old_mode && reserve_entry() == 0) {
+        char* copy;
+        if (vfs_find_file(to, &file) == 0 && default_mode(to, &file) != old_mode &&
+            reserve_entry() == 0 && (copy = copy_path(to)) != (char*)0) {
             permission_entry_t* entry = &g_entries[g_count++];
             memset(entry, 0, sizeof(*entry));
-            memcpy(entry->path, to, to_len + 1);
+            entry->path = copy;
             entry->mode = old_mode;
             entry->uid = old_uid;
             entry->gid = old_gid;

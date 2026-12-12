@@ -348,7 +348,7 @@ static unsigned char* dyn_read_headers(const vfs_file_t* entry) {
 int dyn_open_library_file(const char* name, unsigned char** out_buf, unsigned int* out_size) {
     if (!name || !name[0] || !out_buf || !out_size) return -1;
     const char* prefixes[] = { "", "/USR/LIB/", "/LIB/", "/USR/BIN/" };
-    char path[128];
+    char path[VFS_PATH_MAX];
     vfs_file_t entry;
 
     for (unsigned int p = 0; p < 4u; p++) {
